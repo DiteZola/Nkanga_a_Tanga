@@ -1,0 +1,23 @@
+# Security Specification — Família Ne Nkanga (Aldeia Tanga)
+
+## 1. Data Invariants
+1. **Family Tenant Scoping**: Every domain document belongs to `familyId == "ne-nkanga"`. Unauthenticated or non-active accounts cannot list or read family records.
+2. **RBAC Privilege Integrity**: Users cannot self-assign `super_admin`, `treasurer`, or `secretary` roles on `/users/{uid}` creation unless they are the verified bootstrapped administrator (`ngongamanuel@gmail.com`). Regular users cannot modify their own `role` or `status` fields.
+3. **Anti-Duplication Lock Atomicity**: Every member created in `/members/{memberId}` MUST have an atomic `/memberIdentityIndex/{identitySignature}` lock document created in the same batch (`existsAfter`). Existing identity index locks are immutable (`allow update: if false`).
+4. **PII Isolation**: Sensitive civil ID numbers (`BI`, `Passaporte`), phone numbers, emails, and residential addresses are isolated in `/memberContacts/{memberId}` and readable only by `super_admin`, `secretary`, or the creator/owner (`ownerUid == request.auth.uid`).
+5. **Treasury Governance & Terminal Locking**: Only `treasurer` or `super_admin` may confirm contributions, approve/pay expenses, or manage family enterprises. Once an expense reaches `status == "paid"`, non-admin modifications are blocked.
+6. **Temporal Integrity**: All `createdAt` and `updatedAt` timestamps must match `request.time`.
+
+## 2. The "Dirty Dozen" Adversarial Payloads
+1. **Unverified Admin Email Spoof**: Request with `email: "ngongamanuel@gmail.com"` and `email_verified: false` -> MUST be `PERMISSION_DENIED`.
+2. **Self-Role Escalation on Registration**: New user creating `/users/{uid}` with `role: "super_admin"` -> MUST be `PERMISSION_DENIED`.
+3. **Privilege Escalation on Profile Update**: Member updating `/users/{uid}` changing `role` from `"member"` to `"treasurer"` -> MUST be `PERMISSION_DENIED`.
+4. **Ghost/Shadow Field Injection**: Creating `/members/{id}` with extra field `isVerifiedAdmin: true` -> MUST be `PERMISSION_DENIED`.
+5. **ID Poisoning (Oversized Document ID)**: Creating `/members/aaaaa...(200 chars)...` or invalid chars `bad/id` -> MUST be `PERMISSION_DENIED`.
+6. **Duplicate Identity Bypass (Missing Atomic Lock)**: Creating `/members/{id}` without writing `/memberIdentityIndex/{identitySignature}` -> MUST be `PERMISSION_DENIED`.
+7. **Overwriting Existing Identity Lock**: Updating `/memberIdentityIndex/{existingId}` to point to another member -> MUST be `PERMISSION_DENIED`.
+8. **Cross-Owner PII Scraping**: Regular member reading `/memberContacts/{otherMemberId}` owned by someone else -> MUST be `PERMISSION_DENIED`.
+9. **Unauthorized Contribution Confirmation**: Regular member creating `/contributions/{id}` with `status: "confirmed"` -> MUST be `PERMISSION_DENIED`.
+10. **Unauthorized Expense Creation**: Regular member creating `/expenses/{id}` -> MUST be `PERMISSION_DENIED`.
+11. **Paid Expense Mutation by Non-Admin**: Updating an expense whose `status == "paid"` without `super_admin` privileges -> MUST be `PERMISSION_DENIED`.
+12. **Client-Forged Timestamp**: Creating `/communications/{id}` with backdated `createdAt` instead of `request.time` -> MUST be `PERMISSION_DENIED`.

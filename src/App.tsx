@@ -1,0 +1,1317 @@
+import { useEffect, useState } from 'react';
+import {
+  onAuthStateChanged,
+  sendEmailVerification,
+  signOut,
+  User,
+} from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  Camera,
+  Clock,
+  Download,
+  Lock,
+  Menu,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  User as UserIcon,
+} from 'lucide-react';
+import {
+  AuthScreen,
+  PENDING_PHOTO_STORAGE_KEY,
+  PENDING_REG_STORAGE_KEY,
+  PendingRegistrationPayload,
+} from './components/AuthScreen';
+import { CommunicationsModule } from './components/CommunicationsModule';
+import { DashboardHome } from './components/DashboardHome';
+import { DocumentsModule } from './components/DocumentsModule';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { EventsHistoryModule } from './components/EventsHistoryModule';
+import { FamilyImage } from './components/FamilyImage';
+import { GlobalSearchSelection, HeaderGlobalSearch } from './components/HeaderGlobalSearch';
+import { MembersModule } from './components/MembersModule';
+import { OurFamilyView } from './components/OurFamilyView';
+import { ProfileModule } from './components/ProfileModule';
+import { PublicHomePage } from './components/PublicHomePage';
+import { SettingsAdminModule } from './components/SettingsAdminModule';
+import { Sidebar } from './components/Sidebar';
+import { SocialNetworkModule } from './components/SocialNetworkModule';
+import { TreasuryModule } from './components/TreasuryModule';
+import {
+  auth,
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  db,
+  handleFirestoreError,
+  OperationType,
+} from './lib/firebase';
+import { getLineageBadgeClasses, getLineageShortLabel } from './lib/lineage';
+import { cloneFileToMemory, uploadFamilyImage } from './lib/mediaUpload';
+import { generateMembersPDF } from './lib/pdfGenerator';
+import {
+  claimOrUpdateUsernameIndex,
+  isUsernameAvailable,
+  isValidUsername,
+  normalizeUsernameInput,
+  suggestUsernameFromName,
+} from './lib/usernameIndex';
+import {
+  Contribution,
+  Expense,
+  FAMILY_ID,
+  FamilyCommunication,
+  FamilyDocument,
+  FamilyEnterprise,
+  FamilyEvent,
+  FamilyLoan,
+  FamilyMember,
+  FamilySettings,
+  FileDownloadRequest,
+  MAX_IMAGE_UPLOAD_BYTES,
+  MemberDirectoryEntry,
+  NavSection,
+  PublicEvent,
+  PublicHighlight,
+  SocialPost,
+  UserAccount,
+  UserRole,
+} from './types/family';
+
+const DEFAULT_SETTINGS: FamilySettings = {
+  familyId: FAMILY_ID,
+  familyName: 'Ne Nkanga',
+  village: 'Tanga',
+  region: 'Zaire',
+  country: 'Angola',
+  motto: 'Unidos, partilhando valores, construindo o nosso futuro.',
+  mission: 'Preservar a nossa história, apoiar os nossos membros e construir um futuro melhor.',
+  currency: 'AOA',
+  updatedBy: 'system',
+};
+
+const HEADER_ROLE_LABELS: Record<UserRole, string> = {
+  super_admin: 'Administrador',
+  elder: 'Mais Velho(a)',
+  treasurer: 'Tesoureiro(a)',
+  secretary: 'Secretário(a)',
+  member: 'Membro',
+};
+
+function dataUrlToImageFile(dataUrl: string, filename: string): File | null {
+  try {
+    const parts = dataUrl.split(',');
+    if (parts.length !== 2) return null;
+    const mimeMatch = parts[0].match(/:(.*?);/);
+    const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+    const binary = atob(parts[1]);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new File([bytes], filename, { type: mime });
+  } catch {
+    return null;
+  }
+}
+
+function readPendingRegistrationDraft(userEmail: string): PendingRegistrationPayload | null {
+  try {
+    const raw = localStorage.getItem(PENDING_REG_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingRegistrationPayload;
+    if (
+      parsed.email &&
+      userEmail &&
+      parsed.email.trim().toLowerCase() !== userEmail.trim().toLowerCase()
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function FamilyPlatformApp() {
+  const [authReady, setAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [userAccount, setUserAccount] = useState<UserAccount | null>(null);
+
+  // Public landing vs Auth screen toggle (auth only opens when clicking Entrar / Cadastrar-se)
+  const [showAuthScreen, setShowAuthScreen] = useState(false);
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [checkingStatus, setCheckingStatus] = useState(false);
+  const [uploadingPendingPhoto, setUploadingPendingPhoto] = useState(false);
+  const [pendingPhotoError, setPendingPhotoError] = useState<string | null>(null);
+
+  const [activeSection, setActiveSection] = useState<NavSection>('inicio');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [jumpMemberId, setJumpMemberId] = useState<string | null>(null);
+  const [jumpPostId, setJumpPostId] = useState<string | null>(null);
+
+  // Public non-sensitive landing state
+  const [settings, setSettings] = useState<FamilySettings>(DEFAULT_SETTINGS);
+  const [publicHighlights, setPublicHighlights] = useState<PublicHighlight[]>([]);
+  const [publicEvents, setPublicEvents] = useState<PublicEvent[]>([]);
+
+  // Internal family platform state
+  const [members, setMembers] = useState<FamilyMember[]>([]);
+  const [directory, setDirectory] = useState<MemberDirectoryEntry[]>([]);
+  const [posts, setPosts] = useState<SocialPost[]>([]);
+  const [contributions, setContributions] = useState<Contribution[]>([]);
+  const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [loans, setLoans] = useState<FamilyLoan[]>([]);
+  const [enterprises, setEnterprises] = useState<FamilyEnterprise[]>([]);
+  const [events, setEvents] = useState<FamilyEvent[]>([]);
+  const [documents, setDocuments] = useState<FamilyDocument[]>([]);
+  const [communications, setCommunications] = useState<FamilyCommunication[]>([]);
+  const [fileRequests, setFileRequests] = useState<FileDownloadRequest[]>([]);
+  const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
+
+  // 1. Public Landing Subscriptions (only real approved data)
+  useEffect(() => {
+    const unsubSettings = onSnapshot(
+      doc(db, 'familySettings', 'main'),
+      (snap) => {
+        if (snap.exists()) {
+          setSettings(snap.data() as FamilySettings);
+        }
+      },
+      () => {
+        // Keep defaults on initial read error
+      }
+    );
+
+    const qHighlights = query(
+      collection(db, 'publicHighlights'),
+      where('familyId', '==', FAMILY_ID),
+      where('approvedForPublic', '==', true),
+      limit(12)
+    );
+    const unsubHighlights = onSnapshot(
+      qHighlights,
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PublicHighlight, 'id'>),
+        }));
+        list.sort((a, b) => {
+          const ta = (a.publishedAt as { seconds?: number })?.seconds || 0;
+          const tb = (b.publishedAt as { seconds?: number })?.seconds || 0;
+          return tb - ta;
+        });
+        setPublicHighlights(list);
+      },
+      () => {
+        setPublicHighlights([]);
+      }
+    );
+
+    const qPublicEvents = query(
+      collection(db, 'publicEvents'),
+      where('familyId', '==', FAMILY_ID),
+      where('approvedForPublic', '==', true),
+      limit(12)
+    );
+    const unsubPublicEvents = onSnapshot(
+      qPublicEvents,
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PublicEvent, 'id'>),
+        }));
+        list.sort((a, b) => b.date.localeCompare(a.date));
+        setPublicEvents(list);
+      },
+      () => {
+        setPublicEvents([]);
+      }
+    );
+
+    return () => {
+      unsubSettings();
+      unsubHighlights();
+      unsubPublicEvents();
+    };
+  }, []);
+
+  // 2. Auth State, Registration Hydration & First-Admin Bootstrap vs Pending Approval
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      if (!user) {
+        setUserAccount(null);
+        setShowAuthScreen(false);
+        setAuthReady(true);
+        return;
+      }
+
+      if (!user.emailVerified) {
+        setUserAccount(null);
+        setAuthReady(true);
+        return;
+      }
+
+      try {
+        const userRef = doc(db, 'users', user.uid);
+        const snap = await getDoc(userRef);
+
+        if (snap.exists()) {
+          setUserAccount(snap.data() as UserAccount);
+        } else {
+          const safeEmail = (user.email || 'membro@nkanga.ao').slice(0, 160);
+          const draft = readPendingRegistrationDraft(safeEmail);
+
+          const rawName = (
+            draft?.displayName ||
+            user.displayName ||
+            user.email?.split('@')[0] ||
+            'Familiar Ne Nkanga'
+          )
+            .trim()
+            .slice(0, 120);
+          const safeDisplayName = rawName.length >= 2 ? rawName : 'Familiar Ne Nkanga';
+
+          // Optional profile photograph upload from pending registration buffer
+          let uploadedPhotoUrl: string | undefined = user.photoURL || undefined;
+          try {
+            const pendingPhotoData = sessionStorage.getItem(PENDING_PHOTO_STORAGE_KEY);
+            if (pendingPhotoData) {
+              const photoFile = dataUrlToImageFile(pendingPhotoData, `perfil_${user.uid}.jpg`);
+              if (photoFile) {
+                const uploaded = await uploadFamilyImage(photoFile);
+                uploadedPhotoUrl = uploaded.url;
+              }
+            }
+          } catch {
+            // Non-blocking: user can also upload photo later
+          }
+
+          const isBootAdmin =
+            user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+
+          const initRef = doc(db, 'systemBootstrap', 'init');
+          const initSnap = await getDoc(initRef);
+          const now = serverTimestamp();
+
+          const rawUsernameCandidate = draft?.username
+            ? normalizeUsernameInput(draft.username)
+            : suggestUsernameFromName(safeDisplayName);
+          const baseUsername = isValidUsername(rawUsernameCandidate)
+            ? rawUsernameCandidate
+            : suggestUsernameFromName(safeDisplayName);
+          const usernameFree = await isUsernameAvailable(baseUsername, user.uid);
+          const chosenUsername = usernameFree
+            ? baseUsername
+            : `${baseUsername.slice(0, 34)}_${user.uid.slice(0, 4).toLowerCase()}`;
+
+          const draftFields: Partial<UserAccount> = {
+            username: chosenUsername,
+            ...(draft?.familyName ? { familyName: draft.familyName } : { familyName: 'Ne Nkanga' }),
+            ...(draft?.fatherFamilyName ? { fatherFamilyName: draft.fatherFamilyName } : {}),
+            ...(draft?.motherFamilyName ? { motherFamilyName: draft.motherFamilyName } : {}),
+            ...(draft?.profileCategory
+              ? { profileCategory: draft.profileCategory }
+              : { profileCategory: 'familia' }),
+            ...(draft?.lineageType
+              ? { lineageType: draft.lineageType }
+              : { lineageType: 'familia_materna' }),
+            ...(draft?.fatherName ? { fatherName: draft.fatherName } : {}),
+            ...(draft?.motherName ? { motherName: draft.motherName } : {}),
+            ...(draft?.fatherVillage ? { fatherVillage: draft.fatherVillage } : {}),
+            ...(draft?.motherVillage ? { motherVillage: draft.motherVillage } : {}),
+            ...(draft?.country ? { country: draft.country } : { country: 'Angola' }),
+            ...(draft?.provinceOrCity ? { provinceOrCity: draft.provinceOrCity } : {}),
+            ...(draft?.phone ? { phone: draft.phone } : {}),
+            ...(draft?.address ? { address: draft.address } : {}),
+            ...(draft?.birthDate ? { birthDate: draft.birthDate } : {}),
+            ...(draft?.gender ? { gender: draft.gender } : {}),
+            ...(draft?.documentType ? { documentType: draft.documentType } : {}),
+            ...(draft?.documentNumber ? { documentNumber: draft.documentNumber } : {}),
+            ...(uploadedPhotoUrl ? { photoUrl: uploadedPhotoUrl } : {}),
+          };
+
+          if (!initSnap.exists()) {
+            // Very first user becomes System Administrator atomically
+            const batch = writeBatch(db);
+            batch.set(initRef, {
+              familyId: FAMILY_ID,
+              adminUid: user.uid,
+              adminEmail: safeEmail,
+              createdAt: now,
+            });
+            batch.set(doc(db, 'admins', user.uid), {
+              uid: user.uid,
+              email: safeEmail,
+              grantedBy: 'system_bootstrap',
+              createdAt: now,
+            });
+            const adminProfile: UserAccount = {
+              uid: user.uid,
+              familyId: FAMILY_ID,
+              username: chosenUsername,
+              displayName: safeDisplayName,
+              email: safeEmail,
+              role: 'super_admin',
+              status: 'active',
+              village: draft?.village || 'Tanga',
+              profileCategory: 'familia',
+              lineageType:
+                draft?.lineageType && draft.profileCategory === 'familia'
+                  ? draft.lineageType
+                  : 'familia_materna',
+              familyName: draft?.familyName || 'Ne Nkanga',
+              ...(draft?.fatherFamilyName ? { fatherFamilyName: draft.fatherFamilyName } : {}),
+              ...(draft?.motherFamilyName ? { motherFamilyName: draft.motherFamilyName } : {}),
+              ...(draft?.fatherName ? { fatherName: draft.fatherName } : {}),
+              ...(draft?.motherName ? { motherName: draft.motherName } : {}),
+              ...(draft?.fatherVillage ? { fatherVillage: draft.fatherVillage } : {}),
+              ...(draft?.motherVillage ? { motherVillage: draft.motherVillage } : {}),
+              ...(draft?.country ? { country: draft.country } : { country: 'Angola' }),
+              ...(draft?.provinceOrCity ? { provinceOrCity: draft.provinceOrCity } : {}),
+              ...(draft?.phone ? { phone: draft.phone } : {}),
+              ...(draft?.address ? { address: draft.address } : {}),
+              ...(draft?.birthDate ? { birthDate: draft.birthDate } : {}),
+              ...(draft?.gender ? { gender: draft.gender } : {}),
+              ...(draft?.documentType ? { documentType: draft.documentType } : {}),
+              ...(draft?.documentNumber ? { documentNumber: draft.documentNumber } : {}),
+              ...(uploadedPhotoUrl ? { photoUrl: uploadedPhotoUrl } : {}),
+            };
+            batch.set(userRef, {
+              ...adminProfile,
+              createdAt: now,
+              updatedAt: now,
+            });
+            batch.set(doc(db, 'memberDirectory', user.uid), {
+              uid: user.uid,
+              familyId: FAMILY_ID,
+              username: chosenUsername,
+              displayName: safeDisplayName,
+              role: 'super_admin',
+              profileCategory: adminProfile.profileCategory,
+              lineageType: adminProfile.lineageType,
+              familyName: adminProfile.familyName,
+              village: adminProfile.village,
+              ...(adminProfile.country ? { country: adminProfile.country } : {}),
+              ...(adminProfile.provinceOrCity
+                ? { provinceOrCity: adminProfile.provinceOrCity }
+                : {}),
+              ...(uploadedPhotoUrl ? { photoUrl: uploadedPhotoUrl } : {}),
+              status: 'active',
+              isOnline: true,
+              lastSeenAt: now,
+              updatedAt: now,
+            });
+            await batch.commit();
+            setUserAccount(adminProfile);
+          } else if (isBootAdmin) {
+            const batch = writeBatch(db);
+            const bootProfile: UserAccount = {
+              uid: user.uid,
+              familyId: FAMILY_ID,
+              displayName: safeDisplayName,
+              email: safeEmail,
+              role: 'super_admin',
+              status: 'active',
+              village: draft?.village || 'Tanga',
+              ...draftFields,
+              profileCategory: 'familia',
+              lineageType: 'familia_materna',
+            };
+            batch.set(userRef, {
+              ...bootProfile,
+              createdAt: now,
+              updatedAt: now,
+            });
+            batch.set(doc(db, 'memberDirectory', user.uid), {
+              uid: user.uid,
+              familyId: FAMILY_ID,
+              username: chosenUsername,
+              displayName: safeDisplayName,
+              role: 'super_admin',
+              profileCategory: 'familia',
+              lineageType: 'familia_materna',
+              ...(bootProfile.familyName ? { familyName: bootProfile.familyName } : {}),
+              village: bootProfile.village,
+              ...(bootProfile.country ? { country: bootProfile.country } : {}),
+              ...(bootProfile.provinceOrCity
+                ? { provinceOrCity: bootProfile.provinceOrCity }
+                : {}),
+              ...(uploadedPhotoUrl ? { photoUrl: uploadedPhotoUrl } : {}),
+              status: 'active',
+              isOnline: true,
+              lastSeenAt: now,
+              updatedAt: now,
+            });
+            await batch.commit();
+            setUserAccount(bootProfile);
+          } else {
+            // Subsequent registrations start pending approval from System Admin or Elders
+            const pendingProfile: UserAccount = {
+              uid: user.uid,
+              familyId: FAMILY_ID,
+              displayName: safeDisplayName,
+              email: safeEmail,
+              role: 'member',
+              status: 'pending',
+              village: draft?.village || 'Tanga',
+              ...draftFields,
+            };
+            await setDoc(userRef, {
+              ...pendingProfile,
+              createdAt: now,
+              updatedAt: now,
+            });
+            setUserAccount(pendingProfile);
+          }
+
+          void claimOrUpdateUsernameIndex({
+            uid: user.uid,
+            email: safeEmail,
+            username: chosenUsername,
+          }).catch(() => undefined);
+
+          localStorage.removeItem(PENDING_REG_STORAGE_KEY);
+          sessionStorage.removeItem(PENDING_PHOTO_STORAGE_KEY);
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, `users/${user.uid}`);
+      } finally {
+        setAuthReady(true);
+      }
+    });
+
+    return unsub;
+  }, []);
+
+  // Live listener on current user's account doc so pending -> active updates immediately upon Elder/Admin approval
+  useEffect(() => {
+    if (!authReady || !firebaseUser?.emailVerified) return;
+    const unsub = onSnapshot(
+      doc(db, 'users', firebaseUser.uid),
+      (snap) => {
+        if (snap.exists()) {
+          setUserAccount(snap.data() as UserAccount);
+        }
+      },
+      () => {
+        // Ignore transient read errors during bootstrap commit
+      }
+    );
+    return unsub;
+  }, [authReady, firebaseUser]);
+
+  const activeUid = userAccount?.status === 'active' ? userAccount.uid : null;
+  const activeRole = userAccount?.role;
+  const isElderOrAdmin = activeRole === 'super_admin' || activeRole === 'elder';
+  const isCoreFamilyMember = Boolean(
+    userAccount &&
+      (userAccount.role === 'super_admin' ||
+        userAccount.role === 'elder' ||
+        (userAccount.profileCategory !== 'amigo' &&
+          userAccount.profileCategory !== 'convidado'))
+  );
+
+  // 3. Online Presence Synchronization for Chat & Active Directory
+  useEffect(() => {
+    if (!authReady || !activeUid || !userAccount) return;
+
+    const dirRef = doc(db, 'memberDirectory', activeUid);
+    const setPresence = (online: boolean) => {
+      void setDoc(
+        dirRef,
+        {
+          uid: activeUid,
+          familyId: FAMILY_ID,
+          ...(userAccount.username ? { username: userAccount.username } : {}),
+          displayName: userAccount.displayName,
+          role: userAccount.role,
+          profileCategory: userAccount.profileCategory || 'familia',
+          lineageType: userAccount.lineageType || 'familia_materna',
+          ...(userAccount.familyName ? { familyName: userAccount.familyName } : {}),
+          village: userAccount.village,
+          ...(userAccount.country ? { country: userAccount.country } : {}),
+          ...(userAccount.provinceOrCity
+            ? { provinceOrCity: userAccount.provinceOrCity }
+            : {}),
+          ...(userAccount.photoUrl ? { photoUrl: userAccount.photoUrl } : {}),
+          status: 'active',
+          isOnline: online,
+          lastSeenAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      ).catch(() => undefined);
+    };
+
+    setPresence(true);
+
+    const onVisibility = () => {
+      setPresence(document.visibilityState === 'visible');
+    };
+    const onPageHide = () => {
+      setPresence(false);
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+      setPresence(false);
+    };
+  }, [
+    authReady,
+    activeUid,
+    userAccount?.username,
+    userAccount?.displayName,
+    userAccount?.familyName,
+    userAccount?.role,
+    userAccount?.profileCategory,
+    userAccount?.lineageType,
+    userAccount?.photoUrl,
+  ]);
+
+  // 4. Internal Real-time Firestore Subscriptions (Strictly gated on role/category)
+  useEffect(() => {
+    if (!authReady || !activeUid) return;
+
+    const qDirectory = query(
+      collection(db, 'memberDirectory'),
+      where('familyId', '==', FAMILY_ID),
+      limit(250)
+    );
+    const unsubDirectory = onSnapshot(
+      qDirectory,
+      (snap) => {
+        setDirectory(snap.docs.map((d) => d.data() as MemberDirectoryEntry));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'memberDirectory')
+    );
+
+    const qPosts = query(
+      collection(db, 'posts'),
+      where('familyId', '==', FAMILY_ID),
+      limit(60)
+    );
+    const unsubPosts = onSnapshot(
+      qPosts,
+      (snap) => {
+        setPosts(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SocialPost, 'id'>) }))
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'posts')
+    );
+
+    const qEvents = query(
+      collection(db, 'events'),
+      where('familyId', '==', FAMILY_ID),
+      limit(150)
+    );
+    const unsubEvents = onSnapshot(
+      qEvents,
+      (snap) => {
+        setEvents(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyEvent, 'id'>) }))
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'events')
+    );
+
+    const qComms = query(
+      collection(db, 'communications'),
+      where('familyId', '==', FAMILY_ID),
+      limit(150)
+    );
+    const unsubComms = onSnapshot(
+      qComms,
+      (snap) => {
+        setCommunications(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<FamilyCommunication, 'id'>),
+          }))
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'communications')
+    );
+
+    // Core Family Members Only: civil registry, finances, official docs, protected file requests
+    let unsubMembers: (() => void) | undefined;
+    let unsubContribs: (() => void) | undefined;
+    let unsubExpenses: (() => void) | undefined;
+    let unsubLoans: (() => void) | undefined;
+    let unsubEnts: (() => void) | undefined;
+    let unsubDocs: (() => void) | undefined;
+    let unsubFileReqs: (() => void) | undefined;
+
+    if (isCoreFamilyMember) {
+      unsubMembers = onSnapshot(
+        query(collection(db, 'members'), where('familyId', '==', FAMILY_ID), limit(250)),
+        (snap) => {
+          setMembers(
+            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyMember, 'id'>) }))
+          );
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'members')
+      );
+
+      unsubContribs = onSnapshot(
+        query(
+          collection(db, 'contributions'),
+          where('familyId', '==', FAMILY_ID),
+          limit(200)
+        ),
+        (snap) => {
+          setContributions(
+            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Contribution, 'id'>) }))
+          );
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'contributions')
+      );
+
+      unsubExpenses = onSnapshot(
+        query(collection(db, 'expenses'), where('familyId', '==', FAMILY_ID), limit(200)),
+        (snap) => {
+          setExpenses(
+            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Expense, 'id'>) }))
+          );
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'expenses')
+      );
+
+      unsubLoans = onSnapshot(
+        query(collection(db, 'loans'), where('familyId', '==', FAMILY_ID), limit(200)),
+        (snap) => {
+          setLoans(
+            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyLoan, 'id'>) }))
+          );
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'loans')
+      );
+
+      unsubEnts = onSnapshot(
+        query(collection(db, 'enterprises'), where('familyId', '==', FAMILY_ID), limit(100)),
+        (snap) => {
+          setEnterprises(
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<FamilyEnterprise, 'id'>),
+            }))
+          );
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'enterprises')
+      );
+
+      unsubDocs = onSnapshot(
+        query(collection(db, 'documents'), where('familyId', '==', FAMILY_ID), limit(150)),
+        (snap) => {
+          setDocuments(
+            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyDocument, 'id'>) }))
+          );
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'documents')
+      );
+
+      const qFileReqs =
+        activeRole === 'super_admin' || activeRole === 'elder'
+          ? query(
+              collection(db, 'fileDownloadRequests'),
+              where('familyId', '==', FAMILY_ID),
+              limit(100)
+            )
+          : query(
+              collection(db, 'fileDownloadRequests'),
+              where('familyId', '==', FAMILY_ID),
+              where('requesterUid', '==', activeUid),
+              limit(40)
+            );
+
+      unsubFileReqs = onSnapshot(
+        qFileReqs,
+        (snap) => {
+          setFileRequests(
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<FileDownloadRequest, 'id'>),
+            }))
+          );
+        },
+        () => setFileRequests([])
+      );
+    } else {
+      setMembers([]);
+      setContributions([]);
+      setExpenses([]);
+      setLoans([]);
+      setEnterprises([]);
+      setDocuments([]);
+      setFileRequests([]);
+    }
+
+    let unsubPending: (() => void) | undefined;
+    if (activeRole === 'super_admin' || activeRole === 'elder') {
+      const qPending = query(
+        collection(db, 'users'),
+        where('status', '==', 'pending'),
+        limit(50)
+      );
+      unsubPending = onSnapshot(
+        qPending,
+        (snap) => setPendingApprovalsCount(snap.size),
+        () => setPendingApprovalsCount(0)
+      );
+    } else {
+      setPendingApprovalsCount(0);
+    }
+
+    return () => {
+      unsubDirectory();
+      unsubPosts();
+      unsubEvents();
+      unsubComms();
+      if (unsubMembers) unsubMembers();
+      if (unsubContribs) unsubContribs();
+      if (unsubExpenses) unsubExpenses();
+      if (unsubLoans) unsubLoans();
+      if (unsubEnts) unsubEnts();
+      if (unsubDocs) unsubDocs();
+      if (unsubFileReqs) unsubFileReqs();
+      if (unsubPending) unsubPending();
+    };
+  }, [authReady, activeUid, activeRole, isCoreFamilyMember]);
+
+  const handleRefreshAccountStatus = async () => {
+    if (!firebaseUser) return;
+    setCheckingStatus(true);
+    try {
+      const snap = await getDoc(doc(db, 'users', firebaseUser.uid));
+      if (snap.exists()) {
+        setUserAccount(snap.data() as UserAccount);
+      }
+    } finally {
+      setCheckingStatus(false);
+    }
+  };
+
+  const handlePendingPhotoUpload = async (rawFile: File) => {
+    setPendingPhotoError(null);
+    if (!userAccount) return;
+    if (rawFile.size > MAX_IMAGE_UPLOAD_BYTES) {
+      setPendingPhotoError('A imagem excede o limite de 15 MB.');
+      return;
+    }
+    setUploadingPendingPhoto(true);
+    try {
+      const safeFile = await cloneFileToMemory(rawFile);
+      const uploaded = await uploadFamilyImage(safeFile);
+      await updateDoc(doc(db, 'users', userAccount.uid), {
+        photoUrl: uploaded.url,
+        updatedAt: serverTimestamp(),
+      });
+      setUserAccount({ ...userAccount, photoUrl: uploaded.url });
+    } catch (err) {
+      setPendingPhotoError(
+        err instanceof Error ? err.message : 'Não foi possível carregar a fotografia.'
+      );
+    } finally {
+      setUploadingPendingPhoto(false);
+    }
+  };
+
+  const handleBackToPublicHome = async () => {
+    if (activeUid) {
+      await setDoc(
+        doc(db, 'memberDirectory', activeUid),
+        {
+          isOnline: false,
+          lastSeenAt: serverTimestamp(),
+        },
+        { merge: true }
+      ).catch(() => undefined);
+    }
+    await signOut(auth);
+    setShowAuthScreen(false);
+  };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#F2F6FC] flex items-center justify-center">
+        <div className="text-center space-y-3">
+          <div className="w-14 h-14 rounded-full border-2 border-[#155EEF] border-t-[#F4B400] animate-spin mx-auto" />
+          <p className="text-sm font-semibold text-[#0A2E6E]">
+            A iniciar plataforma Família Ne Nkanga...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // Logged-out experience: ALWAYS start on PublicHomePage; AuthScreen only opens on button click
+  if (!firebaseUser) {
+    if (showAuthScreen) {
+      return (
+        <AuthScreen
+          initialMode={authMode}
+          onBackToHome={() => setShowAuthScreen(false)}
+        />
+      );
+    }
+    return (
+      <PublicHomePage
+        settings={settings}
+        highlights={publicHighlights}
+        events={publicEvents}
+        onOpenAuth={(mode) => {
+          setAuthMode(mode);
+          setShowAuthScreen(true);
+        }}
+      />
+    );
+  }
+
+  if (!firebaseUser.emailVerified) {
+    return (
+      <AuthScreen
+        pendingVerificationEmail={firebaseUser.email}
+        onBackToHome={() => void handleBackToPublicHome()}
+        onResendVerification={async () => {
+          await sendEmailVerification(firebaseUser);
+        }}
+        onSignOutPending={async () => {
+          await handleBackToPublicHome();
+        }}
+      />
+    );
+  }
+
+  if (!userAccount) {
+    return (
+      <div className="min-h-screen bg-[#F2F6FC] flex items-center justify-center">
+        <p className="text-sm font-medium text-[#0A2E6E]">
+          A carregar perfil familiar...
+        </p>
+      </div>
+    );
+  }
+
+  if (userAccount.status === 'pending') {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-[#DCEEFF] via-[#F2F6FC] to-white flex items-center justify-center p-6">
+        <div className="max-w-lg w-full bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center space-y-5 shadow-sm">
+          <div className="relative w-20 h-20 mx-auto">
+            <div className="w-20 h-20 rounded-full bg-[#FFF8E6] border-2 border-[#F4B400] text-[#0A2E6E] flex items-center justify-center overflow-hidden">
+              {userAccount.photoUrl ? (
+                <FamilyImage
+                  src={userAccount.photoUrl}
+                  alt={userAccount.displayName}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <Clock className="w-8 h-8" />
+              )}
+            </div>
+            <label
+              title="Enviar ou atualizar fotografia de perfil"
+              className="absolute -bottom-1 -right-1 w-8 h-8 rounded-full bg-[#155EEF] text-white flex items-center justify-center border-2 border-white cursor-pointer hover:bg-[#0A2E6E]"
+            >
+              <Camera className="w-4 h-4" />
+              <input
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/gif"
+                className="hidden"
+                disabled={uploadingPendingPhoto}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) void handlePendingPhotoUpload(file);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </div>
+
+          {pendingPhotoError && (
+            <p className="text-xs text-red-600 font-medium">{pendingPhotoError}</p>
+          )}
+
+          <div className="space-y-2">
+            <span
+              className={`inline-block px-3 py-1 rounded-md text-xs font-bold ${getLineageBadgeClasses(
+                userAccount.lineageType
+              )}`}
+            >
+              Perfil Reconhecido:{' '}
+              {getLineageShortLabel(userAccount.lineageType, userAccount.profileCategory)}
+            </span>
+            <h2 className="text-xl font-extrabold text-[#0A2E6E]">
+              Cadastro Aguardando Aprovação Familiar
+            </h2>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Olá <strong>{userAccount.displayName}</strong>
+              {userAccount.username ? ` (@${userAccount.username})` : ''}. O seu pedido de entrada na plataforma{' '}
+              <strong>Família {settings.familyName}</strong> foi registado com sucesso e aguarda validação do{' '}
+              <strong>Administrador do Sistema</strong> ou dos{' '}
+              <strong>Mais Velhos da Família</strong>.
+            </p>
+            <p className="text-xs text-slate-500">
+              {userAccount.provinceOrCity || userAccount.village},{' '}
+              {userAccount.country || 'Angola'} · Esta verificação protege os membros e os documentos oficiais da família.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            <button
+              type="button"
+              disabled={checkingStatus}
+              onClick={() => void handleRefreshAccountStatus()}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] disabled:opacity-60 transition-colors"
+            >
+              <RefreshCw className={`w-4 h-4 ${checkingStatus ? 'animate-spin' : ''}`} />
+              <span>{checkingStatus ? 'A verificar...' : 'Verificar Estado'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleBackToPublicHome()}
+              className="px-4 py-2.5 rounded-lg border border-slate-300 text-slate-700 text-xs font-semibold hover:bg-slate-50"
+            >
+              Voltar à Página Principal
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (userAccount.status === 'rejected' || userAccount.status === 'suspended') {
+    return (
+      <div className="min-h-screen bg-[#F2F6FC] flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white border border-[#DCE6F5] rounded-2xl p-7 text-center space-y-4">
+          <div className="w-14 h-14 rounded-full bg-red-50 text-red-600 flex items-center justify-center mx-auto">
+            <ShieldAlert className="w-7 h-7" />
+          </div>
+          <h2 className="text-lg font-bold text-slate-900">
+            {userAccount.status === 'rejected' ? 'Cadastro Não Aprovado' : 'Acesso Suspenso'}
+          </h2>
+          <p className="text-sm text-slate-600 leading-relaxed">
+            {userAccount.status === 'rejected'
+              ? 'O seu pedido de adesão não foi aprovado pela administração ou pelos Mais Velhos da Família Ne Nkanga.'
+              : 'A sua conta foi temporariamente suspensa pela administração da Família Ne Nkanga.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => void handleBackToPublicHome()}
+            className="px-5 py-2.5 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF]"
+          >
+            Voltar à Página Principal
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const isPrivilegedManager =
+    userAccount.role === 'super_admin' ||
+    userAccount.role === 'elder' ||
+    userAccount.role === 'secretary';
+
+  const nowMs = Date.now();
+  const activeApprovedFileReq = fileRequests.find(
+    (r) =>
+      r.requesterUid === userAccount.uid &&
+      r.status === 'approved' &&
+      (!r.expiresAtMs || r.expiresAtMs > nowMs)
+  );
+  const activeReleaseExpiresAt = activeApprovedFileReq?.expiresAtMs ?? null;
+  const canDownloadProtectedFiles =
+    isCoreFamilyMember && (isElderOrAdmin || Boolean(activeApprovedFileReq));
+  const pendingFileRequestsCount = isElderOrAdmin
+    ? fileRequests.filter((r) => r.status === 'pending').length
+    : 0;
+
+  const handleGlobalSearchSelect = (target: GlobalSearchSelection) => {
+    setJumpMemberId(target.memberId || null);
+    setJumpPostId(target.postId || null);
+    setActiveSection(target.section);
+  };
+
+  return (
+    <div className="min-h-screen bg-[#F2F6FC] flex">
+      <Sidebar
+        activeSection={activeSection}
+        onSelectSection={setActiveSection}
+        onSignOut={() => void handleBackToPublicHome()}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+        familyName={settings.familyName}
+        village={settings.village}
+        isCoreFamilyMember={isCoreFamilyMember}
+      />
+
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top Bar Contract (Profile shortcut + Global Search + Actions) */}
+        <header className="sticky top-0 z-30 bg-white border-b border-[#DCE6F5] px-4 sm:px-8 py-3 flex flex-wrap md:flex-nowrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Abrir menu"
+              className="lg:hidden p-2 rounded-lg text-slate-600 hover:bg-slate-100"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSection('perfil')}
+              title="Abrir Meu Perfil"
+              className="flex items-center gap-2.5 min-w-0 text-left group"
+            >
+              <div className="w-9 h-9 rounded-full bg-[#DCEEFF] text-[#0A2E6E] flex items-center justify-center overflow-hidden shrink-0 border border-[#DCE6F5] group-hover:border-[#155EEF] transition-colors">
+                {userAccount.photoUrl ? (
+                  <FamilyImage
+                    src={userAccount.photoUrl}
+                    alt={userAccount.displayName}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <UserIcon className="w-4 h-4 text-[#155EEF]" />
+                )}
+              </div>
+              <span className="text-sm font-bold text-[#0A2E6E] truncate max-w-[160px] xl:max-w-[220px] group-hover:text-[#155EEF] transition-colors">
+                Bem-vindo, {userAccount.displayName}!
+              </span>
+            </button>
+          </div>
+
+          <div className="order-3 md:order-2 w-full md:flex-1 md:max-w-md flex justify-center">
+            <HeaderGlobalSearch
+              members={members}
+              directory={directory}
+              posts={posts}
+              events={events}
+              documents={documents}
+              communications={communications}
+              isCoreFamilyMember={isCoreFamilyMember}
+              onSelectResult={handleGlobalSearchSelect}
+            />
+          </div>
+
+          <div className="order-2 md:order-3 flex items-center gap-2.5 shrink-0">
+            <span
+              className={`hidden xl:inline-block px-2 py-0.5 rounded text-[11px] font-bold ${getLineageBadgeClasses(
+                userAccount.lineageType
+              )}`}
+            >
+              {getLineageShortLabel(
+                userAccount.lineageType,
+                userAccount.profileCategory
+              )}
+            </span>
+
+            <span className="hidden xl:inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 whitespace-nowrap">
+              <ShieldCheck className="w-3.5 h-3.5 text-[#155EEF]" />
+              {HEADER_ROLE_LABELS[userAccount.role]}
+            </span>
+
+            {isCoreFamilyMember && (
+              <button
+                type="button"
+                onClick={() =>
+                  canDownloadProtectedFiles
+                    ? generateMembersPDF(members, 'Todos os Membros', settings)
+                    : setActiveSection('documentos')
+                }
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                  canDownloadProtectedFiles
+                    ? 'bg-[#155EEF] text-white hover:bg-[#0A2E6E]'
+                    : 'bg-slate-100 text-[#0A2E6E] border border-[#DCE6F5] hover:bg-blue-50'
+                }`}
+              >
+                {canDownloadProtectedFiles ? (
+                  <Download className="w-3.5 h-3.5 text-[#F4B400]" />
+                ) : (
+                  <Lock className="w-3.5 h-3.5 text-[#F4B400]" />
+                )}
+                <span className="hidden sm:inline">
+                  {canDownloadProtectedFiles ? 'Baixar Lista PDF' : 'Pedir Ficheiro PDF'}
+                </span>
+                <span className="sm:hidden">PDF</span>
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* Main Viewport */}
+        <main className="flex-1 p-4 sm:p-8 max-w-7xl w-full mx-auto">
+          {activeSection === 'inicio' && (
+            <DashboardHome
+              settings={settings}
+              members={members}
+              contributions={contributions}
+              expenses={expenses}
+              enterprises={enterprises}
+              events={events}
+              canEditSettings={isPrivilegedManager}
+              isCoreFamilyMember={isCoreFamilyMember}
+              pendingApprovalsCount={pendingApprovalsCount}
+              pendingFileRequestsCount={pendingFileRequestsCount}
+              onNavigate={setActiveSection}
+            />
+          )}
+
+          {activeSection === 'perfil' && (
+            <ProfileModule
+              currentUser={userAccount}
+              settings={settings}
+              onProfileUpdated={(updated) => setUserAccount(updated)}
+            />
+          )}
+
+          {activeSection === 'familia' && (
+            <OurFamilyView
+              members={members}
+              settings={settings}
+              onNavigate={setActiveSection}
+            />
+          )}
+
+          {activeSection === 'membros' &&
+            (isCoreFamilyMember ? (
+              <MembersModule
+                members={members}
+                directory={directory}
+                posts={posts}
+                events={events}
+                settings={settings}
+                currentUid={userAccount.uid}
+                userRole={userAccount.role}
+                canDownloadProtectedFiles={canDownloadProtectedFiles}
+                onRequestFileAccess={() => setActiveSection('documentos')}
+                externalIdentifiedMemberId={jumpMemberId}
+                onClearExternalMember={() => setJumpMemberId(null)}
+              />
+            ) : (
+              <div className="bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center space-y-3 max-w-xl mx-auto">
+                <Lock className="w-8 h-8 text-[#0A2E6E] mx-auto" />
+                <h2 className="text-lg font-bold text-[#0A2E6E]">
+                  Registo Civil Exclusivo da Família
+                </h2>
+                <p className="text-sm text-slate-600">
+                  Esta área destina-se apenas aos membros familiares. Utilize a Rede Social, Eventos e Comunicações.
+                </p>
+              </div>
+            ))}
+
+          {activeSection === 'redesocial' && (
+            <SocialNetworkModule
+              currentUser={userAccount}
+              directory={directory}
+              members={members}
+              focusPostId={jumpPostId}
+              onClearFocusPost={() => setJumpPostId(null)}
+              onOpenMemberProfile={(memberId) => {
+                setJumpMemberId(memberId);
+                setActiveSection('membros');
+              }}
+            />
+          )}
+
+          {activeSection === 'caixa' && (
+            <TreasuryModule
+              members={members}
+              contributions={contributions}
+              expenses={expenses}
+              loans={loans}
+              events={events}
+              enterprises={enterprises}
+              settings={settings}
+              currentUid={userAccount.uid}
+              currentUserName={userAccount.displayName}
+              userRole={userAccount.role}
+              canDownloadProtectedFiles={canDownloadProtectedFiles}
+              isCoreFamilyMember={isCoreFamilyMember}
+              onRequestFileAccess={() => setActiveSection('documentos')}
+            />
+          )}
+
+          {activeSection === 'eventos' && (
+            <EventsHistoryModule
+              events={events}
+              documents={documents}
+              members={members}
+              directory={directory}
+              contributions={contributions}
+              expenses={expenses}
+              authorName={userAccount.displayName}
+              settings={settings}
+              currentUid={userAccount.uid}
+              userRole={userAccount.role}
+              canDownloadProtectedFiles={canDownloadProtectedFiles}
+              isCoreFamilyMember={isCoreFamilyMember}
+              onRequestFileAccess={() => setActiveSection('documentos')}
+            />
+          )}
+
+          {activeSection === 'documentos' && (
+            <DocumentsModule
+              members={members}
+              contributions={contributions}
+              expenses={expenses}
+              loans={loans}
+              enterprises={enterprises}
+              events={events}
+              documents={documents}
+              posts={posts}
+              settings={settings}
+              currentUser={userAccount}
+              canDownloadProtectedFiles={canDownloadProtectedFiles}
+              isCoreFamilyMember={isCoreFamilyMember}
+              fileRequests={fileRequests}
+              activeReleaseExpiresAt={activeReleaseExpiresAt}
+            />
+          )}
+
+          {activeSection === 'comunicacoes' && (
+            <CommunicationsModule
+              communications={communications}
+              currentUid={userAccount.uid}
+              authorName={userAccount.displayName}
+              userRole={userAccount.role}
+            />
+          )}
+
+          {activeSection === 'definicoes' && (
+            <SettingsAdminModule
+              settings={settings}
+              currentUserAccount={userAccount}
+              fileRequests={fileRequests}
+              membersCount={members.length}
+            />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <FamilyPlatformApp />
+    </ErrorBoundary>
+  );
+}

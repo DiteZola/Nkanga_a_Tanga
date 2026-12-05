@@ -1,0 +1,2137 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  increment,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  AtSign,
+  Award,
+  CheckCircle2,
+  Clock,
+  Eye,
+  EyeOff,
+  FileCheck2,
+  Heart,
+  Image as ImageIcon,
+  MessageCircle,
+  MessageSquare,
+  Paperclip,
+  Pencil,
+  Reply,
+  Search,
+  Send,
+  Sparkles,
+  ThumbsUp,
+  Trash2,
+  Upload,
+  Users,
+  X,
+} from 'lucide-react';
+import { normalizeText, sanitizeField } from '../lib/antiDuplication';
+import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { getLineageBadgeClasses, getLineageShortLabel } from '../lib/lineage';
+import { markFsMediaPublic } from '../lib/mediaResolver';
+import {
+  cloneFileListToMemory,
+  cloneFileToMemory,
+  uploadFamilyImage,
+} from '../lib/mediaUpload';
+import { FamilyImage } from './FamilyImage';
+import {
+  ChatMessage,
+  Conversation,
+  FAMILY_ID,
+  FamilyMember,
+  FIELD_LIMITS,
+  MAX_IMAGE_UPLOAD_BYTES,
+  MAX_POST_IMAGES,
+  MemberDirectoryEntry,
+  PostComment,
+  PostReaction,
+  ReactionType,
+  SocialPost,
+  UserAccount,
+  UserRole,
+} from '../types/family';
+
+interface SocialNetworkModuleProps {
+  currentUser: UserAccount;
+  directory: MemberDirectoryEntry[];
+  members?: FamilyMember[];
+  focusPostId?: string | null;
+  onClearFocusPost?: () => void;
+  onOpenMemberProfile?: (memberId: string) => void;
+}
+
+interface MentionCandidate {
+  key: string;
+  displayName: string;
+  normalizedName: string;
+  memberId?: string;
+  uid?: string;
+  subtitle: string;
+  photoUrl?: string;
+}
+
+function getAtMentionQuery(
+  text: string,
+  cursorPos: number | null
+): { query: string; startIdx: number; endIdx: number } | null {
+  const pos = cursorPos ?? text.length;
+  const beforeCursor = text.slice(0, pos);
+  const atIdx = beforeCursor.lastIndexOf('@');
+  if (atIdx === -1) return null;
+  if (atIdx > 0 && !/\s/.test(beforeCursor[atIdx - 1])) return null;
+  const fragment = beforeCursor.slice(atIdx + 1);
+  if (fragment.includes('\n') || fragment.length > 35) return null;
+  return { query: fragment, startIdx: atIdx, endIdx: pos };
+}
+
+const ROLE_DISPLAY: Record<UserRole, string> = {
+  super_admin: 'Administrador',
+  elder: 'Mais Velho(a)',
+  treasurer: 'Tesoureiro(a)',
+  secretary: 'Secretário(a)',
+  member: 'Membro',
+};
+
+const REACTION_OPTIONS: { type: ReactionType; label: string; icon: string }[] = [
+  { type: 'like', label: 'Gosto', icon: '👍' },
+  { type: 'love', label: 'União', icon: '❤️' },
+  { type: 'pride', label: 'Orgulho', icon: '🙏' },
+  { type: 'celebrate', label: 'Festa', icon: '🎉' },
+];
+
+function isPeerOnline(peer: MemberDirectoryEntry): boolean {
+  if (!peer.isOnline) return false;
+  const ts = peer.lastSeenAt as { seconds?: number } | undefined;
+  if (!ts?.seconds) return Boolean(peer.isOnline);
+  const ageMs = Date.now() - ts.seconds * 1000;
+  return ageMs <= 5 * 60 * 1000;
+}
+
+function getPostImages(post: SocialPost): string[] {
+  if (post.imageUrls && post.imageUrls.length > 0) return post.imageUrls;
+  if (post.imageUrl) return [post.imageUrl];
+  return [];
+}
+
+function formatRelativeOrDate(ts: unknown): string {
+  const sec = (ts as { seconds?: number } | undefined)?.seconds;
+  if (!sec) return 'Agora';
+  const diffSec = Math.max(0, Math.floor(Date.now() / 1000) - sec);
+  if (diffSec < 60) return 'Agora';
+  if (diffSec < 3600) return `Há ${Math.floor(diffSec / 60)} min`;
+  if (diffSec < 86400) return `Há ${Math.floor(diffSec / 3600)} h`;
+  const d = new Date(sec * 1000);
+  return d.toLocaleDateString('pt-PT', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
+export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
+  currentUser,
+  directory,
+  members = [],
+  focusPostId = null,
+  onClearFocusPost,
+  onOpenMemberProfile,
+}) => {
+  const [tab, setTab] = useState<'feed' | 'chat'>('feed');
+  const [posts, setPosts] = useState<SocialPost[]>([]);
+  const [feedFilter, setFeedFilter] = useState<'all' | 'photos' | 'home' | 'official'>('all');
+  const [postSearchQuery, setPostSearchQuery] = useState('');
+  const [expandedPostId, setExpandedPostId] = useState<string | null>(focusPostId);
+  const [commentsByPost, setCommentsByPost] = useState<Record<string, PostComment[]>>({});
+  const [reactionsByPost, setReactionsByPost] = useState<Record<string, PostReaction[]>>({});
+  const [myReactions, setMyReactions] = useState<Record<string, PostReaction | null>>({});
+
+  useEffect(() => {
+    if (focusPostId) {
+      setTab('feed');
+      setExpandedPostId(focusPostId);
+    }
+  }, [focusPostId]);
+
+  // Compose Multi-Photo Post & @ Mentions
+  const [postTitle, setPostTitle] = useState('');
+  const [postContent, setPostContent] = useState('');
+  const [postCursorPos, setPostCursorPos] = useState<number | null>(null);
+  const [showPostMentionMenu, setShowPostMentionMenu] = useState(false);
+  const [postLocation, setPostLocation] = useState(
+    currentUser.provinceOrCity || currentUser.village || 'Aldeia Tanga'
+  );
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [previewUrls, setPreviewUrls] = useState<string[]>([]);
+  const [posting, setPosting] = useState(false);
+  const [postError, setPostError] = useState<string | null>(null);
+
+  // Inline Edit Post
+  const [editingPostId, setEditingPostId] = useState<string | null>(null);
+  const [editPostTitle, setEditPostTitle] = useState('');
+  const [editPostContent, setEditPostContent] = useState('');
+  const [savingPostEdit, setSavingPostEdit] = useState(false);
+
+  // Comment Input & @ Mentions
+  const [commentInputs, setCommentInputs] = useState<Record<string, string>>({});
+  const [activeCommentPostId, setActiveCommentPostId] = useState<string | null>(null);
+  const [commentCursorPos, setCommentCursorPos] = useState<number | null>(null);
+  const commentInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+
+  // Lightbox
+  const [lightboxImages, setLightboxImages] = useState<string[] | null>(null);
+  const [lightboxIdx, setLightboxIdx] = useState(0);
+
+  // 1-on-1 Chat State
+  const [memberSearch, setMemberSearch] = useState('');
+  const [presenceFilter, setPresenceFilter] = useState<'all' | 'online'>('all');
+  const [selectedPeer, setSelectedPeer] = useState<MemberDirectoryEntry | null>(null);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [chatText, setChatText] = useState('');
+  const [chatFile, setChatFile] = useState<File | null>(null);
+  const [chatFilePreview, setChatFilePreview] = useState<string | null>(null);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [sendingChat, setSendingChat] = useState(false);
+
+  const canModerate = currentUser.role === 'super_admin' || currentUser.role === 'elder';
+
+  const authorDirectoryByUid = useMemo(() => {
+    const map = new Map<string, { photoUrl?: string; username?: string }>();
+    for (const d of directory) {
+      map.set(d.uid, {
+        ...(d.photoUrl ? { photoUrl: d.photoUrl } : {}),
+        ...(d.username ? { username: d.username } : {}),
+      });
+    }
+    map.set(currentUser.uid, {
+      ...(currentUser.photoUrl ? { photoUrl: currentUser.photoUrl } : {}),
+      ...(currentUser.username ? { username: currentUser.username } : {}),
+    });
+    return map;
+  }, [directory, currentUser.uid, currentUser.photoUrl, currentUser.username]);
+
+  // Unified @mention catalog merging family members + active platform accounts
+  const mentionCatalog = useMemo<MentionCandidate[]>(() => {
+    const byNorm = new Map<string, MentionCandidate>();
+
+    for (const m of members) {
+      const norm = normalizeText(m.fullName);
+      if (!norm) continue;
+      byNorm.set(norm, {
+        key: `mem_${m.id}`,
+        displayName: m.fullName,
+        normalizedName: norm,
+        memberId: m.id,
+        ...(m.linkedUid ? { uid: m.linkedUid } : {}),
+        subtitle: `${m.memberCode} · Aldeia ${m.originVillage}`,
+        ...(m.photoUrl ? { photoUrl: m.photoUrl } : {}),
+      });
+    }
+
+    for (const d of directory) {
+      const norm = normalizeText(d.displayName);
+      if (!norm) continue;
+      const existing = byNorm.get(norm);
+      if (existing) {
+        if (!existing.uid) existing.uid = d.uid;
+        if (!existing.photoUrl && d.photoUrl) existing.photoUrl = d.photoUrl;
+      } else {
+        byNorm.set(norm, {
+          key: `usr_${d.uid}`,
+          displayName: d.displayName,
+          normalizedName: norm,
+          uid: d.uid,
+          subtitle: `${ROLE_DISPLAY[d.role]} · ${d.provinceOrCity || d.village}`,
+          ...(d.photoUrl ? { photoUrl: d.photoUrl } : {}),
+        });
+      }
+    }
+
+    return Array.from(byNorm.values()).sort((a, b) =>
+      a.displayName.localeCompare(b.displayName)
+    );
+  }, [members, directory]);
+
+  const extractMentionsFromText = (text: string) => {
+    const normContent = normalizeText(text);
+    const mentionedNames: string[] = [];
+    const mentionedMemberIds: string[] = [];
+    const mentionedUids: string[] = [];
+    const seenNames = new Set<string>();
+
+    for (const cand of mentionCatalog) {
+      if (normContent.includes(`@${cand.normalizedName}`)) {
+        if (!seenNames.has(cand.displayName) && mentionedNames.length < 20) {
+          seenNames.add(cand.displayName);
+          mentionedNames.push(cand.displayName.slice(0, 140));
+        }
+        if (
+          cand.memberId &&
+          !mentionedMemberIds.includes(cand.memberId) &&
+          mentionedMemberIds.length < 20
+        ) {
+          mentionedMemberIds.push(cand.memberId);
+        }
+        if (cand.uid && !mentionedUids.includes(cand.uid) && mentionedUids.length < 20) {
+          mentionedUids.push(cand.uid);
+        }
+      }
+    }
+
+    return { mentionedNames, mentionedMemberIds, mentionedUids };
+  };
+
+  const renderTextWithMentions = (text: string) => {
+    const names = mentionCatalog
+      .map((c) => c.displayName)
+      .filter((n) => n.length >= 2)
+      .sort((a, b) => b.length - a.length);
+
+    if (names.length === 0 || !text.includes('@')) {
+      return text;
+    }
+
+    const escaped = names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const regex = new RegExp(`(@(?:${escaped.join('|')}))`, 'gi');
+    const parts = text.split(regex);
+
+    return parts.map((part, idx) => {
+      if (part.startsWith('@') && part.length > 1) {
+        const cand = mentionCatalog.find(
+          (c) => normalizeText(c.displayName) === normalizeText(part.slice(1))
+        );
+        if (cand) {
+          if (cand.memberId && onOpenMemberProfile) {
+            return (
+              <button
+                key={`${part}_${idx}`}
+                type="button"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onOpenMemberProfile(cand.memberId!);
+                }}
+                title={`Abrir ficha familiar de ${cand.displayName}`}
+                className="inline-block px-1.5 py-0.5 rounded bg-[#DCEEFF] text-[#0A2E6E] font-bold hover:bg-[#155EEF] hover:text-white transition-colors"
+              >
+                {part}
+              </button>
+            );
+          }
+          return (
+            <span
+              key={`${part}_${idx}`}
+              className="inline-block px-1 py-0.5 rounded bg-[#DCEEFF] text-[#0A2E6E] font-bold"
+            >
+              {part}
+            </span>
+          );
+        }
+      }
+      return <React.Fragment key={idx}>{part}</React.Fragment>;
+    });
+  };
+
+  const postMentionTrigger = useMemo(() => {
+    if (!showPostMentionMenu) return null;
+    const trigger = getAtMentionQuery(postContent, postCursorPos);
+    if (!trigger) return null;
+    const q = normalizeText(trigger.query);
+    const matches = mentionCatalog
+      .filter((c) => !q || c.normalizedName.includes(q))
+      .slice(0, 6);
+    if (matches.length === 0) return null;
+    return { ...trigger, matches };
+  }, [showPostMentionMenu, postContent, postCursorPos, mentionCatalog]);
+
+  const activeCommentMentionTrigger = useMemo(() => {
+    if (!activeCommentPostId) return null;
+    const text = commentInputs[activeCommentPostId] || '';
+    const trigger = getAtMentionQuery(text, commentCursorPos);
+    if (!trigger) return null;
+    const q = normalizeText(trigger.query);
+    const matches = mentionCatalog
+      .filter((c) => !q || c.normalizedName.includes(q))
+      .slice(0, 6);
+    if (matches.length === 0) return null;
+    return { postId: activeCommentPostId, ...trigger, matches };
+  }, [activeCommentPostId, commentInputs, commentCursorPos, mentionCatalog]);
+
+  // Subscribe to Social Posts
+  useEffect(() => {
+    const q = query(
+      collection(db, 'posts'),
+      where('familyId', '==', FAMILY_ID),
+      limit(60)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<SocialPost, 'id'>),
+        }));
+        list.sort((a, b) => {
+          const ta = (a.createdAt as { seconds?: number })?.seconds || 0;
+          const tb = (b.createdAt as { seconds?: number })?.seconds || 0;
+          return tb - ta;
+        });
+        setPosts(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'posts')
+    );
+    return unsub;
+  }, []);
+
+  // Load user's reactions for visible posts
+  useEffect(() => {
+    let cancelled = false;
+    async function loadMyReactions() {
+      const next: Record<string, PostReaction | null> = {};
+      await Promise.all(
+        posts.slice(0, 25).map(async (p) => {
+          try {
+            const snap = await getDoc(doc(db, 'posts', p.id, 'reactions', currentUser.uid));
+            next[p.id] = snap.exists() ? (snap.data() as PostReaction) : null;
+          } catch {
+            next[p.id] = null;
+          }
+        })
+      );
+      if (!cancelled) setMyReactions(next);
+    }
+    if (posts.length > 0) void loadMyReactions();
+    return () => {
+      cancelled = true;
+    };
+  }, [posts, currentUser.uid]);
+
+  // Subscribe to comments and reactions breakdown of expanded post
+  useEffect(() => {
+    if (!expandedPostId) return;
+    const qComments = query(
+      collection(db, 'posts', expandedPostId, 'comments'),
+      where('familyId', '==', FAMILY_ID),
+      limit(100)
+    );
+    const unsubComments = onSnapshot(
+      qComments,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<PostComment, 'id'>),
+          }))
+          .sort((a, b) => {
+            const ta = (a.createdAt as { seconds?: number })?.seconds || 0;
+            const tb = (b.createdAt as { seconds?: number })?.seconds || 0;
+            return ta - tb;
+          });
+        setCommentsByPost((prev) => ({
+          ...prev,
+          [expandedPostId]: list,
+        }));
+      },
+      (err) =>
+        handleFirestoreError(err, OperationType.LIST, `posts/${expandedPostId}/comments`)
+    );
+
+    const qReactions = query(
+      collection(db, 'posts', expandedPostId, 'reactions'),
+      where('familyId', '==', FAMILY_ID),
+      limit(100)
+    );
+    const unsubReactions = onSnapshot(
+      qReactions,
+      (snap) => {
+        setReactionsByPost((prev) => ({
+          ...prev,
+          [expandedPostId]: snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<PostReaction, 'id'>),
+          })),
+        }));
+      },
+      () => undefined
+    );
+
+    return () => {
+      unsubComments();
+      unsubReactions();
+    };
+  }, [expandedPostId]);
+
+  // Subscribe to user's conversations
+  useEffect(() => {
+    const q = query(
+      collection(db, 'conversations'),
+      where('familyId', '==', FAMILY_ID),
+      where('participants', 'array-contains', currentUser.uid),
+      limit(50)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        setConversations(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<Conversation, 'id'>),
+          }))
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'conversations')
+    );
+    return unsub;
+  }, [currentUser.uid]);
+
+  const activeConvId = useMemo(() => {
+    if (!selectedPeer) return null;
+    return [currentUser.uid, selectedPeer.uid].sort().join('_');
+  }, [currentUser.uid, selectedPeer]);
+
+  // Subscribe to active 1-on-1 chat messages
+  useEffect(() => {
+    if (!activeConvId) {
+      setMessages([]);
+      return;
+    }
+    let unsub: (() => void) | undefined;
+    let cancelled = false;
+
+    async function watchChat() {
+      const convSnap = await getDoc(doc(db, 'conversations', activeConvId!));
+      if (cancelled || !convSnap.exists()) {
+        setMessages([]);
+        return;
+      }
+      const q = query(
+        collection(db, 'conversations', activeConvId!, 'messages'),
+        where('familyId', '==', FAMILY_ID),
+        limit(120)
+      );
+      unsub = onSnapshot(
+        q,
+        (snap) => {
+          const list = snap.docs
+            .map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<ChatMessage, 'id'>),
+            }))
+            .sort((a, b) => {
+              const ta = (a.createdAt as { seconds?: number })?.seconds || 0;
+              const tb = (b.createdAt as { seconds?: number })?.seconds || 0;
+              return ta - tb;
+            });
+          setMessages(list);
+        },
+        (err) =>
+          handleFirestoreError(
+            err,
+            OperationType.LIST,
+            `conversations/${activeConvId}/messages`
+          )
+      );
+    }
+
+    void watchChat();
+    return () => {
+      cancelled = true;
+      if (unsub) unsub();
+    };
+  }, [activeConvId]);
+
+  const handleFilesChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    setPostError(null);
+    const rawChosen = Array.from(e.target.files || []);
+    if (rawChosen.length === 0) return;
+
+    for (const f of rawChosen) {
+      if (f.size > MAX_IMAGE_UPLOAD_BYTES) {
+        setPostError(`A imagem "${f.name}" excede o limite de 15 MB por fotografia.`);
+        e.target.value = '';
+        return;
+      }
+    }
+
+    try {
+      const buffered = await cloneFileListToMemory(rawChosen);
+      const combined = [...selectedFiles, ...buffered].slice(0, MAX_POST_IMAGES);
+      if (selectedFiles.length + buffered.length > MAX_POST_IMAGES) {
+        setPostError(`Máximo de ${MAX_POST_IMAGES} fotografias por publicação.`);
+      }
+      setSelectedFiles(combined);
+      setPreviewUrls(combined.map((f) => URL.createObjectURL(f)));
+    } catch {
+      setPostError('Não foi possível ler os dados da imagem selecionada. Tente novamente.');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const removeSelectedFile = (idx: number) => {
+    const nextFiles = selectedFiles.filter((_, i) => i !== idx);
+    setSelectedFiles(nextFiles);
+    setPreviewUrls(nextFiles.map((f) => URL.createObjectURL(f)));
+  };
+
+  const handlePublishPost = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPostError(null);
+    if (!postContent.trim() && selectedFiles.length === 0) {
+      setPostError('Escreva uma mensagem ou selecione pelo menos uma imagem para publicar.');
+      return;
+    }
+
+    setPosting(true);
+    try {
+      const uploadedUrls: string[] = [];
+      let totalSizeBytes = 0;
+
+      if (selectedFiles.length > 0) {
+        for (const f of selectedFiles) {
+          const r = await uploadFamilyImage(f);
+          uploadedUrls.push(r.url);
+          totalSizeBytes += r.sizeBytes;
+        }
+      }
+
+      const postId = `post_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const now = serverTimestamp();
+      const cleanBody = sanitizeField(
+        postContent.trim() || 'Partilha fotográfica familiar',
+        FIELD_LIMITS.postContent
+      );
+      const { mentionedNames, mentionedMemberIds, mentionedUids } =
+        extractMentionsFromText(cleanBody);
+
+      await setDoc(doc(db, 'posts', postId), {
+        familyId: FAMILY_ID,
+        authorUid: currentUser.uid,
+        authorName: currentUser.displayName,
+        authorRole: currentUser.role,
+        ...(postLocation.trim()
+          ? { authorLocation: sanitizeField(postLocation, 100) }
+          : {}),
+        ...(postTitle.trim() ? { title: sanitizeField(postTitle, 160) } : {}),
+        content: cleanBody,
+        ...(mentionedNames.length > 0 ? { mentionedNames } : {}),
+        ...(mentionedMemberIds.length > 0 ? { mentionedMemberIds } : {}),
+        ...(mentionedUids.length > 0 ? { mentionedUids } : {}),
+        ...(uploadedUrls.length > 0
+          ? {
+              imageUrl: uploadedUrls[0],
+              imageUrls: uploadedUrls,
+              imageSizeBytes: totalSizeBytes,
+            }
+          : {}),
+        reactionsCount: 0,
+        commentsCount: 0,
+        approvedForHome: false,
+        approvedForOfficialDoc: false,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      setPostTitle('');
+      setPostContent('');
+      setShowPostMentionMenu(false);
+      setSelectedFiles([]);
+      setPreviewUrls([]);
+    } catch (err) {
+      setPostError(err instanceof Error ? err.message : 'Erro ao publicar.');
+    } finally {
+      setPosting(false);
+    }
+  };
+
+  const handleToggleReaction = async (post: SocialPost, reactionType: ReactionType) => {
+    const existing = myReactions[post.id];
+    const reactionRef = doc(db, 'posts', post.id, 'reactions', currentUser.uid);
+    const postRef = doc(db, 'posts', post.id);
+
+    try {
+      const batch = writeBatch(db);
+      if (existing && existing.reactionType === reactionType) {
+        batch.delete(reactionRef);
+        batch.update(postRef, {
+          reactionsCount: increment(-1),
+          updatedAt: serverTimestamp(),
+        });
+        setMyReactions((prev) => ({ ...prev, [post.id]: null }));
+      } else {
+        const nextReaction: PostReaction = {
+          id: currentUser.uid,
+          familyId: FAMILY_ID,
+          postId: post.id,
+          uid: currentUser.uid,
+          authorName: currentUser.displayName,
+          reactionType,
+          createdAt: serverTimestamp(),
+        };
+        batch.set(reactionRef, {
+          familyId: FAMILY_ID,
+          postId: post.id,
+          uid: currentUser.uid,
+          authorName: currentUser.displayName,
+          reactionType,
+          createdAt: serverTimestamp(),
+        });
+        if (!existing) {
+          batch.update(postRef, {
+            reactionsCount: increment(1),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.update(postRef, {
+            updatedAt: serverTimestamp(),
+          });
+        }
+        setMyReactions((prev) => ({ ...prev, [post.id]: nextReaction }));
+      }
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `posts/${post.id}/reactions`);
+    }
+  };
+
+  const handleAddComment = async (post: SocialPost) => {
+    const text = (commentInputs[post.id] || '').trim();
+    if (!text) return;
+    try {
+      const commentId = `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const cleanComment = sanitizeField(text, FIELD_LIMITS.commentText);
+      const { mentionedNames, mentionedMemberIds, mentionedUids } =
+        extractMentionsFromText(cleanComment);
+
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'posts', post.id, 'comments', commentId), {
+        familyId: FAMILY_ID,
+        postId: post.id,
+        authorUid: currentUser.uid,
+        authorName: currentUser.displayName,
+        authorRole: currentUser.role,
+        text: cleanComment,
+        ...(mentionedNames.length > 0 ? { mentionedNames } : {}),
+        ...(mentionedMemberIds.length > 0 ? { mentionedMemberIds } : {}),
+        ...(mentionedUids.length > 0 ? { mentionedUids } : {}),
+        approvedForHome: true,
+        createdAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'posts', post.id), {
+        commentsCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      setCommentInputs((prev) => ({ ...prev, [post.id]: '' }));
+      setActiveCommentPostId(null);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, `posts/${post.id}/comments`);
+    }
+  };
+
+  const handleToggleHomeApproval = async (post: SocialPost) => {
+    if (!canModerate) return;
+    const postImages = getPostImages(post);
+    if (!post.approvedForHome && postImages.length === 0) {
+      setPostError(
+        'Apenas publicações com pelo menos uma fotografia real podem ser aprovadas para a Página Principal.'
+      );
+      return;
+    }
+
+    try {
+      const nextApproved = !post.approvedForHome;
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'posts', post.id), {
+        approvedForHome: nextApproved,
+        approvedBy: currentUser.uid,
+        updatedAt: serverTimestamp(),
+      });
+
+      if (nextApproved) {
+        let topCommentText: string | undefined;
+        try {
+          const cmtSnap = await getDocs(
+            query(
+              collection(db, 'posts', post.id, 'comments'),
+              where('familyId', '==', FAMILY_ID),
+              limit(1)
+            )
+          );
+          if (!cmtSnap.empty) {
+            const c = cmtSnap.docs[0].data() as PostComment;
+            topCommentText = `${c.authorName}: ${c.text.slice(0, 140)}`;
+          }
+        } catch {
+          topCommentText = undefined;
+        }
+
+        batch.set(doc(db, 'publicHighlights', post.id), {
+          familyId: FAMILY_ID,
+          sourcePostId: post.id,
+          title: post.title || `Momento por ${post.authorName}`,
+          caption: post.content.slice(0, 580),
+          imageUrl: postImages[0],
+          imageUrls: postImages,
+          authorName: post.authorName,
+          reactionsCount: post.reactionsCount,
+          commentsCount: post.commentsCount,
+          ...(topCommentText ? { featuredComment: topCommentText } : {}),
+          approvedForPublic: true,
+          approvedByUid: currentUser.uid,
+          approvedByName: currentUser.displayName,
+          publishedAt: serverTimestamp(),
+        });
+      } else {
+        batch.delete(doc(db, 'publicHighlights', post.id));
+      }
+
+      await batch.commit();
+      await markFsMediaPublic(postImages, nextApproved);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `publicHighlights/${post.id}`);
+    }
+  };
+
+  const handleToggleOfficialApproval = async (post: SocialPost) => {
+    if (!canModerate) return;
+    try {
+      await updateDoc(doc(db, 'posts', post.id), {
+        approvedForOfficialDoc: !post.approvedForOfficialDoc,
+        approvedBy: currentUser.uid,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `posts/${post.id}`);
+    }
+  };
+
+  const handleSavePostEdit = async (post: SocialPost) => {
+    if (!canModerate && post.authorUid !== currentUser.uid) return;
+    const cleanBody = sanitizeField(editPostContent, FIELD_LIMITS.postContent);
+    if (!cleanBody) {
+      setPostError('O conteúdo da publicação não pode ficar vazio.');
+      return;
+    }
+    setSavingPostEdit(true);
+    setPostError(null);
+    try {
+      const { mentionedNames, mentionedMemberIds, mentionedUids } =
+        extractMentionsFromText(cleanBody);
+      await updateDoc(doc(db, 'posts', post.id), {
+        title: sanitizeField(editPostTitle, 160),
+        content: cleanBody,
+        mentionedNames,
+        mentionedMemberIds,
+        mentionedUids,
+        updatedAt: serverTimestamp(),
+      });
+      setEditingPostId(null);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `posts/${post.id}`);
+    } finally {
+      setSavingPostEdit(false);
+    }
+  };
+
+  const handleDeletePost = async (post: SocialPost) => {
+    if (!canModerate && post.authorUid !== currentUser.uid) return;
+    try {
+      await deleteDoc(doc(db, 'posts', post.id));
+      if (post.approvedForHome) {
+        await deleteDoc(doc(db, 'publicHighlights', post.id)).catch(() => undefined);
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `posts/${post.id}`);
+    }
+  };
+
+  const handleSendChatMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setChatError(null);
+    if (!selectedPeer || !activeConvId) return;
+    if (!chatText.trim() && !chatFile) return;
+
+    setSendingChat(true);
+    try {
+      let imageUrl: string | undefined;
+      if (chatFile) {
+        const up = await uploadFamilyImage(chatFile);
+        imageUrl = up.url;
+      }
+
+      const convRef = doc(db, 'conversations', activeConvId);
+      const convSnap = await getDoc(convRef);
+      const now = serverTimestamp();
+      const summaryText = sanitizeField(
+        chatText.trim() || 'Imagem partilhada',
+        400
+      );
+
+      if (!convSnap.exists()) {
+        await setDoc(convRef, {
+          familyId: FAMILY_ID,
+          participants: [currentUser.uid, selectedPeer.uid].sort(),
+          lastMessage: summaryText,
+          lastSenderUid: currentUser.uid,
+          createdAt: now,
+          updatedAt: now,
+        });
+      } else {
+        await updateDoc(convRef, {
+          lastMessage: summaryText,
+          lastSenderUid: currentUser.uid,
+          updatedAt: now,
+        });
+      }
+
+      const msgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      await setDoc(doc(db, 'conversations', activeConvId, 'messages', msgId), {
+        familyId: FAMILY_ID,
+        convId: activeConvId,
+        senderUid: currentUser.uid,
+        senderName: currentUser.displayName,
+        text: sanitizeField(chatText.trim() || 'Fotografia enviada', 1500),
+        ...(imageUrl ? { imageUrl } : {}),
+        createdAt: now,
+      });
+
+      setChatText('');
+      setChatFile(null);
+      setChatFilePreview(null);
+    } catch (error) {
+      if (error instanceof Error && !error.message.includes('Firestore')) {
+        setChatError(error.message);
+      } else {
+        handleFirestoreError(error, OperationType.WRITE, `conversations/${activeConvId}`);
+      }
+    } finally {
+      setSendingChat(false);
+    }
+  };
+
+  const conversationByPeerUid = useMemo(() => {
+    const map = new Map<string, Conversation>();
+    for (const c of conversations) {
+      const peerUid = c.participants.find((uid) => uid !== currentUser.uid);
+      if (peerUid) map.set(peerUid, c);
+    }
+    return map;
+  }, [conversations, currentUser.uid]);
+
+  const activeDirectoryPeers = useMemo(
+    () => directory.filter((m) => m.uid !== currentUser.uid && m.status === 'active'),
+    [directory, currentUser.uid]
+  );
+
+  const onlinePeersCount = useMemo(
+    () => activeDirectoryPeers.filter((m) => isPeerOnline(m)).length,
+    [activeDirectoryPeers]
+  );
+
+  const filteredPosts = useMemo(() => {
+    const q = normalizeText(postSearchQuery);
+    return posts.filter((p) => {
+      if (feedFilter === 'photos' && getPostImages(p).length === 0) return false;
+      if (feedFilter === 'home' && !p.approvedForHome) return false;
+      if (feedFilter === 'official' && !p.approvedForOfficialDoc) return false;
+      if (!q) return true;
+      const hay = normalizeText(
+        [
+          p.title || '',
+          p.content,
+          p.authorName,
+          p.authorLocation || '',
+          ...(p.mentionedNames || []),
+        ].join(' ')
+      );
+      return hay.includes(q);
+    });
+  }, [posts, feedFilter, postSearchQuery]);
+
+  const otherMembers = useMemo(() => {
+    const q = memberSearch.trim().toLowerCase();
+    return activeDirectoryPeers
+      .filter((m) => (presenceFilter === 'online' ? isPeerOnline(m) : true))
+      .filter(
+        (m) =>
+          !q ||
+          m.displayName.toLowerCase().includes(q) ||
+          (m.username || '').toLowerCase().includes(q) ||
+          m.village.toLowerCase().includes(q) ||
+          (m.country || '').toLowerCase().includes(q) ||
+          (m.provinceOrCity || '').toLowerCase().includes(q)
+      )
+      .sort((a, b) => {
+        const oa = isPeerOnline(a) ? 1 : 0;
+        const ob = isPeerOnline(b) ? 1 : 0;
+        if (oa !== ob) return ob - oa;
+        return a.displayName.localeCompare(b.displayName);
+      });
+  }, [activeDirectoryPeers, presenceFilter, memberSearch]);
+
+  return (
+    <div className="space-y-6">
+      {/* Header & Mode Switcher */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-[#0A2E6E]">
+            Rede Social & Conversas da Família
+          </h1>
+          <p className="text-sm text-slate-600 mt-1">
+            Publique várias fotos por publicação (até 15 MB cada), reaja, comente e veja membros online no chat.
+          </p>
+        </div>
+
+        <div className="flex items-center p-1 bg-white rounded-lg border border-[#DCE6F5] w-fit">
+          <button
+            type="button"
+            onClick={() => setTab('feed')}
+            className={`px-4 py-2 text-xs font-bold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              tab === 'feed' ? 'bg-[#155EEF] text-white' : 'text-slate-600 hover:text-[#0A2E6E]'
+            }`}
+          >
+            Mural & Publicações ({posts.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('chat')}
+            className={`px-4 py-2 text-xs font-bold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              tab === 'chat' ? 'bg-[#155EEF] text-white' : 'text-slate-600 hover:text-[#0A2E6E]'
+            }`}
+          >
+            Chat ({onlinePeersCount} online · {activeDirectoryPeers.length})
+          </button>
+        </div>
+      </div>
+
+      {/* FEED TAB */}
+      {tab === 'feed' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Compose Multi-Photo Card */}
+          <form
+            onSubmit={handlePublishPost}
+            className="lg:col-span-5 bg-white border border-[#DCE6F5] rounded-2xl p-5 space-y-4 lg:sticky lg:top-20"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2 text-[#0A2E6E]">
+                <Sparkles className="w-4 h-4 text-[#F4B400]" />
+                <h2 className="text-base font-bold">Nova Publicação Familiar</h2>
+              </div>
+              <span className="text-xs text-slate-500">Até {MAX_POST_IMAGES} fotos · 15 MB</span>
+            </div>
+
+            {postError && (
+              <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                {postError}
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Título (Opcional)
+              </label>
+              <input
+                type="text"
+                value={postTitle}
+                onChange={(e) => setPostTitle(e.target.value)}
+                maxLength={160}
+                placeholder="Ex: Encontro na Aldeia Tanga"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#155EEF]/30"
+              />
+            </div>
+
+            <div className="relative">
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Mensagem * (Use @ para identificar membros)
+                </label>
+                {mentionCatalog.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const prefix =
+                        postContent && !/\s$/.test(postContent) ? `${postContent} @` : `${postContent}@`;
+                      setPostContent(prefix);
+                      setPostCursorPos(prefix.length);
+                      setShowPostMentionMenu(true);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#155EEF] hover:underline"
+                  >
+                    <AtSign className="w-3 h-3" />
+                    <span>Identificar membro</span>
+                  </button>
+                )}
+              </div>
+              <textarea
+                rows={4}
+                value={postContent}
+                onChange={(e) => {
+                  setPostContent(e.target.value);
+                  setPostCursorPos(e.target.selectionStart);
+                  setShowPostMentionMenu(true);
+                }}
+                onClick={(e) => setPostCursorPos(e.currentTarget.selectionStart)}
+                onBlur={() => setTimeout(() => setShowPostMentionMenu(false), 180)}
+                maxLength={FIELD_LIMITS.postContent}
+                placeholder="Partilhe novidades, histórias ou escreva @Nome para identificar familiares..."
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#155EEF]/30"
+              />
+              {postMentionTrigger && (
+                <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-[#DCE6F5] rounded-xl shadow-lg max-h-48 overflow-y-auto">
+                  {postMentionTrigger.matches.map((cand) => (
+                    <button
+                      key={cand.key}
+                      type="button"
+                      onMouseDown={() => {
+                        const before = postContent.slice(0, postMentionTrigger.startIdx);
+                        const after = postContent.slice(postMentionTrigger.endIdx);
+                        const nextText = `${before}@${cand.displayName} ${after}`;
+                        setPostContent(nextText);
+                        setPostCursorPos(before.length + cand.displayName.length + 2);
+                        setShowPostMentionMenu(false);
+                      }}
+                      className="w-full text-left px-3 py-2 text-xs hover:bg-blue-50 flex items-center justify-between gap-2 border-b last:border-b-0 border-slate-100"
+                    >
+                      <span className="font-bold text-[#0A2E6E] truncate">
+                        @{cand.displayName}
+                      </span>
+                      <span className="text-[11px] text-slate-500 shrink-0">
+                        {cand.subtitle}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Local
+              </label>
+              <input
+                type="text"
+                value={postLocation}
+                onChange={(e) => setPostLocation(e.target.value)}
+                maxLength={100}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Fotografias (Pode selecionar várias ao mesmo tempo — Máx. 15 MB/foto)
+              </label>
+              <label className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl border border-dashed border-[#155EEF]/50 bg-[#F2F6FC] text-xs font-semibold text-[#0A2E6E] cursor-pointer hover:bg-blue-50 transition-colors">
+                <Upload className="w-4 h-4 text-[#155EEF]" />
+                <span>
+                  {selectedFiles.length > 0
+                    ? `${selectedFiles.length} foto(s) selecionada(s) — adicionar mais`
+                    : 'Escolher uma ou várias fotografias (até 15 MB)'}
+                </span>
+                <input
+                  type="file"
+                  multiple
+                  accept="image/jpeg,image/png,image/webp,image/gif"
+                  onChange={handleFilesChange}
+                  className="hidden"
+                />
+              </label>
+
+              {previewUrls.length > 0 && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 mt-3">
+                  {previewUrls.map((url, idx) => (
+                    <div
+                      key={url + idx}
+                      className="relative rounded-xl overflow-hidden border border-slate-200 aspect-square bg-slate-100"
+                    >
+                      <img
+                        src={url}
+                        alt={`Pré-visualização ${idx + 1}`}
+                        className="w-full h-full object-cover"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => removeSelectedFile(idx)}
+                        aria-label="Remover imagem"
+                        className="absolute top-1.5 right-1.5 p-1 rounded-full bg-slate-900/75 text-white hover:bg-slate-900"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="submit"
+              disabled={posting}
+              className="w-full py-2.5 px-4 rounded-lg bg-[#155EEF] text-white text-sm font-bold hover:bg-[#0A2E6E] disabled:opacity-60 transition-colors flex items-center justify-center gap-2"
+            >
+              <Send className="w-4 h-4" />
+              <span>{posting ? 'A enviar fotografias...' : 'Publicar na Rede Familiar'}</span>
+            </button>
+          </form>
+
+          {/* Posts Feed */}
+          <div className="lg:col-span-7 space-y-5">
+            {/* Feed Filter Bar & Search */}
+            <div className="bg-white border border-[#DCE6F5] rounded-2xl p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    { id: 'all', label: `Todas (${posts.length})` },
+                    { id: 'photos', label: 'Com Fotos' },
+                    { id: 'home', label: 'Página Principal' },
+                    { id: 'official', label: 'Doc. Oficial' },
+                  ].map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setFeedFilter(item.id as typeof feedFilter)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                        feedFilter === item.id
+                          ? 'bg-[#155EEF] text-white'
+                          : 'bg-[#F2F6FC] text-slate-600 hover:text-[#0A2E6E]'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+                {focusPostId && onClearFocusPost && (
+                  <button
+                    type="button"
+                    onClick={onClearFocusPost}
+                    className="text-xs font-semibold text-[#155EEF] hover:underline"
+                  >
+                    Ver todas
+                  </button>
+                )}
+              </div>
+
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={postSearchQuery}
+                  onChange={(e) => setPostSearchQuery(e.target.value)}
+                  placeholder="Filtrar publicações por título, autor, @menção ou texto..."
+                  className="w-full pl-8 pr-3 py-2 text-xs bg-[#F2F6FC] border border-[#DCE6F5] rounded-lg focus:outline-none focus:bg-white focus:border-[#155EEF]"
+                />
+              </div>
+            </div>
+
+            {filteredPosts.map((post) => {
+              const myReact = myReactions[post.id];
+              const isExpanded = expandedPostId === post.id;
+              const postComments = commentsByPost[post.id] || [];
+              const postReactionsList = reactionsByPost[post.id] || [];
+              const postImages = getPostImages(post);
+              const authorMeta = authorDirectoryByUid.get(post.authorUid);
+              const isEditingThisPost = editingPostId === post.id;
+              const canEditOrDelete = canModerate || post.authorUid === currentUser.uid;
+
+              return (
+                <article
+                  key={post.id}
+                  className={`bg-white border rounded-2xl overflow-hidden ${
+                    focusPostId === post.id
+                      ? 'border-[#155EEF] ring-2 ring-[#155EEF]/20'
+                      : 'border-[#DCE6F5]'
+                  }`}
+                >
+                  {/* Post Header */}
+                  <div className="p-5 pb-3 flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-3 min-w-0">
+                      <div className="w-10 h-10 rounded-full bg-[#DCEEFF] border border-[#DCE6F5] text-[#0A2E6E] font-bold text-xs flex items-center justify-center overflow-hidden shrink-0">
+                        {authorMeta?.photoUrl ? (
+                          <FamilyImage
+                            src={authorMeta.photoUrl}
+                            alt={post.authorName}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          post.authorName.slice(0, 2).toUpperCase()
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
+                          <span className="font-bold text-[#0A2E6E] text-sm">
+                            {post.authorName}
+                          </span>
+                          {authorMeta?.username && (
+                            <span className="font-mono text-[11px] text-slate-500">
+                              @{authorMeta.username}
+                            </span>
+                          )}
+                          <span aria-hidden="true">·</span>
+                          <span className="font-semibold text-[#155EEF]">
+                            {ROLE_DISPLAY[post.authorRole]}
+                          </span>
+                          {post.authorLocation && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{post.authorLocation}</span>
+                            </>
+                          )}
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                            <Clock className="w-3 h-3" />
+                            {formatRelativeOrDate(post.createdAt)}
+                          </span>
+                        </div>
+                        {post.title && !isEditingThisPost && (
+                          <h3 className="text-base font-bold text-slate-900 mt-1.5">
+                            {post.title}
+                          </h3>
+                        )}
+                      </div>
+                    </div>
+
+                    {canEditOrDelete && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isEditingThisPost) {
+                              setEditingPostId(null);
+                            } else {
+                              setEditingPostId(post.id);
+                              setEditPostTitle(post.title || '');
+                              setEditPostContent(post.content);
+                            }
+                          }}
+                          aria-label="Editar publicação"
+                          title="Editar publicação"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-[#155EEF] hover:bg-blue-50"
+                        >
+                          <Pencil className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeletePost(post)}
+                          aria-label="Apagar publicação"
+                          title="Apagar publicação"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Post Text or Inline Edit Form */}
+                  <div className="px-5 pb-4">
+                    {isEditingThisPost ? (
+                      <div className="space-y-2.5 bg-[#F2F6FC] border border-[#DCE6F5] rounded-xl p-3">
+                        <input
+                          type="text"
+                          value={editPostTitle}
+                          onChange={(e) => setEditPostTitle(e.target.value)}
+                          maxLength={160}
+                          placeholder="Título (Opcional)"
+                          className="w-full px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg"
+                        />
+                        <textarea
+                          rows={3}
+                          value={editPostContent}
+                          onChange={(e) => setEditPostContent(e.target.value)}
+                          maxLength={FIELD_LIMITS.postContent}
+                          className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                        />
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditingPostId(null)}
+                            className="px-3 py-1.5 text-xs font-semibold text-slate-600 rounded-lg hover:bg-slate-200/70"
+                          >
+                            Cancelar
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingPostEdit}
+                            onClick={() => void handleSavePostEdit(post)}
+                            className="px-3.5 py-1.5 text-xs font-bold bg-[#155EEF] text-white rounded-lg hover:bg-[#0A2E6E] disabled:opacity-60"
+                          >
+                            {savingPostEdit ? 'A guardar...' : 'Guardar Edição'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">
+                        {renderTextWithMentions(post.content)}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Multi-Photo Gallery */}
+                  {postImages.length === 1 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLightboxImages(postImages);
+                        setLightboxIdx(0);
+                      }}
+                      className="block w-full bg-slate-100 border-y border-slate-100"
+                    >
+                      <FamilyImage
+                        src={postImages[0]}
+                        alt={post.title || `Foto partilhada por ${post.authorName}`}
+                        referrerPolicy="no-referrer"
+                        className="w-full max-h-[460px] object-cover"
+                      />
+                    </button>
+                  )}
+
+                  {postImages.length > 1 && (
+                    <div
+                      className={`grid gap-1 bg-slate-100 border-y border-slate-100 ${
+                        postImages.length === 2 ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-3'
+                      }`}
+                    >
+                      {postImages.slice(0, 6).map((imgUrl, idx) => {
+                        const isLastVisible = idx === 5 && postImages.length > 6;
+                        return (
+                          <button
+                            key={imgUrl + idx}
+                            type="button"
+                            onClick={() => {
+                              setLightboxImages(postImages);
+                              setLightboxIdx(idx);
+                            }}
+                            className="relative aspect-[4/3] bg-slate-200 overflow-hidden group"
+                          >
+                            <FamilyImage
+                              src={imgUrl}
+                              alt={`${post.title || 'Foto'} (${idx + 1})`}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform"
+                            />
+                            {isLastVisible && (
+                              <span className="absolute inset-0 bg-slate-900/60 text-white font-extrabold text-lg flex items-center justify-center">
+                                +{postImages.length - 6}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Elder & Admin Governance Bar */}
+                  {(canModerate || post.approvedForHome || post.approvedForOfficialDoc) && (
+                    <div className="px-5 py-2.5 bg-[#F2F6FC] border-t border-[#DCE6F5] flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-3 text-slate-600">
+                        {post.approvedForHome && (
+                          <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                            <Eye className="w-3.5 h-3.5" />
+                            Visível na Página Principal
+                          </span>
+                        )}
+                        {post.approvedForOfficialDoc && (
+                          <span className="inline-flex items-center gap-1 font-semibold text-[#0A2E6E]">
+                            <FileCheck2 className="w-3.5 h-3.5 text-[#F4B400]" />
+                            No Documento Oficial
+                          </span>
+                        )}
+                      </div>
+
+                      {canModerate && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleHomeApproval(post)}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                              post.approvedForHome
+                                ? 'bg-red-50 text-red-700 hover:bg-red-100'
+                                : 'bg-white border border-[#DCE6F5] text-[#0A2E6E] hover:bg-blue-50'
+                            }`}
+                          >
+                            {post.approvedForHome ? (
+                              <>
+                                <EyeOff className="w-3.5 h-3.5" />
+                                <span>Retirar da Página Principal</span>
+                              </>
+                            ) : (
+                              <>
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                <span>Aprovar para Página Principal</span>
+                              </>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleOfficialApproval(post)}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                              post.approvedForOfficialDoc
+                                ? 'bg-amber-100 text-amber-900'
+                                : 'bg-white border border-[#DCE6F5] text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            <Award className="w-3.5 h-3.5" />
+                            <span>
+                              {post.approvedForOfficialDoc
+                                ? 'Retirar do Doc. Oficial'
+                                : 'Aprovar p/ Doc. Oficial'}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Reactions & Comments Bar */}
+                  <div className="px-5 py-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {REACTION_OPTIONS.map((opt) => {
+                        const active = myReact?.reactionType === opt.type;
+                        const countForType = isExpanded
+                          ? postReactionsList.filter((r) => r.reactionType === opt.type).length
+                          : 0;
+                        return (
+                          <button
+                            key={opt.type}
+                            type="button"
+                            onClick={() => void handleToggleReaction(post, opt.type)}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold border transition-colors ${
+                              active
+                                ? 'bg-[#155EEF] text-white border-[#155EEF]'
+                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            <span aria-hidden="true">{opt.icon}</span>
+                            <span>{opt.label}</span>
+                            {countForType > 0 && (
+                              <span className="ml-0.5 font-mono text-[10px] opacity-90">
+                                ({countForType})
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex items-center gap-4 text-xs text-slate-600 tabular-nums">
+                      <span className="inline-flex items-center gap-1 font-semibold">
+                        <ThumbsUp className="w-3.5 h-3.5 text-[#155EEF]" />
+                        {post.reactionsCount}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedPostId(isExpanded ? null : post.id)
+                        }
+                        className="inline-flex items-center gap-1 font-semibold text-[#0A2E6E] hover:underline"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        <span>{post.commentsCount} comentários</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Comments & Reactions Drawer */}
+                  {isExpanded && (
+                    <div className="px-5 py-4 bg-slate-50 border-t border-slate-200 space-y-3">
+                      {postReactionsList.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600 pb-2 border-b border-slate-200/80">
+                          <span className="font-semibold text-[#0A2E6E]">Reações:</span>
+                          {postReactionsList.slice(0, 8).map((r) => {
+                            const emoji =
+                              REACTION_OPTIONS.find((o) => o.type === r.reactionType)?.icon || '👍';
+                            return (
+                              <span
+                                key={r.id}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-slate-200"
+                              >
+                                <span aria-hidden="true">{emoji}</span>
+                                <span>{r.authorName}</span>
+                              </span>
+                            );
+                          })}
+                          {postReactionsList.length > 8 && (
+                            <span className="text-slate-500">
+                              +{postReactionsList.length - 8} mais
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="space-y-2 max-h-64 overflow-y-auto">
+                        {postComments.map((c) => {
+                          const cAuthorMeta = authorDirectoryByUid.get(c.authorUid);
+                          return (
+                            <div
+                              key={c.id}
+                              className="bg-white border border-slate-200 rounded-lg p-3 text-xs flex items-start justify-between gap-2.5"
+                            >
+                              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                                <div className="w-7 h-7 rounded-full bg-[#DCEEFF] border border-[#DCE6F5] text-[#0A2E6E] font-bold text-[10px] flex items-center justify-center overflow-hidden shrink-0">
+                                  {cAuthorMeta?.photoUrl ? (
+                                    <FamilyImage
+                                      src={cAuthorMeta.photoUrl}
+                                      alt={c.authorName}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    c.authorName.slice(0, 2).toUpperCase()
+                                  )}
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                    <span className="font-bold text-[#0A2E6E]">
+                                      {c.authorName}
+                                    </span>
+                                    <span className="text-[#155EEF] font-medium">
+                                      · {ROLE_DISPLAY[c.authorRole]}
+                                    </span>
+                                    <span className="text-slate-400">
+                                      · {formatRelativeOrDate(c.createdAt)}
+                                    </span>
+                                  </div>
+                                  <p className="text-slate-700 mt-1 leading-relaxed">
+                                    {renderTextWithMentions(c.text)}
+                                  </p>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const prefix = `@${c.authorName} `;
+                                      setCommentInputs((prev) => ({
+                                        ...prev,
+                                        [post.id]: prev[post.id]
+                                          ? `${prev[post.id].trimEnd()} ${prefix}`
+                                          : prefix,
+                                      }));
+                                      setActiveCommentPostId(post.id);
+                                      commentInputRefs.current[post.id]?.focus();
+                                    }}
+                                    className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[#155EEF] hover:underline"
+                                  >
+                                    <Reply className="w-3 h-3" />
+                                    <span>Responder</span>
+                                  </button>
+                                </div>
+                              </div>
+                              {(canModerate || c.authorUid === currentUser.uid) && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const batch = writeBatch(db);
+                                    batch.delete(
+                                      doc(db, 'posts', post.id, 'comments', c.id)
+                                    );
+                                    batch.update(doc(db, 'posts', post.id), {
+                                      commentsCount: increment(-1),
+                                      updatedAt: serverTimestamp(),
+                                    });
+                                    await batch.commit();
+                                  }}
+                                  aria-label="Remover comentário"
+                                  className="text-slate-400 hover:text-red-600 shrink-0"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                        {postComments.length === 0 && (
+                          <p className="text-xs text-slate-500">
+                            Seja o primeiro membro a comentar.
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="relative">
+                        <div className="flex gap-2">
+                          <input
+                            ref={(el) => {
+                              commentInputRefs.current[post.id] = el;
+                            }}
+                            type="text"
+                            value={commentInputs[post.id] || ''}
+                            onFocus={() => setActiveCommentPostId(post.id)}
+                            onBlur={() => setTimeout(() => setActiveCommentPostId(null), 180)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.shiftKey) {
+                                e.preventDefault();
+                                void handleAddComment(post);
+                              }
+                            }}
+                            onChange={(e) => {
+                              setCommentInputs((prev) => ({
+                                ...prev,
+                                [post.id]: e.target.value,
+                              }));
+                              setActiveCommentPostId(post.id);
+                              setCommentCursorPos(e.target.selectionStart);
+                            }}
+                            onClick={(e) => {
+                              setActiveCommentPostId(post.id);
+                              setCommentCursorPos(e.currentTarget.selectionStart);
+                            }}
+                            maxLength={FIELD_LIMITS.commentText}
+                            placeholder="Escrever comentário (Enter envia · @Nome identifica membros)..."
+                            className="flex-1 px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleAddComment(post)}
+                            className="px-3.5 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E]"
+                          >
+                            Comentar
+                          </button>
+                        </div>
+
+                        {activeCommentMentionTrigger &&
+                          activeCommentMentionTrigger.postId === post.id && (
+                            <div className="absolute left-0 right-0 bottom-full mb-1 z-30 bg-white border border-[#DCE6F5] rounded-xl shadow-lg max-h-40 overflow-y-auto">
+                              {activeCommentMentionTrigger.matches.map((cand) => (
+                                <button
+                                  key={cand.key}
+                                  type="button"
+                                  onMouseDown={() => {
+                                    const currentText = commentInputs[post.id] || '';
+                                    const before = currentText.slice(
+                                      0,
+                                      activeCommentMentionTrigger.startIdx
+                                    );
+                                    const after = currentText.slice(
+                                      activeCommentMentionTrigger.endIdx
+                                    );
+                                    const nextText = `${before}@${cand.displayName} ${after}`;
+                                    setCommentInputs((prev) => ({
+                                      ...prev,
+                                      [post.id]: nextText,
+                                    }));
+                                    setCommentCursorPos(
+                                      before.length + cand.displayName.length + 2
+                                    );
+                                    setActiveCommentPostId(null);
+                                  }}
+                                  className="w-full text-left px-3 py-2 text-xs hover:bg-blue-50 flex items-center justify-between gap-2 border-b last:border-b-0 border-slate-100"
+                                >
+                                  <span className="font-bold text-[#0A2E6E] truncate">
+                                    @{cand.displayName}
+                                  </span>
+                                  <span className="text-[11px] text-slate-500 shrink-0">
+                                    {cand.subtitle}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                      </div>
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+
+            {filteredPosts.length === 0 && (
+              <div className="bg-white border border-[#DCE6F5] rounded-2xl p-10 text-center space-y-2">
+                <ImageIcon className="w-10 h-10 text-slate-300 mx-auto" />
+                <p className="text-sm font-bold text-slate-800">
+                  {posts.length === 0
+                    ? 'Ainda não há publicações na rede familiar'
+                    : 'Nenhuma publicação corresponde aos filtros aplicados'}
+                </p>
+                <p className="text-xs text-slate-500">
+                  {posts.length === 0
+                    ? 'Publique fotografias reais (até 15 MB cada) ou uma mensagem ao lado para iniciar a interação.'
+                    : 'Limpe os filtros ou experimente outra pesquisa.'}
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* UPGRADED 1-ON-1 MEMBER CHAT TAB WITH ONLINE PRESENCE */}
+      {tab === 'chat' && (
+        <div className="bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden grid grid-cols-1 md:grid-cols-12 min-h-[580px]">
+          {/* Left Member Contacts & Presence List */}
+          <div className="md:col-span-5 lg:col-span-4 border-b md:border-b-0 md:border-r border-[#DCE6F5] flex flex-col">
+            <div className="p-4 border-b border-slate-100 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[#0A2E6E] font-bold text-sm">
+                  <Users className="w-4 h-4" />
+                  <span>Membros Cadastrados</span>
+                </div>
+                <span className="text-xs font-semibold text-emerald-700 tabular-nums">
+                  {onlinePeersCount} online agora
+                </span>
+              </div>
+
+              <div className="flex items-center p-1 bg-[#F2F6FC] rounded-lg border border-[#DCE6F5]">
+                <button
+                  type="button"
+                  onClick={() => setPresenceFilter('all')}
+                  className={`flex-1 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+                    presenceFilter === 'all'
+                      ? 'bg-white text-[#0A2E6E] shadow-sm'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  Todos ({activeDirectoryPeers.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPresenceFilter('online')}
+                  className={`flex-1 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+                    presenceFilter === 'online'
+                      ? 'bg-white text-emerald-700 shadow-sm'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  Online Agora ({onlinePeersCount})
+                </button>
+              </div>
+
+              <input
+                type="text"
+                value={memberSearch}
+                onChange={(e) => setMemberSearch(e.target.value)}
+                placeholder="Procurar por nome, aldeia ou país..."
+                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+              />
+            </div>
+
+            <div className="flex-1 divide-y divide-slate-100 overflow-y-auto max-h-[460px]">
+              {otherMembers.map((peer) => {
+                const active = selectedPeer?.uid === peer.uid;
+                const online = isPeerOnline(peer);
+                const conv = conversationByPeerUid.get(peer.uid);
+
+                return (
+                  <button
+                    key={peer.uid}
+                    type="button"
+                    onClick={() => setSelectedPeer(peer)}
+                    className={`w-full text-left p-3.5 transition-colors flex items-start gap-3 ${
+                      active ? 'bg-[#DCEEFF]/70' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="relative shrink-0">
+                      <div className="w-10 h-10 rounded-full bg-[#DCEEFF] border border-[#155EEF]/30 overflow-hidden flex items-center justify-center font-bold text-xs text-[#0A2E6E]">
+                        {peer.photoUrl ? (
+                          <FamilyImage
+                            src={peer.photoUrl}
+                            alt={peer.displayName}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          peer.displayName.slice(0, 2).toUpperCase()
+                        )}
+                      </div>
+                      <span
+                        title={online ? 'Online agora' : 'Offline'}
+                        className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white ${
+                          online ? 'bg-emerald-500' : 'bg-slate-300'
+                        }`}
+                      />
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="font-bold text-sm text-[#0A2E6E] truncate">
+                          {peer.displayName}
+                        </p>
+                        <span
+                          className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ${getLineageBadgeClasses(
+                            peer.lineageType
+                          )}`}
+                        >
+                          {getLineageShortLabel(peer.lineageType, peer.profileCategory)}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 mt-0.5 truncate">
+                        <span>{ROLE_DISPLAY[peer.role]}</span>
+                        <span className="mx-1" aria-hidden="true">·</span>
+                        <span>
+                          {peer.provinceOrCity || peer.village}
+                          {peer.country ? `, ${peer.country}` : ''}
+                        </span>
+                      </p>
+                      {conv && (
+                        <p className="text-xs text-slate-600 mt-1 truncate">
+                          {conv.lastSenderUid === currentUser.uid ? 'Você: ' : ''}
+                          {conv.lastMessage}
+                        </p>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+
+              {otherMembers.length === 0 && (
+                <div className="p-6 text-xs text-slate-500 text-center leading-relaxed">
+                  {presenceFilter === 'online'
+                    ? 'Nenhum outro membro ativo está online neste momento. Alterne para "Todos" para enviar uma mensagem a qualquer membro cadastrado.'
+                    : 'Assim que outros membros forem aprovados pelo Administrador ou Mais Velhos, aparecerão aqui para conversa direta.'}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right Chat Conversation */}
+          <div className="md:col-span-7 lg:col-span-8 flex flex-col justify-between bg-[#F2F6FC]/50">
+            {!selectedPeer ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+                <MessageSquare className="w-10 h-10 text-[#155EEF]/40 mb-3" />
+                <p className="text-sm font-bold text-[#0A2E6E]">
+                  Selecione um membro cadastrado para conversar
+                </p>
+                <p className="text-xs text-slate-500 mt-1 max-w-sm">
+                  Pode visualizar os membros que estão online agora e conversar em privado com qualquer familiar, amigo ou convidado aprovado.
+                </p>
+              </div>
+            ) : (
+              <>
+                <div className="px-5 py-3.5 bg-white border-b border-[#DCE6F5] flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-full bg-[#DCEEFF] overflow-hidden flex items-center justify-center text-xs font-bold text-[#0A2E6E] shrink-0">
+                      {selectedPeer.photoUrl ? (
+                        <FamilyImage
+                          src={selectedPeer.photoUrl}
+                          alt={selectedPeer.displayName}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        selectedPeer.displayName.slice(0, 2).toUpperCase()
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="font-bold text-sm text-[#0A2E6E] truncate">
+                        {selectedPeer.displayName}
+                      </h3>
+                      <p className="text-xs text-slate-500 truncate">
+                        {isPeerOnline(selectedPeer) ? (
+                          <span className="text-emerald-700 font-semibold">Online agora</span>
+                        ) : (
+                          <span>Offline</span>
+                        )}
+                        <span className="mx-1.5" aria-hidden="true">·</span>
+                        <span>{ROLE_DISPLAY[selectedPeer.role]}</span>
+                        <span className="mx-1.5" aria-hidden="true">·</span>
+                        <span>
+                          {selectedPeer.provinceOrCity || selectedPeer.village}
+                          {selectedPeer.country ? `, ${selectedPeer.country}` : ''}
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex-1 p-5 space-y-3 overflow-y-auto max-h-[410px]">
+                  {messages.map((m) => {
+                    const isMine = m.senderUid === currentUser.uid;
+                    return (
+                      <div
+                        key={m.id}
+                        className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
+                      >
+                        <div
+                          className={`max-w-[78%] rounded-xl px-4 py-2.5 text-sm space-y-2 ${
+                            isMine
+                              ? 'bg-[#155EEF] text-white'
+                              : 'bg-white border border-[#DCE6F5] text-slate-800'
+                          }`}
+                        >
+                          {m.imageUrl && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setLightboxImages([m.imageUrl!]);
+                                setLightboxIdx(0);
+                              }}
+                              className="block"
+                            >
+                              <FamilyImage
+                                src={m.imageUrl}
+                                alt="Anexo de conversa"
+                                referrerPolicy="no-referrer"
+                                className="rounded-lg max-h-52 object-cover"
+                              />
+                            </button>
+                          )}
+                          <p className="leading-relaxed">{renderTextWithMentions(m.text)}</p>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {messages.length === 0 && (
+                    <p className="text-center text-xs text-slate-500 pt-10">
+                      Inicie uma conversa com {selectedPeer.displayName}.
+                    </p>
+                  )}
+                </div>
+
+                {(chatError || chatFilePreview) && (
+                  <div className="px-4 py-2 bg-white border-t border-[#DCE6F5] space-y-2">
+                    {chatError && (
+                      <div className="px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                        {chatError}
+                      </div>
+                    )}
+                    {chatFilePreview && chatFile && (
+                      <div className="flex items-center justify-between gap-3 p-2 rounded-lg bg-[#F2F6FC] border border-[#DCE6F5]">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <img
+                            src={chatFilePreview}
+                            alt="Pré-visualização de foto"
+                            className="w-11 h-11 rounded-md object-cover border border-slate-200 shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-[#0A2E6E] truncate">
+                              {chatFile.name}
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              {(chatFile.size / (1024 * 1024)).toFixed(2)} MB · Pronta a enviar
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setChatFile(null);
+                            setChatFilePreview(null);
+                          }}
+                          aria-label="Remover foto anexada"
+                          className="p-1.5 rounded-lg text-slate-500 hover:text-red-600 hover:bg-red-50 shrink-0"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <form
+                  onSubmit={handleSendChatMessage}
+                  className="p-4 bg-white border-t border-[#DCE6F5] flex items-center gap-2"
+                >
+                  <label
+                    title="Anexar fotografia até 15 MB"
+                    className="p-2 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer shrink-0"
+                  >
+                    <Paperclip className="w-4 h-4" />
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,image/gif"
+                      onChange={async (e) => {
+                        setChatError(null);
+                        const raw = e.target.files?.[0];
+                        if (!raw) return;
+                        if (raw.size > MAX_IMAGE_UPLOAD_BYTES) {
+                          setChatError(
+                            `A imagem "${raw.name}" excede o limite de 15 MB por fotografia.`
+                          );
+                          e.target.value = '';
+                          return;
+                        }
+                        try {
+                          const buffered = await cloneFileToMemory(raw);
+                          setChatFile(buffered);
+                          setChatFilePreview(URL.createObjectURL(buffered));
+                        } catch {
+                          setChatError('Não foi possível ler os dados da imagem.');
+                        } finally {
+                          e.target.value = '';
+                        }
+                      }}
+                      className="hidden"
+                    />
+                  </label>
+                  <input
+                    type="text"
+                    value={chatText}
+                    onChange={(e) => setChatText(e.target.value)}
+                    maxLength={1500}
+                    placeholder={
+                      chatFile
+                        ? `Fotografia selecionada — adicione uma mensagem...`
+                        : `Escrever mensagem para ${selectedPeer.displayName}...`
+                    }
+                    className="flex-1 px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                  <button
+                    type="submit"
+                    disabled={sendingChat}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] disabled:opacity-60 whitespace-nowrap"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{sendingChat ? 'A enviar...' : 'Enviar'}</span>
+                  </button>
+                </form>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Multi-photo Lightbox */}
+      {lightboxImages && lightboxImages.length > 0 && (
+        <div className="fixed inset-0 z-50 bg-slate-950/90 flex items-center justify-center p-4">
+          <button
+            type="button"
+            onClick={() => setLightboxImages(null)}
+            aria-label="Fechar galeria"
+            className="absolute top-4 right-4 p-2 rounded-full bg-white/15 text-white hover:bg-white/25"
+          >
+            <X className="w-5 h-5" />
+          </button>
+          <div className="max-w-4xl w-full space-y-3">
+            <FamilyImage
+              src={lightboxImages[lightboxIdx]}
+              alt="Fotografia ampliada"
+              referrerPolicy="no-referrer"
+              className="w-full max-h-[75vh] object-contain rounded-xl bg-black/40"
+            />
+            {lightboxImages.length > 1 && (
+              <div className="flex items-center justify-center gap-2 overflow-x-auto py-1">
+                {lightboxImages.map((url, idx) => (
+                  <button
+                    key={url + idx}
+                    type="button"
+                    onClick={() => setLightboxIdx(idx)}
+                    className={`w-16 h-12 rounded-lg overflow-hidden border-2 shrink-0 ${
+                      idx === lightboxIdx ? 'border-[#F4B400]' : 'border-transparent opacity-60'
+                    }`}
+                  >
+                    <FamilyImage
+                      src={url}
+                      alt={`Miniatura ${idx + 1}`}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

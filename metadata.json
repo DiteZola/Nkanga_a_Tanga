@@ -1,0 +1,6 @@
+{
+  "name": "Família Ne Nkanga — Aldeia Tanga",
+  "description": "Plataforma digital de cadastro genealógico anti-duplicidade, histórico familiar, caixa da família, empresas, eventos, documentos em PDF e comunicações da Família Ne Nkanga (Aldeia Tanga, Zaire, Angola).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

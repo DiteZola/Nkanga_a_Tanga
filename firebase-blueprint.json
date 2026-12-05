@@ -1,0 +1,685 @@
+{
+  "entities": {
+    "SystemBootstrap": {
+      "title": "SystemBootstrap",
+      "description": "One-time lock recording the first registered administrator.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "adminUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "adminEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "adminUid", "adminEmail", "createdAt"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Explicit super administrator record for Família Ne Nkanga.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "grantedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "grantedBy", "createdAt"]
+    },
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Authenticated user account, RBAC role, personal identity, and lineage classification.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "familyId": { "type": "string", "enum": ["ne-nkanga"], "maxLength": 32 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 40 },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["super_admin", "elder", "treasurer", "secretary", "member"] },
+        "status": { "type": "string", "enum": ["active", "pending", "suspended", "rejected"] },
+        "profileCategory": { "type": "string", "enum": ["familia", "amigo", "convidado"] },
+        "lineageType": { "type": "string", "enum": ["familia_materna", "filho_paterno", "neto_geracao", "conjuge", "amigo", "convidado"] },
+        "familyName": { "type": "string", "maxLength": 80 },
+        "fatherFamilyName": { "type": "string", "maxLength": 80 },
+        "motherFamilyName": { "type": "string", "maxLength": 80 },
+        "village": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "fatherName": { "type": "string", "maxLength": 140 },
+        "motherName": { "type": "string", "maxLength": 140 },
+        "fatherVillage": { "type": "string", "maxLength": 80 },
+        "motherVillage": { "type": "string", "maxLength": 80 },
+        "country": { "type": "string", "maxLength": 80 },
+        "provinceOrCity": { "type": "string", "maxLength": 100 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "maxLength": 240 },
+        "birthDate": { "type": "string", "maxLength": 16 },
+        "gender": { "type": "string", "enum": ["M", "F"] },
+        "documentType": { "type": "string", "enum": ["BI", "Passaporte", "Cedula", "CartaoResidencia", "Outro"] },
+        "documentNumber": { "type": "string", "maxLength": 40 },
+        "photoUrl": { "type": "string", "maxLength": 400 },
+        "linkedMemberId": { "type": "string", "maxLength": 128 },
+        "approvedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "familyId", "displayName", "email", "role", "status", "village", "createdAt", "updatedAt"]
+    },
+    "UsernameIndex": {
+      "title": "UsernameIndex",
+      "description": "Publicly queryable by exact document ID to resolve username login to account email without listing users.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "username": { "type": "string", "minLength": 3, "maxLength": 40 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "username", "uid", "email", "createdAt"]
+    },
+    "MediaAsset": {
+      "title": "MediaAsset",
+      "description": "Cloud fallback compressed image document referenced via fsmedia://{id}.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "uploaderUid": { "type": "string", "maxLength": 128 },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png", "image/webp", "image/gif"] },
+        "dataUrl": { "type": "string", "minLength": 20, "maxLength": 900000 },
+        "sizeBytes": { "type": "integer" },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "uploaderUid", "mimeType", "dataUrl", "sizeBytes", "isPublic", "createdAt"]
+    },
+    "MemberDirectoryEntry": {
+      "title": "MemberDirectoryEntry",
+      "description": "Non-PII directory of approved members with online presence and lineage classification for chat.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "username": { "type": "string", "maxLength": 40 },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["super_admin", "elder", "treasurer", "secretary", "member"] },
+        "profileCategory": { "type": "string", "enum": ["familia", "amigo", "convidado"] },
+        "lineageType": { "type": "string", "enum": ["familia_materna", "filho_paterno", "neto_geracao", "conjuge", "amigo", "convidado"] },
+        "familyName": { "type": "string", "maxLength": 80 },
+        "village": { "type": "string", "maxLength": 80 },
+        "country": { "type": "string", "maxLength": 80 },
+        "provinceOrCity": { "type": "string", "maxLength": 100 },
+        "photoUrl": { "type": "string", "maxLength": 400 },
+        "isOnline": { "type": "boolean" },
+        "lastSeenAt": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "familyId", "displayName", "role", "village", "status", "updatedAt"]
+    },
+    "FamilySettings": {
+      "title": "FamilySettings",
+      "description": "Public institutional identity and mission of Família Ne Nkanga.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "familyName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "village": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "region": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "motto": { "type": "string", "minLength": 5, "maxLength": 240 },
+        "mission": { "type": "string", "minLength": 5, "maxLength": 500 },
+        "currency": { "type": "string", "enum": ["AOA", "EUR", "USD"] },
+        "heroImageUrl": { "type": "string", "maxLength": 400 },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "familyName", "village", "region", "country", "motto", "mission", "currency", "updatedBy", "updatedAt"]
+    },
+    "PublicHighlight": {
+      "title": "PublicHighlight",
+      "description": "Elder/Admin approved non-compromising image highlights displayed on the public landing page.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "sourcePostId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "caption": { "type": "string", "minLength": 2, "maxLength": 600 },
+        "imageUrl": { "type": "string", "maxLength": 400 },
+        "imageUrls": { "type": "array" },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "reactionsCount": { "type": "integer" },
+        "commentsCount": { "type": "integer" },
+        "featuredComment": { "type": "string", "maxLength": 300 },
+        "approvedForPublic": { "type": "boolean" },
+        "approvedByUid": { "type": "string", "maxLength": 128 },
+        "approvedByName": { "type": "string", "maxLength": 120 },
+        "publishedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "title", "caption", "imageUrl", "authorName", "reactionsCount", "commentsCount", "approvedForPublic", "approvedByUid", "approvedByName", "publishedAt"]
+    },
+    "PublicEvent": {
+      "title": "PublicEvent",
+      "description": "Publicly visible family events and non-sensitive milestones.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "sourceEventId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "eventType": { "type": "string", "enum": ["Historia", "Assembleia", "Casamento", "Nascimento", "Homenagem", "Encontro Diaspora"] },
+        "date": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "location": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "summary": { "type": "string", "minLength": 5, "maxLength": 600 },
+        "approvedForPublic": { "type": "boolean" },
+        "approvedByUid": { "type": "string", "maxLength": 128 },
+        "publishedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "title", "eventType", "date", "location", "summary", "approvedForPublic", "approvedByUid", "publishedAt"]
+    },
+    "SocialPost": {
+      "title": "SocialPost",
+      "description": "Internal family social network post supporting multiple photos (up to 15 MB each).",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "authorUid": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "authorRole": { "type": "string", "enum": ["super_admin", "elder", "treasurer", "secretary", "member"] },
+        "authorLocation": { "type": "string", "maxLength": 100 },
+        "title": { "type": "string", "maxLength": 160 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "imageUrl": { "type": "string", "maxLength": 400 },
+        "imageUrls": { "type": "array" },
+        "imageSizeBytes": { "type": "integer" },
+        "mentionedNames": { "type": "array" },
+        "mentionedMemberIds": { "type": "array" },
+        "mentionedUids": { "type": "array" },
+        "reactionsCount": { "type": "integer" },
+        "commentsCount": { "type": "integer" },
+        "approvedForHome": { "type": "boolean" },
+        "approvedForOfficialDoc": { "type": "boolean" },
+        "approvedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "authorUid", "authorName", "authorRole", "content", "reactionsCount", "commentsCount", "approvedForHome", "approvedForOfficialDoc", "createdAt", "updatedAt"]
+    },
+    "PostComment": {
+      "title": "PostComment",
+      "description": "Comment on a family social post.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "postId": { "type": "string", "maxLength": 128 },
+        "authorUid": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "authorRole": { "type": "string", "enum": ["super_admin", "elder", "treasurer", "secretary", "member"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 800 },
+        "mentionedNames": { "type": "array" },
+        "mentionedMemberIds": { "type": "array" },
+        "mentionedUids": { "type": "array" },
+        "approvedForHome": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "postId", "authorUid", "authorName", "authorRole", "text", "approvedForHome", "createdAt"]
+    },
+    "PostReaction": {
+      "title": "PostReaction",
+      "description": "Member reaction on a family social post.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "postId": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "reactionType": { "type": "string", "enum": ["like", "love", "pride", "celebrate"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "postId", "uid", "authorName", "reactionType", "createdAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "1-on-1 direct chat metadata between two family members.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "participants": { "type": "array" },
+        "lastMessage": { "type": "string", "maxLength": 400 },
+        "lastSenderUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "participants", "lastMessage", "lastSenderUid", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Direct message inside a 1-on-1 member conversation.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "convId": { "type": "string", "maxLength": 128 },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "text": { "type": "string", "maxLength": 1500 },
+        "imageUrl": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "convId", "senderUid", "senderName", "text", "createdAt"]
+    },
+    "FamilyMember": {
+      "title": "FamilyMember",
+      "description": "Genealogical and geographic record for a Família Ne Nkanga member (non-PII core).",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "memberCode": { "type": "string", "minLength": 4, "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
+        "fullName": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "normalizedName": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "gender": { "type": "string", "enum": ["M", "F"] },
+        "birthDate": { "type": "string", "minLength": 4, "maxLength": 16 },
+        "vitalStatus": { "type": "string", "enum": ["alive", "deceased"] },
+        "platformAccessStatus": { "type": "string", "enum": ["active_user", "offline_no_phone", "not_registered_yet"] },
+        "linkedUid": { "type": "string", "maxLength": 128 },
+        "generation": { "type": "integer" },
+        "lineageType": { "type": "string", "enum": ["familia_materna", "filho_paterno", "neto_geracao", "conjuge", "amigo", "convidado"] },
+        "username": { "type": "string", "maxLength": 40 },
+        "familyName": { "type": "string", "maxLength": 80 },
+        "fatherFamilyName": { "type": "string", "maxLength": 80 },
+        "motherFamilyName": { "type": "string", "maxLength": 80 },
+        "branchName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "fatherId": { "type": "string", "maxLength": 128 },
+        "motherId": { "type": "string", "maxLength": 128 },
+        "spouseId": { "type": "string", "maxLength": 128 },
+        "fatherName": { "type": "string", "maxLength": 140 },
+        "motherName": { "type": "string", "maxLength": 140 },
+        "fatherVillage": { "type": "string", "maxLength": 80 },
+        "motherVillage": { "type": "string", "maxLength": 80 },
+        "residesInAngola": { "type": "boolean" },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "provinceOrCity": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "originVillage": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "occupation": { "type": "string", "maxLength": 120 },
+        "biography": { "type": "string", "maxLength": 1000 },
+        "documentHash": { "type": "string", "maxLength": 128 },
+        "identitySignature": { "type": "string", "minLength": 6, "maxLength": 128 },
+        "photoUrl": { "type": "string", "maxLength": 400 },
+        "approvedForOfficialDoc": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "memberCode", "fullName", "normalizedName", "gender", "birthDate", "vitalStatus", "generation", "branchName", "residesInAngola", "country", "provinceOrCity", "originVillage", "identitySignature", "createdBy", "createdAt", "updatedAt"]
+    },
+    "MemberContact": {
+      "title": "MemberContact",
+      "description": "Isolated PII contact and civil ID record for a family member.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "memberId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "documentType": { "type": "string", "enum": ["BI", "Passaporte", "Cedula", "CartaoResidencia", "Outro"] },
+        "documentNumber": { "type": "string", "maxLength": 40 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 160 },
+        "address": { "type": "string", "maxLength": 240 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "memberId", "ownerUid", "documentType", "updatedAt"]
+    },
+    "MemberIdentityIndex": {
+      "title": "MemberIdentityIndex",
+      "description": "Atomic uniqueness lock preventing duplicate registration of the same person or civil ID.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "indexType": { "type": "string", "enum": ["signature", "document"] },
+        "memberId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "provinceOrCity": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "indexType", "memberId", "fullName", "country", "provinceOrCity", "createdBy", "createdAt"]
+    },
+    "Contribution": {
+      "title": "Contribution",
+      "description": "Member financial contribution, event revenue, or loan settlement to the family treasury.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "memberId": { "type": "string", "maxLength": 128 },
+        "memberName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "originRegion": { "type": "string", "enum": ["Angola", "Diaspora"] },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "category": { "type": "string", "enum": ["Quota Mensal", "Fundo Aldeia Tanga", "Fundo Solidario", "Fundo Educacao", "Empresa Familiar", "Doacao Especial", "Receita de Evento", "Liquidacao Emprestimo", "Emprestimo Recebido"] },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "enum": ["AOA", "EUR", "USD"] },
+        "amountAOA": { "type": "number" },
+        "date": { "type": "string", "minLength": 8, "maxLength": 16 },
+        "reference": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["confirmed", "pending"] },
+        "notes": { "type": "string", "maxLength": 300 },
+        "eventId": { "type": "string", "maxLength": 128 },
+        "eventTitle": { "type": "string", "maxLength": 160 },
+        "loanId": { "type": "string", "maxLength": 128 },
+        "recordedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "memberName", "originRegion", "country", "category", "amount", "currency", "amountAOA", "date", "status", "recordedBy", "createdAt", "updatedAt"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Treasury expense disbursement, event cost, or loan/debt disbursement.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "title": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "category": { "type": "string", "enum": ["Apoio Social", "Saude", "Educacao", "Infraestrutura Tanga", "Eventos Familiares", "Administrativo", "Concessao Emprestimo", "Liquidacao Divida"] },
+        "amountAOA": { "type": "number" },
+        "date": { "type": "string", "minLength": 8, "maxLength": 16 },
+        "beneficiary": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "status": { "type": "string", "enum": ["approved", "paid", "pending"] },
+        "notes": { "type": "string", "maxLength": 400 },
+        "eventId": { "type": "string", "maxLength": 128 },
+        "eventTitle": { "type": "string", "maxLength": 160 },
+        "loanId": { "type": "string", "maxLength": 128 },
+        "recordedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "title", "category", "amountAOA", "date", "beneficiary", "status", "recordedBy", "createdAt", "updatedAt"]
+    },
+    "FamilyLoan": {
+      "title": "FamilyLoan",
+      "description": "Loans granted by the family treasury or debts owed by the family, with settlement tracking.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "loanType": { "type": "string", "enum": ["emprestimo_concedido", "divida_contraida"] },
+        "partyName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "memberId": { "type": "string", "maxLength": 128 },
+        "eventId": { "type": "string", "maxLength": 128 },
+        "eventTitle": { "type": "string", "maxLength": 160 },
+        "principalAOA": { "type": "number" },
+        "paidAmountAOA": { "type": "number" },
+        "remainingAmountAOA": { "type": "number" },
+        "date": { "type": "string", "minLength": 8, "maxLength": 16 },
+        "dueDate": { "type": "string", "maxLength": 16 },
+        "purpose": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "status": { "type": "string", "enum": ["active", "partially_paid", "settled"] },
+        "recordedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "loanType", "partyName", "principalAOA", "paidAmountAOA", "remainingAmountAOA", "date", "purpose", "status", "recordedBy", "createdAt", "updatedAt"]
+    },
+    "LoanSettlement": {
+      "title": "LoanSettlement",
+      "description": "Partial or full settlement record for a family loan or debt.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "loanId": { "type": "string", "maxLength": 128 },
+        "amountAOA": { "type": "number" },
+        "date": { "type": "string", "minLength": 8, "maxLength": 16 },
+        "paymentMethod": { "type": "string", "enum": ["Dinheiro", "Transferencia", "Multicaixa", "Outro"] },
+        "treasuryPosted": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 300 },
+        "recordedBy": { "type": "string", "maxLength": 128 },
+        "recordedByName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "loanId", "amountAOA", "date", "paymentMethod", "treasuryPosted", "recordedBy", "recordedByName", "createdAt"]
+    },
+    "FamilyEnterprise": {
+      "title": "FamilyEnterprise",
+      "description": "Family-owned businesses, cooperatives, and ventures in Angola and abroad.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "name": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "sector": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "location": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "inAngola": { "type": "boolean" },
+        "managerName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "managerMemberId": { "type": "string", "maxLength": 128 },
+        "annualContributionAOA": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "planning", "paused"] },
+        "description": { "type": "string", "maxLength": 500 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "name", "sector", "location", "inAngola", "managerName", "annualContributionAOA", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "FamilyEvent": {
+      "title": "FamilyEvent",
+      "description": "Historical milestones and upcoming family events.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "title": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "eventType": { "type": "string", "enum": ["Historia", "Assembleia", "Casamento", "Nascimento", "Homenagem", "Encontro Diaspora"] },
+        "date": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "location": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "isHistorical": { "type": "boolean" },
+        "approvedForPublic": { "type": "boolean" },
+        "approvedForOfficialDoc": { "type": "boolean" },
+        "summary": { "type": "string", "minLength": 5, "maxLength": 1200 },
+        "imageUrls": { "type": "array" },
+        "attendeesCount": { "type": "integer" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "title", "eventType", "date", "location", "isHistorical", "summary", "createdBy", "createdAt", "updatedAt"]
+    },
+    "EventAttendance": {
+      "title": "EventAttendance",
+      "description": "Attendance record for a family event with profile photo and family name for PDF reports.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "eventId": { "type": "string", "maxLength": 128 },
+        "memberId": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "familyName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "photoUrl": { "type": "string", "maxLength": 400 },
+        "village": { "type": "string", "maxLength": 80 },
+        "lineageLabel": { "type": "string", "maxLength": 80 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "markedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "eventId", "fullName", "familyName", "markedByUid", "createdAt"]
+    },
+    "FamilyDocument": {
+      "title": "FamilyDocument",
+      "description": "Official family documents, minutes, and heritage certificates.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "title": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "category": { "type": "string", "enum": ["Ata", "Estatuto", "Certidao", "Relatorio Financeiro", "Historia", "Outro"] },
+        "referenceCode": { "type": "string", "maxLength": 40 },
+        "issueDate": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "summary": { "type": "string", "minLength": 5, "maxLength": 1500 },
+        "approvedByElders": { "type": "boolean" },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "title", "category", "issueDate", "summary", "authorName", "createdBy", "createdAt"]
+    },
+    "FamilyCommunication": {
+      "title": "FamilyCommunication",
+      "description": "Messages and official announcements between family members.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "body": { "type": "string", "minLength": 2, "maxLength": 1500 },
+        "channel": { "type": "string", "enum": ["Comunicado Oficial", "Angola", "Diaspora", "Geral"] },
+        "priority": { "type": "string", "enum": ["normal", "important"] },
+        "authorUid": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "authorLocation": { "type": "string", "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "title", "body", "channel", "priority", "authorUid", "authorName", "createdAt"]
+    },
+    "FileDownloadRequest": {
+      "title": "FileDownloadRequest",
+      "description": "Protected family file download request requiring Elder or Admin release.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "requesterUid": { "type": "string", "maxLength": 128 },
+        "requesterName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "requesterRole": { "type": "string", "enum": ["super_admin", "elder", "treasurer", "secretary", "member"] },
+        "fileScope": { "type": "string", "enum": ["todos", "membros", "tesouraria", "eventos", "documentos"] },
+        "reason": { "type": "string", "enum": ["Festa / Cerimonia Familiar", "Registo Pessoal", "Consulta Genealogica", "Assunto Oficial", "Outro"] },
+        "purposeDetails": { "type": "string", "maxLength": 400 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "revoked"] },
+        "approvedByUid": { "type": "string", "maxLength": 128 },
+        "approvedByName": { "type": "string", "maxLength": 120 },
+        "expiresAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "requesterUid", "requesterName", "requesterRole", "fileScope", "reason", "status", "createdAt", "updatedAt"]
+    },
+    "SecurityAuditLog": {
+      "title": "SecurityAuditLog",
+      "description": "Immutable governance and security audit log maintained by Admins and Elders.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "actorRole": { "type": "string", "enum": ["super_admin", "elder", "treasurer", "secretary", "member"] },
+        "action": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "minLength": 2, "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "actorUid", "actorName", "actorRole", "action", "details", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/systemBootstrap/{docId}": {
+      "schema": { "$ref": "#/entities/SystemBootstrap" },
+      "description": "First administrator bootstrap lock."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Explicit super administrators."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Authenticated user profiles and RBAC roles."
+    },
+    "/usernameIndex/{usernameKey}": {
+      "schema": { "$ref": "#/entities/UsernameIndex" },
+      "description": "Unique username-to-email lookup key."
+    },
+    "/mediaAssets/{mediaId}": {
+      "schema": { "$ref": "#/entities/MediaAsset" },
+      "description": "Cloud fallback compressed media assets."
+    },
+    "/memberDirectory/{uid}": {
+      "schema": { "$ref": "#/entities/MemberDirectoryEntry" },
+      "description": "Non-PII directory of approved members for internal social messaging."
+    },
+    "/familySettings/{settingId}": {
+      "schema": { "$ref": "#/entities/FamilySettings" },
+      "description": "Public institutional configuration of Família Ne Nkanga."
+    },
+    "/publicHighlights/{highlightId}": {
+      "schema": { "$ref": "#/entities/PublicHighlight" },
+      "description": "Approved public image highlights with reactions and comments."
+    },
+    "/publicEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/PublicEvent" },
+      "description": "Approved public family events."
+    },
+    "/posts/{postId}": {
+      "schema": { "$ref": "#/entities/SocialPost" },
+      "description": "Internal family social network posts."
+    },
+    "/posts/{postId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/PostComment" },
+      "description": "Comments on internal family social posts."
+    },
+    "/posts/{postId}/reactions/{uid}": {
+      "schema": { "$ref": "#/entities/PostReaction" },
+      "description": "Reactions on internal family social posts."
+    },
+    "/conversations/{convId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "1-on-1 member conversation threads."
+    },
+    "/conversations/{convId}/messages/{msgId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages inside 1-on-1 conversations."
+    },
+    "/members/{memberId}": {
+      "schema": { "$ref": "#/entities/FamilyMember" },
+      "description": "Registered family members across generations in Angola and Diaspora."
+    },
+    "/memberContacts/{memberId}": {
+      "schema": { "$ref": "#/entities/MemberContact" },
+      "description": "Isolated PII contact and ID document numbers."
+    },
+    "/memberIdentityIndex/{indexId}": {
+      "schema": { "$ref": "#/entities/MemberIdentityIndex" },
+      "description": "Uniqueness index for anti-duplication."
+    },
+    "/contributions/{contributionId}": {
+      "schema": { "$ref": "#/entities/Contribution" },
+      "description": "Family treasury contributions and event revenues."
+    },
+    "/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/Expense" },
+      "description": "Family treasury expenses and event costs."
+    },
+    "/loans/{loanId}": {
+      "schema": { "$ref": "#/entities/FamilyLoan" },
+      "description": "Family loans granted and debts owed."
+    },
+    "/loans/{loanId}/settlements/{settlementId}": {
+      "schema": { "$ref": "#/entities/LoanSettlement" },
+      "description": "Settlement installments against a family loan or debt."
+    },
+    "/enterprises/{enterpriseId}": {
+      "schema": { "$ref": "#/entities/FamilyEnterprise" },
+      "description": "Family businesses and initiatives."
+    },
+    "/events/{eventId}": {
+      "schema": { "$ref": "#/entities/FamilyEvent" },
+      "description": "Historical timeline and upcoming events."
+    },
+    "/events/{eventId}/attendances/{attendeeId}": {
+      "schema": { "$ref": "#/entities/EventAttendance" },
+      "description": "Attendance register for each family event."
+    },
+    "/documents/{documentId}": {
+      "schema": { "$ref": "#/entities/FamilyDocument" },
+      "description": "Official family documents and minutes."
+    },
+    "/communications/{messageId}": {
+      "schema": { "$ref": "#/entities/FamilyCommunication" },
+      "description": "Announcements and member communications."
+    },
+    "/fileDownloadRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/FileDownloadRequest" },
+      "description": "Requests for releasing protected family file downloads."
+    },
+    "/securityAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/SecurityAuditLog" },
+      "description": "Immutable security and governance audit trail."
+    }
+  }
+}

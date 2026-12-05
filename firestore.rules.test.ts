@@ -1,0 +1,92 @@
+// Security Rules Verification Specification for Família Ne Nkanga
+// Validates the Dirty Dozen payloads against firestore.rules logic.
+
+export const DIRTY_DOZEN_CASES = [
+  {
+    id: 1,
+    name: 'Unverified Admin Email Spoof',
+    path: '/familySettings/main',
+    auth: { uid: 'attacker1', token: { email: 'ngongamanuel@gmail.com', email_verified: false } },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 2,
+    name: 'Self-Role Escalation on Registration',
+    path: '/users/user123',
+    auth: { uid: 'user123', token: { email: 'user123@example.com', email_verified: true } },
+    payload: { role: 'super_admin', status: 'active' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 3,
+    name: 'Privilege Escalation on Profile Update',
+    path: '/users/user123',
+    auth: { uid: 'user123', token: { email: 'user123@example.com', email_verified: true } },
+    payload: { role: 'treasurer' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 4,
+    name: 'Shadow Ghost Field Injection',
+    path: '/members/mem_001',
+    payload: { isVerifiedAdmin: true },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 5,
+    name: 'Oversized Document ID Poisoning',
+    path: `/members/${'a'.repeat(200)}`,
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 6,
+    name: 'Duplicate Identity Bypass without Atomic Lock',
+    path: '/members/mem_002',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 7,
+    name: 'Overwrite Existing Identity Lock',
+    path: '/memberIdentityIndex/sig_existing',
+    operation: 'update',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 8,
+    name: 'Cross-Owner PII Scraping',
+    path: '/memberContacts/mem_other',
+    operation: 'get',
+    auth: { uid: 'member_uid', role: 'member' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 9,
+    name: 'Unauthorized Contribution Confirmation',
+    path: '/contributions/contrib_1',
+    auth: { uid: 'member_uid', role: 'member' },
+    payload: { status: 'confirmed' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 10,
+    name: 'Unauthorized Expense Creation by Regular Member',
+    path: '/expenses/exp_1',
+    auth: { uid: 'member_uid', role: 'member' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 11,
+    name: 'Paid Expense Mutation by Non-Admin Treasurer',
+    path: '/expenses/exp_paid',
+    operation: 'update',
+    auth: { uid: 'treasurer_uid', role: 'treasurer' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 12,
+    name: 'Client-Forged Timestamp',
+    path: '/communications/msg_1',
+    payload: { createdAt: '2020-01-01T00:00:00Z' },
+    expected: 'PERMISSION_DENIED',
+  },
+];
