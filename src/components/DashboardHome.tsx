@@ -1,26 +1,55 @@
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  collection,
+  doc,
+  getDoc,
+  increment,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
 import {
   ArrowRight,
   Building2,
   Calendar,
+  ChevronLeft,
+  ChevronRight,
   FileLock2,
   FileText,
   Globe,
+  Heart,
   Landmark,
+  MapPin,
+  MessageCircle,
   MessageSquare,
   Pencil,
+  Plus,
+  Send,
   UserCheck,
   Users,
+  X,
 } from 'lucide-react';
 import {
   Contribution,
   Expense,
+  FAMILY_ID,
   FamilyEnterprise,
   FamilyEvent,
   FamilyMember,
   FamilySettings,
+  MemberDirectoryEntry,
   NavSection,
+  PostComment,
+  SocialPost,
+  UserAccount,
+  UserRole,
 } from '../types/family';
+import { sanitizeField } from '../lib/antiDuplication';
+import { db } from '../lib/firebase';
+import { defaultEmblemImg, defaultHeroImg } from '../lib/defaultAssets';
 import { FamilyImage } from './FamilyImage';
 import { formatAOA } from '../lib/pdfGenerator';
 
@@ -31,11 +60,47 @@ interface DashboardHomeProps {
   expenses: Expense[];
   enterprises: FamilyEnterprise[];
   events: FamilyEvent[];
+  posts?: SocialPost[];
+  directory?: MemberDirectoryEntry[];
+  currentUser?: UserAccount;
   canEditSettings: boolean;
   isCoreFamilyMember?: boolean;
   pendingApprovalsCount?: number;
   pendingFileRequestsCount?: number;
   onNavigate: (section: NavSection) => void;
+  onOpenPost?: (postId: string) => void;
+}
+
+const ROLE_DISPLAY: Record<UserRole, string> = {
+  super_admin: 'Administrador Geral',
+  elder: 'Mais Velho(a)',
+  treasurer: 'Tesoureiro(a)',
+  secretary: 'Secretário(a)',
+  member: 'Membro',
+};
+
+function getSeconds(ts: unknown): number {
+  if (ts && typeof ts === 'object' && 'seconds' in ts) {
+    const sec = (ts as { seconds?: unknown }).seconds;
+    if (typeof sec === 'number') return sec;
+  }
+  return 0;
+}
+
+function formatPostDate(ts: unknown): string {
+  const sec = getSeconds(ts);
+  if (!sec) return 'Agora';
+  try {
+    return new Date(sec * 1000).toLocaleDateString('pt-PT', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return 'Recente';
+  }
 }
 
 export const DashboardHome: React.FC<DashboardHomeProps> = ({
@@ -45,11 +110,15 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
   expenses,
   enterprises,
   events,
+  posts = [],
+  directory = [],
+  currentUser,
   canEditSettings,
   isCoreFamilyMember = true,
   pendingApprovalsCount = 0,
   pendingFileRequestsCount = 0,
   onNavigate,
+  onOpenPost,
 }) => {
   const angolaCount = members.filter((m) => m.residesInAngola).length;
   const diasporaCount = members.length - angolaCount;
@@ -61,6 +130,170 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
     .reduce((sum, e) => sum + e.amountAOA, 0);
   const treasuryBalance = confirmedIn - totalOut;
   const activeEnterprises = enterprises.filter((e) => e.status === 'active').length;
+
+  // Feed interactive state
+  const [userReactions, setUserReactions] = useState<Record<string, boolean>>({});
+  const [togglingReactionId, setTogglingReactionId] = useState<string | null>(null);
+  const [expandedPostId, setExpandedPostId] = useState<string | null>(null);
+  const [expandedComments, setExpandedComments] = useState<PostComment[]>([]);
+  const [commentText, setCommentText] = useState('');
+  const [submittingComment, setSubmittingComment] = useState(false);
+  const [lightboxImages, setLightboxImages] = useState<string[] | null>(null);
+  const [lightboxIdx, setLightboxIdx] = useState(0);
+
+  const sortedPosts = useMemo(() => {
+    return [...posts].sort(
+      (a, b) => getSeconds(b.createdAt) - getSeconds(a.createdAt)
+    );
+  }, [posts]);
+
+  const directoryByUid = useMemo(() => {
+    const map = new Map<string, { photoUrl?: string; username?: string }>();
+    for (const d of directory) {
+      map.set(d.uid, {
+        ...(d.photoUrl ? { photoUrl: d.photoUrl } : {}),
+        ...(d.username ? { username: d.username } : {}),
+      });
+    }
+    if (currentUser) {
+      map.set(currentUser.uid, {
+        ...(currentUser.photoUrl ? { photoUrl: currentUser.photoUrl } : {}),
+        ...(currentUser.username ? { username: currentUser.username } : {}),
+      });
+    }
+    return map;
+  }, [directory, currentUser]);
+
+  // Check current user's reaction state on visible feed posts
+  useEffect(() => {
+    if (!currentUser?.uid || sortedPosts.length === 0) return;
+    let cancelled = false;
+    async function loadMyReactions() {
+      const checks = await Promise.all(
+        sortedPosts.slice(0, 30).map(async (p) => {
+          try {
+            const snap = await getDoc(
+              doc(db, 'posts', p.id, 'reactions', currentUser!.uid)
+            );
+            return [p.id, snap.exists()] as const;
+          } catch {
+            return [p.id, false] as const;
+          }
+        })
+      );
+      if (!cancelled) {
+        const next: Record<string, boolean> = {};
+        for (const [id, reacted] of checks) {
+          if (reacted) next[id] = true;
+        }
+        setUserReactions(next);
+      }
+    }
+    void loadMyReactions();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.uid, sortedPosts]);
+
+  // Live comments subscription for expanded feed post
+  useEffect(() => {
+    if (!expandedPostId) {
+      setExpandedComments([]);
+      return;
+    }
+    const q = query(
+      collection(db, 'posts', expandedPostId, 'comments'),
+      where('familyId', '==', FAMILY_ID),
+      orderBy('createdAt', 'asc')
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        setExpandedComments(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostComment, 'id'>) }))
+        );
+      },
+      () => {
+        setExpandedComments([]);
+      }
+    );
+    return () => unsub();
+  }, [expandedPostId]);
+
+  const handleToggleReaction = async (post: SocialPost) => {
+    if (!currentUser || togglingReactionId) return;
+    setTogglingReactionId(post.id);
+    const alreadyReacted = Boolean(userReactions[post.id]);
+    try {
+      const batch = writeBatch(db);
+      const reactionRef = doc(db, 'posts', post.id, 'reactions', currentUser.uid);
+      const postRef = doc(db, 'posts', post.id);
+      if (alreadyReacted) {
+        batch.delete(reactionRef);
+        batch.update(postRef, {
+          reactionsCount:
+            (post.reactionsCount || 0) > 0 ? increment(-1) : 0,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(reactionRef, {
+          familyId: FAMILY_ID,
+          postId: post.id,
+          uid: currentUser.uid,
+          authorName: currentUser.displayName,
+          reactionType: 'love',
+          createdAt: serverTimestamp(),
+        });
+        batch.update(postRef, {
+          reactionsCount: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      setUserReactions((prev) => ({
+        ...prev,
+        [post.id]: !alreadyReacted,
+      }));
+    } catch {
+      // Offline queued or transient error ignored cleanly
+    } finally {
+      setTogglingReactionId(null);
+    }
+  };
+
+  const handleSubmitFeedComment = async (e: React.FormEvent, post: SocialPost) => {
+    e.preventDefault();
+    if (!currentUser || !commentText.trim() || submittingComment) return;
+    const cleanText = sanitizeField(commentText, 800);
+    if (!cleanText) return;
+    setSubmittingComment(true);
+    try {
+      const commentRef = doc(collection(db, 'posts', post.id, 'comments'));
+      const postRef = doc(db, 'posts', post.id);
+      const batch = writeBatch(db);
+      batch.set(commentRef, {
+        familyId: FAMILY_ID,
+        postId: post.id,
+        authorUid: currentUser.uid,
+        authorName: currentUser.displayName,
+        authorRole: currentUser.role,
+        text: cleanText,
+        mentionedNames: [],
+        mentionedMemberIds: [],
+        mentionedUids: [],
+        approvedForHome: false,
+        createdAt: serverTimestamp(),
+      });
+      batch.update(postRef, {
+        commentsCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      setCommentText('');
+    } finally {
+      setSubmittingComment(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -125,22 +358,23 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
       {/* Main Split: Hero Banner + Right Family Information Cards */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
         {/* Left Hero Banner */}
-        <div className="xl:col-span-8 relative rounded-2xl overflow-hidden border border-[#DCE6F5] bg-[#0A2E6E] min-h-[300px] flex items-center">
+        <div className="xl:col-span-8 relative rounded-2xl overflow-hidden border border-[#DCE6F5] bg-[#0A2E6E] min-h-[280px] sm:min-h-[300px] flex items-center">
           <FamilyImage
-            src={settings.heroImageUrl || '/src/assets/images/hero_nkanga_family_1796459162147.jpg'}
+            src={settings.heroImageUrl || defaultHeroImg}
+            fallbackSrc={defaultHeroImg}
             alt={`Família ${settings.familyName} reunida na Aldeia ${settings.village}`}
             referrerPolicy="no-referrer"
             className="absolute inset-0 w-full h-full object-cover object-center"
           />
           <div className="absolute inset-0 bg-gradient-to-r from-[#0A2E6E]/95 via-[#0A2E6E]/75 to-[#155EEF]/20" />
 
-          <div className="relative z-10 p-7 sm:p-10 max-w-xl">
-            <h1 className="text-3xl sm:text-4xl font-extrabold text-white tracking-tight leading-tight text-balance">
+          <div className="relative z-10 p-6 sm:p-10 max-w-xl">
+            <h1 className="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-tight text-balance">
               Família {settings.familyName}
               <br />
               Aldeia {settings.village}
             </h1>
-            <p className="mt-3 text-base sm:text-lg italic font-medium text-blue-100 leading-relaxed">
+            <p className="mt-3 text-sm sm:text-lg italic font-medium text-blue-100 leading-relaxed">
               {settings.motto}
             </p>
             <div className="mt-6 flex flex-wrap items-center gap-3">
@@ -168,37 +402,47 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
         {/* Right Institutional Info & Mission */}
         <div className="xl:col-span-4 flex flex-col gap-5">
           <div className="bg-white border border-[#DCE6F5] rounded-2xl p-6 flex-1">
-            <div className="flex items-center justify-between mb-4">
-              <h2 className="text-base font-bold text-[#0A2E6E]">
-                Informações da Família
-              </h2>
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-full overflow-hidden border border-[#F4B400] bg-white shrink-0">
+                  <FamilyImage
+                    src={settings.logoImageUrl || defaultEmblemImg}
+                    fallbackSrc={defaultEmblemImg}
+                    alt={`Logótipo Família ${settings.familyName}`}
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+                <h2 className="text-base font-bold text-[#0A2E6E] truncate">
+                  Informações da Família
+                </h2>
+              </div>
               {canEditSettings && (
                 <button
                   type="button"
                   onClick={() => onNavigate('definicoes')}
                   aria-label="Editar informações da família"
-                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-[#155EEF] transition-colors"
+                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-[#155EEF] transition-colors shrink-0"
                 >
                   <Pencil className="w-4 h-4" />
                 </button>
               )}
             </div>
             <dl className="space-y-3 text-sm">
-              <div className="flex items-center justify-between py-1.5 border-b border-slate-100">
+              <div className="flex items-center justify-between py-1.5 border-b border-slate-100 gap-2">
                 <dt className="text-slate-500">Nome da Família</dt>
-                <dd className="font-semibold text-slate-900">{settings.familyName}</dd>
+                <dd className="font-semibold text-slate-900 text-right">{settings.familyName}</dd>
               </div>
-              <div className="flex items-center justify-between py-1.5 border-b border-slate-100">
+              <div className="flex items-center justify-between py-1.5 border-b border-slate-100 gap-2">
                 <dt className="text-slate-500">Aldeia</dt>
-                <dd className="font-semibold text-slate-900">{settings.village}</dd>
+                <dd className="font-semibold text-slate-900 text-right">{settings.village}</dd>
               </div>
-              <div className="flex items-center justify-between py-1.5 border-b border-slate-100">
+              <div className="flex items-center justify-between py-1.5 border-b border-slate-100 gap-2">
                 <dt className="text-slate-500">Região</dt>
-                <dd className="font-semibold text-slate-900">{settings.region}</dd>
+                <dd className="font-semibold text-slate-900 text-right">{settings.region}</dd>
               </div>
-              <div className="flex items-center justify-between py-1.5">
+              <div className="flex items-center justify-between py-1.5 gap-2">
                 <dt className="text-slate-500">País</dt>
-                <dd className="font-semibold text-slate-900">{settings.country}</dd>
+                <dd className="font-semibold text-slate-900 text-right">{settings.country}</dd>
               </div>
             </dl>
           </div>
@@ -245,7 +489,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
               <span>Saldo Caixa Familiar</span>
               <Landmark className="w-4 h-4 text-[#F4B400]" />
             </div>
-            <p className="mt-2 text-2xl font-bold text-[#0A2E6E] tabular-nums">
+            <p className="mt-2 text-xl sm:text-2xl font-bold text-[#0A2E6E] tabular-nums break-words">
               {formatAOA(treasuryBalance)}
             </p>
             <p className="mt-1 text-xs text-slate-500 tabular-nums">
@@ -338,6 +582,331 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
           </p>
         </button>
       </div>
+
+      {/* Live Family Feed Section (All Posts on Início) */}
+      <section className="space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-bold text-[#0A2E6E]">
+              Feed de Publicações da Família
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+              {sortedPosts.length === 0
+                ? 'Sem publicações ainda — partilhe o primeiro momento na Rede Social.'
+                : `${sortedPosts.length} ${
+                    sortedPosts.length === 1 ? 'publicação partilhada' : 'publicações partilhadas'
+                  } pelos membros`}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('redesocial')}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] transition-colors self-start sm:self-auto whitespace-nowrap"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Nova Publicação</span>
+          </button>
+        </div>
+
+        {sortedPosts.length === 0 ? (
+          <div className="bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center">
+            <MessageSquare className="w-10 h-10 text-slate-300 mx-auto mb-3" />
+            <p className="text-sm font-semibold text-[#0A2E6E]">
+              O feed da família está pronto para receber memórias e notícias.
+            </p>
+            <p className="text-xs text-slate-500 mt-1 mb-4">
+              Crie uma publicação com fotografias (até 15 MB) na Rede Social e ela aparecerá aqui automaticamente.
+            </p>
+            <button
+              type="button"
+              onClick={() => onNavigate('redesocial')}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs font-bold hover:bg-[#E0A300]"
+            >
+              <span>Publicar Agora</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {sortedPosts.map((post) => {
+              const photos =
+                post.imageUrls && post.imageUrls.length > 0
+                  ? post.imageUrls
+                  : post.imageUrl
+                  ? [post.imageUrl]
+                  : [];
+              const dirAuthor = directoryByUid.get(post.authorUid);
+              const avatarUrl = dirAuthor?.photoUrl;
+              const username = dirAuthor?.username;
+              const reacted = Boolean(userReactions[post.id]);
+              const isExpanded = expandedPostId === post.id;
+
+              return (
+                <article
+                  key={post.id}
+                  className="bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden"
+                >
+                  <div className="p-4 sm:p-5 space-y-3">
+                    {/* Post Author Header */}
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-full bg-[#DCEEFF] border border-[#DCE6F5] text-[#0A2E6E] font-bold text-xs flex items-center justify-center overflow-hidden shrink-0">
+                          {avatarUrl ? (
+                            <FamilyImage
+                              src={avatarUrl}
+                              alt={post.authorName}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            post.authorName.slice(0, 2).toUpperCase()
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="text-sm font-bold text-[#0A2E6E] truncate">
+                              {post.authorName}
+                            </span>
+                            {username && (
+                              <span className="text-xs font-mono text-[#155EEF]">
+                                @{username}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 mt-0.5">
+                            <span>{ROLE_DISPLAY[post.authorRole] || 'Membro'}</span>
+                            {post.authorLocation && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="inline-flex items-center gap-1">
+                                  <MapPin className="w-3 h-3 text-slate-400" />
+                                  {post.authorLocation}
+                                </span>
+                              </>
+                            )}
+                            <span aria-hidden="true">·</span>
+                            <span className="tabular-nums">{formatPostDate(post.createdAt)}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {onOpenPost && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenPost(post.id)}
+                          className="text-xs font-semibold text-[#155EEF] hover:underline whitespace-nowrap shrink-0"
+                        >
+                          Abrir na Rede
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Title & Body */}
+                    {post.title && (
+                      <h3 className="text-base font-bold text-slate-900">{post.title}</h3>
+                    )}
+                    <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line break-words">
+                      {post.content}
+                    </p>
+
+                    {/* Photos Grid */}
+                    {photos.length > 0 && (
+                      <div
+                        className={`grid gap-2 pt-1 ${
+                          photos.length === 1
+                            ? 'grid-cols-1'
+                            : photos.length === 2
+                            ? 'grid-cols-2'
+                            : 'grid-cols-2 sm:grid-cols-3'
+                        }`}
+                      >
+                        {photos.slice(0, 6).map((url, idx) => (
+                          <button
+                            key={`${post.id}_photo_${idx}`}
+                            type="button"
+                            onClick={() => {
+                              setLightboxImages(photos);
+                              setLightboxIdx(idx);
+                            }}
+                            className={`relative rounded-xl overflow-hidden border border-[#DCE6F5] bg-slate-100 group ${
+                              photos.length === 1 ? 'max-h-[380px]' : 'h-44 sm:h-52'
+                            }`}
+                          >
+                            <FamilyImage
+                              src={url}
+                              alt={post.title || `Fotografia ${idx + 1} de ${post.authorName}`}
+                              className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
+                            />
+                            {idx === 5 && photos.length > 6 && (
+                              <div className="absolute inset-0 bg-[#0A2E6E]/70 text-white font-bold text-base flex items-center justify-center">
+                                +{photos.length - 6} fotos
+                              </div>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Action Bar: Reaction, Comments Toggle */}
+                    <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2 sm:gap-3">
+                        <button
+                          type="button"
+                          disabled={!currentUser || togglingReactionId === post.id}
+                          onClick={() => void handleToggleReaction(post)}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition-colors ${
+                            reacted
+                              ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                              : 'bg-slate-50 text-slate-700 border border-slate-200 hover:bg-blue-50 hover:text-[#155EEF]'
+                          }`}
+                        >
+                          <Heart
+                            className={`w-3.5 h-3.5 ${reacted ? 'fill-rose-600 text-rose-600' : ''}`}
+                          />
+                          <span className="tabular-nums">
+                            {reacted ? 'Gostei' : 'Gostar'} ({post.reactionsCount || 0})
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExpandedPostId(isExpanded ? null : post.id);
+                            setCommentText('');
+                          }}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition-colors ${
+                            isExpanded
+                              ? 'bg-[#DCEEFF] text-[#0A2E6E] border border-[#155EEF]/30'
+                              : 'bg-slate-50 text-slate-700 border border-slate-200 hover:bg-blue-50 hover:text-[#155EEF]'
+                          }`}
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          <span className="tabular-nums">
+                            Comentários ({post.commentsCount || 0})
+                          </span>
+                        </button>
+                      </div>
+
+                      {post.approvedForHome && (
+                        <span className="text-[11px] font-semibold text-emerald-700">
+                          Aprovado para Página Principal
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Inline Comments Thread */}
+                    {isExpanded && (
+                      <div className="mt-3 pt-3 border-t border-slate-100 bg-[#F7FAFF] rounded-xl p-3.5 space-y-3">
+                        {expandedComments.length === 0 ? (
+                          <p className="text-xs text-slate-500">
+                            Ainda sem comentários nesta publicação. Seja o primeiro a comentar.
+                          </p>
+                        ) : (
+                          <div className="space-y-2 max-h-60 overflow-y-auto">
+                            {expandedComments.map((c) => (
+                              <div
+                                key={c.id}
+                                className="bg-white border border-slate-200/80 rounded-lg px-3 py-2 text-xs"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-bold text-[#0A2E6E]">{c.authorName}</span>
+                                  <span className="text-[11px] text-slate-400 tabular-nums">
+                                    {formatPostDate(c.createdAt)}
+                                  </span>
+                                </div>
+                                <p className="text-slate-700 mt-1 break-words">{c.text}</p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {currentUser && (
+                          <form
+                            onSubmit={(e) => void handleSubmitFeedComment(e, post)}
+                            className="flex items-center gap-2"
+                          >
+                            <input
+                              type="text"
+                              value={commentText}
+                              onChange={(e) => setCommentText(e.target.value)}
+                              placeholder="Escreva um comentário..."
+                              maxLength={800}
+                              className="flex-1 min-w-0 px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#155EEF]/30"
+                            />
+                            <button
+                              type="submit"
+                              disabled={submittingComment || !commentText.trim()}
+                              className="inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] disabled:opacity-50 shrink-0"
+                            >
+                              <Send className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">Enviar</span>
+                            </button>
+                          </form>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Lightbox Modal */}
+      {lightboxImages && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/90 flex items-center justify-center p-4"
+          onClick={() => setLightboxImages(null)}
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxImages(null)}
+            aria-label="Fechar visualização"
+            className="absolute top-4 right-4 p-2 rounded-full bg-white/15 text-white hover:bg-white/25"
+          >
+            <X className="w-6 h-6" />
+          </button>
+
+          {lightboxImages.length > 1 && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setLightboxIdx((i) => (i - 1 + lightboxImages.length) % lightboxImages.length);
+              }}
+              aria-label="Imagem anterior"
+              className="absolute left-3 sm:left-6 p-2.5 rounded-full bg-white/15 text-white hover:bg-white/25"
+            >
+              <ChevronLeft className="w-6 h-6" />
+            </button>
+          )}
+
+          <div
+            className="max-w-4xl max-h-[85vh] w-full flex items-center justify-center"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <FamilyImage
+              src={lightboxImages[lightboxIdx]}
+              alt={`Fotografia ${lightboxIdx + 1}`}
+              className="max-h-[82vh] max-w-full rounded-xl object-contain"
+            />
+          </div>
+
+          {lightboxImages.length > 1 && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setLightboxIdx((i) => (i + 1) % lightboxImages.length);
+              }}
+              aria-label="Próxima imagem"
+              className="absolute right-3 sm:right-6 p-2.5 rounded-full bg-white/15 text-white hover:bg-white/25"
+            >
+              <ChevronRight className="w-6 h-6" />
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 };

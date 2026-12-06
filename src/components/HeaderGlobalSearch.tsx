@@ -14,7 +14,9 @@ import {
   FamilyDocument,
   FamilyEvent,
   FamilyMember,
+  KinshipAssertion,
   MemberDirectoryEntry,
+  MemberUploadedDocument,
   NavSection,
   SocialPost,
 } from '../types/family';
@@ -31,6 +33,8 @@ interface HeaderGlobalSearchProps {
   posts: SocialPost[];
   events: FamilyEvent[];
   documents: FamilyDocument[];
+  memberDocuments?: MemberUploadedDocument[];
+  kinshipAssertions?: KinshipAssertion[];
   communications: FamilyCommunication[];
   isCoreFamilyMember: boolean;
   onSelectResult: (target: GlobalSearchSelection) => void;
@@ -38,7 +42,14 @@ interface HeaderGlobalSearchProps {
 
 interface SearchResultItem {
   key: string;
-  category: 'Membro' | 'Rede / Chat' | 'Publicação' | 'Evento' | 'Documento' | 'Comunicação';
+  category:
+    | 'Membro'
+    | 'Parentesco'
+    | 'Rede / Chat'
+    | 'Publicação'
+    | 'Evento'
+    | 'Documento'
+    | 'Comunicação';
   title: string;
   subtitle: string;
   section: NavSection;
@@ -53,6 +64,8 @@ export const HeaderGlobalSearch: React.FC<HeaderGlobalSearchProps> = ({
   posts,
   events,
   documents,
+  memberDocuments = [],
+  kinshipAssertions = [],
   communications,
   isCoreFamilyMember,
   onSelectResult,
@@ -69,8 +82,11 @@ export const HeaderGlobalSearch: React.FC<HeaderGlobalSearchProps> = ({
 
     if (isCoreFamilyMember) {
       for (const m of members) {
+        const customHay = (m.customFields || [])
+          .map((cf) => `${cf.label} ${cf.value}`)
+          .join(' ');
         const hay = normalizeText(
-          `${m.fullName} ${m.username || ''} ${m.familyName || ''} ${m.fatherFamilyName || ''} ${m.motherFamilyName || ''} ${m.memberCode} ${m.originVillage} ${m.provinceOrCity} ${m.country} ${m.branchName} ${m.occupation || ''} ${m.fatherName || ''} ${m.motherName || ''}`
+          `${m.fullName} ${m.username || ''} ${m.familyName || ''} ${m.fatherFamilyName || ''} ${m.motherFamilyName || ''} ${m.memberCode} ${m.originVillage} ${m.provinceOrCity} ${m.country} ${m.branchName} ${m.occupation || ''} ${m.fatherName || ''} ${m.motherName || ''} ${(m.spouseNames || []).join(' ')} ${m.biography || ''} ${m.autobiography || ''} ${customHay}`
         );
         if (hay.includes(q)) {
           items.push({
@@ -84,6 +100,23 @@ export const HeaderGlobalSearch: React.FC<HeaderGlobalSearchProps> = ({
           });
         }
         if (items.length >= 24) break;
+      }
+
+      for (const ka of kinshipAssertions) {
+        const hay = normalizeText(
+          `${ka.fromMemberName} ${ka.toMemberName} ${ka.relationLabel} ${ka.reverseRelationLabel || ''} ${ka.notes || ''}`
+        );
+        if (hay.includes(q)) {
+          items.push({
+            key: `kin_${ka.id}`,
+            category: 'Parentesco',
+            title: `${ka.fromMemberName} -> ${ka.toMemberName}`,
+            subtitle: `${ka.relationLabel}${ka.notes ? ` · ${ka.notes}` : ''}`,
+            section: 'membros',
+            memberId: ka.fromMemberId,
+            icon: Users,
+          });
+        }
       }
     }
 
@@ -160,6 +193,22 @@ export const HeaderGlobalSearch: React.FC<HeaderGlobalSearchProps> = ({
       }
     }
 
+    for (const udoc of memberDocuments) {
+      const hay = normalizeText(
+        `${udoc.title} ${udoc.category} ${udoc.summary || ''} ${udoc.targetMemberName || ''} ${udoc.uploadedByName}`
+      );
+      if (hay.includes(q)) {
+        items.push({
+          key: `udoc_${udoc.id}`,
+          category: 'Documento',
+          title: udoc.title,
+          subtitle: `${udoc.category} · ${udoc.targetMemberName || (udoc.scope === 'family' ? 'Família' : udoc.uploadedByName)} · ${udoc.docDate}`,
+          section: 'documentos',
+          icon: FileText,
+        });
+      }
+    }
+
     for (const comm of communications) {
       const hay = normalizeText(
         `${comm.title} ${comm.body} ${comm.channel} ${comm.authorName}`
@@ -177,7 +226,18 @@ export const HeaderGlobalSearch: React.FC<HeaderGlobalSearchProps> = ({
     }
 
     return items.slice(0, 14);
-  }, [queryText, members, directory, posts, events, documents, communications, isCoreFamilyMember]);
+  }, [
+    queryText,
+    members,
+    directory,
+    posts,
+    events,
+    documents,
+    memberDocuments,
+    kinshipAssertions,
+    communications,
+    isCoreFamilyMember,
+  ]);
 
   const handleChoose = (item: SearchResultItem) => {
     setOpen(false);

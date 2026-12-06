@@ -3,14 +3,15 @@ import { auth, db } from './firebase';
 import { cacheResolvedMedia } from './mediaResolver';
 import { FAMILY_ID, MAX_IMAGE_UPLOAD_BYTES } from '../types/family';
 
-const ALLOWED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+const ALLOWED_DOC_TYPES = new Set([...ALLOWED_IMAGE_TYPES, 'application/pdf']);
 
 export interface UploadImageOptions {
   isPublic?: boolean;
 }
 
 export function resolveImageMimeType(file: File): string {
-  if (ALLOWED_TYPES.has(file.type)) return file.type;
+  if (ALLOWED_IMAGE_TYPES.has(file.type)) return file.type;
   const lower = (file.name || '').toLowerCase();
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
   if (lower.endsWith('.png')) return 'image/png';
@@ -19,14 +20,21 @@ export function resolveImageMimeType(file: File): string {
   return file.type;
 }
 
+export function resolveDocumentMimeType(file: File): string {
+  if (ALLOWED_DOC_TYPES.has(file.type)) return file.type;
+  const lower = (file.name || '').toLowerCase();
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  return resolveImageMimeType(file);
+}
+
 /**
  * Buffers file bytes into RAM immediately so browser input resets (`e.target.value = ''`)
  * or mobile OS file handle recycling cannot trigger "Não foi possível ler os dados da imagem".
  */
 export async function cloneFileToMemory(file: File): Promise<File> {
-  const mime = resolveImageMimeType(file) || file.type || 'image/jpeg';
+  const mime = resolveDocumentMimeType(file) || file.type || 'application/octet-stream';
   const buffer = await file.arrayBuffer();
-  return new File([buffer], file.name || `imagem_${Date.now()}.jpg`, {
+  return new File([buffer], file.name || `ficheiro_${Date.now()}`, {
     type: mime,
     lastModified: file.lastModified || Date.now(),
   });
@@ -195,7 +203,7 @@ export async function uploadFamilyImage(
   }
 
   const mimeType = resolveImageMimeType(file);
-  if (!ALLOWED_TYPES.has(mimeType)) {
+  if (!ALLOWED_IMAGE_TYPES.has(mimeType)) {
     throw new Error('Formato não suportado. Envie uma imagem JPG, PNG, WEBP ou GIF.');
   }
   if (file.size > MAX_IMAGE_UPLOAD_BYTES) {
@@ -269,4 +277,131 @@ export async function uploadFamilyImage(
 
   // Attempt 3: Guaranteed Firestore Cloud Asset fallback (works even if Express upload route is offline)
   return uploadToFirestoreFallback(file, mimeType, currentUser.uid, Boolean(options?.isPublic));
+}
+
+export async function uploadFamilyDocument(
+  inputFile: File,
+  options?: UploadImageOptions
+): Promise<{
+  url: string;
+  sizeBytes: number;
+  mimeType: string;
+  fileType: 'image' | 'pdf';
+}> {
+  let file: File;
+  try {
+    file = await cloneFileToMemory(inputFile);
+  } catch {
+    throw new Error(
+      'Não foi possível ler os bytes deste documento. Selecione novamente o ficheiro.'
+    );
+  }
+
+  const mimeType = resolveDocumentMimeType(file);
+  if (!ALLOWED_DOC_TYPES.has(mimeType)) {
+    throw new Error('Formato não suportado. Utilize imagem (JPG, PNG, WEBP, GIF) ou PDF.');
+  }
+  if (file.size > MAX_IMAGE_UPLOAD_BYTES) {
+    throw new Error('O ficheiro excede o limite máximo permitido de 15 MB.');
+  }
+
+  if (mimeType !== 'application/pdf') {
+    const uploaded = await uploadFamilyImage(file, options);
+    return {
+      url: uploaded.url,
+      sizeBytes: uploaded.sizeBytes,
+      mimeType,
+      fileType: 'image',
+    };
+  }
+
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Precisa de iniciar sessão para enviar documentos.');
+  }
+  const token = await currentUser.getIdToken();
+
+  // Attempt 1: Multipart Express upload
+  try {
+    const formData = new FormData();
+    formData.append('file', file);
+    const response = await fetch('/api/media/upload', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      body: formData,
+    });
+    if (response.ok) {
+      const payload = (await response.json()) as { url?: string; sizeBytes?: number };
+      if (payload?.url) {
+        return {
+          url: payload.url,
+          sizeBytes: payload.sizeBytes || file.size,
+          mimeType: 'application/pdf',
+          fileType: 'pdf',
+        };
+      }
+    } else if (response.status === 413) {
+      throw new Error('O PDF excede o limite de 15 MB.');
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('15 MB')) throw err;
+  }
+
+  // Attempt 2: JSON Base64 Express upload
+  try {
+    const dataUrl = await blobToDataUrl(file, 'application/pdf');
+    const fallbackRes = await fetch('/api/media/upload-base64', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ dataUrl }),
+    });
+    if (fallbackRes.ok) {
+      const payload = (await fallbackRes.json()) as { url?: string; sizeBytes?: number };
+      if (payload?.url) {
+        return {
+          url: payload.url,
+          sizeBytes: payload.sizeBytes || file.size,
+          mimeType: 'application/pdf',
+          fileType: 'pdf',
+        };
+      }
+    }
+
+    // Attempt 3: Firestore cloud fallback for PDFs <= ~640 KB binary (<= 890k base64 chars)
+    if (dataUrl.length <= 890000) {
+      const mediaId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      await setDoc(doc(db, 'mediaAssets', mediaId), {
+        familyId: FAMILY_ID,
+        uploaderUid: currentUser.uid,
+        mimeType: 'application/pdf',
+        dataUrl,
+        sizeBytes: dataUrl.length,
+        isPublic: Boolean(options?.isPublic),
+        createdAt: serverTimestamp(),
+      });
+      const url = `fsmedia://${mediaId}`;
+      cacheResolvedMedia(url, dataUrl);
+      return {
+        url,
+        sizeBytes: file.size,
+        mimeType: 'application/pdf',
+        fileType: 'pdf',
+      };
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message) {
+      // fall through to clear size/network message
+    }
+  }
+
+  throw new Error(
+    'Para PDFs acima de 640 KB sem servidor de ficheiros ativo, comprima o PDF ou envie o documento por imagem.'
+  );
 }

@@ -16,9 +16,10 @@ const ALLOWED_MIMES: Record<string, string> = {
   'image/png': 'png',
   'image/webp': 'webp',
   'image/gif': 'gif',
+  'application/pdf': 'pdf',
 };
 
-const SAFE_MEDIA_NAME_REGEX = /^media_[0-9]+_[a-f0-9]{12}\.(jpg|jpeg|png|webp|gif)$/;
+const SAFE_MEDIA_NAME_REGEX = /^media_[0-9]+_[a-f0-9]{12}\.(jpg|jpeg|png|webp|gif|pdf)$/;
 
 // In-memory sliding-window rate limiter to mitigate upload abuse
 const uploadRateMap = new Map<string, number[]>();
@@ -44,7 +45,11 @@ function checkUploadRateLimit(key: string): boolean {
 }
 
 // Inspect file magic bytes to reject spoofed MIME uploads
-function matchesImageMagicBytes(buffer: Buffer, mimetype: string): boolean {
+function matchesMediaMagicBytes(buffer: Buffer, mimetype: string): boolean {
+  if (buffer.length < 5) return false;
+  if (mimetype === 'application/pdf') {
+    return buffer.subarray(0, 5).toString('ascii') === '%PDF-';
+  }
   if (buffer.length < 12) return false;
   if (mimetype === 'image/jpeg') {
     return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
@@ -84,7 +89,7 @@ const upload = multer({
     if (ALLOWED_MIMES[file.mimetype]) {
       cb(null, true);
     } else {
-      cb(new Error('Formato de imagem inválido. Utilize JPG, PNG, WEBP ou GIF.'));
+      cb(new Error('Formato inválido. Utilize JPG, PNG, WEBP, GIF ou PDF.'));
     }
   },
 });
@@ -131,15 +136,15 @@ async function startServer() {
     next();
   });
 
-  const saveValidatedImageBuffer = (
+  const saveValidatedMediaBuffer = (
     buffer: Buffer,
     mimetype: string,
     res: Response
   ) => {
     const ext = ALLOWED_MIMES[mimetype];
-    if (!ext || !matchesImageMagicBytes(buffer, mimetype)) {
+    if (!ext || !matchesMediaMagicBytes(buffer, mimetype)) {
       res.status(400).json({
-        error: 'Assinatura do ficheiro inválida. Envie uma imagem real JPG, PNG, WEBP ou GIF.',
+        error: 'Assinatura do ficheiro inválida. Envie uma imagem real (JPG, PNG, WEBP, GIF) ou documento PDF válido.',
       });
       return;
     }
@@ -159,21 +164,24 @@ async function startServer() {
     });
   };
 
-  // Authenticated multipart media upload endpoint (up to 15 MB)
+  // Authenticated multipart media/document upload endpoint (up to 15 MB)
   app.post('/api/media/upload', (req: Request, res: Response) => {
     if (!req.headers.authorization?.startsWith('Bearer ')) {
       res.status(401).json({ error: 'Sessão não autenticada ou e-mail não verificado.' });
       return;
     }
 
-    upload.single('image')(req, res, (err: unknown) => {
+    upload.fields([
+      { name: 'image', maxCount: 1 },
+      { name: 'file', maxCount: 1 },
+    ])(req, res, (err: unknown) => {
       if (err) {
         if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
-          res.status(413).json({ error: 'A imagem excede o limite máximo de 15 MB.' });
+          res.status(413).json({ error: 'O ficheiro excede o limite máximo de 15 MB.' });
           return;
         }
         res.status(400).json({
-          error: err instanceof Error ? err.message : 'Falha ao processar a imagem.',
+          error: err instanceof Error ? err.message : 'Falha ao processar o ficheiro.',
         });
         return;
       }
@@ -194,18 +202,20 @@ async function startServer() {
             return;
           }
 
-          if (!req.file) {
-            res.status(400).json({ error: 'Nenhum ficheiro de imagem enviado.' });
+          const filesMap = req.files as Record<string, Express.Multer.File[]> | undefined;
+          const uploadedFile = filesMap?.image?.[0] || filesMap?.file?.[0];
+          if (!uploadedFile) {
+            res.status(400).json({ error: 'Nenhum ficheiro enviado.' });
             return;
           }
 
-          saveValidatedImageBuffer(req.file.buffer, req.file.mimetype, res);
+          saveValidatedMediaBuffer(uploadedFile.buffer, uploadedFile.mimetype, res);
         } catch (asyncErr) {
           res.status(500).json({
             error:
               asyncErr instanceof Error
                 ? asyncErr.message
-                : 'Erro interno ao guardar a imagem.',
+                : 'Erro interno ao guardar o ficheiro.',
           });
         }
       })();
@@ -233,14 +243,16 @@ async function startServer() {
 
       const body = req.body as { dataUrl?: unknown };
       if (typeof body?.dataUrl !== 'string') {
-        res.status(400).json({ error: 'Dados da imagem em falta.' });
+        res.status(400).json({ error: 'Dados do ficheiro em falta.' });
         return;
       }
 
-      const match = body.dataUrl.match(/^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/);
+      const match = body.dataUrl.match(
+        /^data:(image\/(?:jpeg|png|webp|gif)|application\/pdf);base64,([A-Za-z0-9+/=]+)$/
+      );
       if (!match) {
         res.status(400).json({
-          error: 'Formato de imagem inválido. Utilize JPG, PNG, WEBP ou GIF.',
+          error: 'Formato inválido. Utilize JPG, PNG, WEBP, GIF ou PDF.',
         });
         return;
       }
@@ -248,11 +260,11 @@ async function startServer() {
       const mimetype = match[1];
       const buffer = Buffer.from(match[2], 'base64');
       if (buffer.length === 0 || buffer.length > MAX_IMAGE_BYTES) {
-        res.status(413).json({ error: 'A imagem excede o limite máximo de 15 MB.' });
+        res.status(413).json({ error: 'O ficheiro excede o limite máximo de 15 MB.' });
         return;
       }
 
-      saveValidatedImageBuffer(buffer, mimetype, res);
+      saveValidatedMediaBuffer(buffer, mimetype, res);
     }
   );
 
@@ -288,9 +300,31 @@ async function startServer() {
       server: { middlewareMode: true },
       appType: 'spa',
     });
+    app.use('/docs', (req, res, next) => {
+      if (!req.originalUrl.startsWith('/docs/')) {
+        res.redirect(302, '/docs/');
+        return;
+      }
+      vite.middlewares(req, res, next);
+    });
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    const docsDir = path.resolve(process.cwd(), 'docs');
+    const docsStaticDir = fs.existsSync(docsDir) ? docsDir : distDir;
+
+    app.use('/docs', (req, res, next) => {
+      if (!req.originalUrl.startsWith('/docs/')) {
+        res.redirect(302, '/docs/');
+        return;
+      }
+      next();
+    });
+    app.use('/docs', express.static(docsStaticDir));
+    app.get('/docs/*', (_req, res) => {
+      res.sendFile(path.resolve(docsStaticDir, 'index.html'));
+    });
+
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distDir, 'index.html'));

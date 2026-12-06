@@ -77,12 +77,12 @@
     },
     "MediaAsset": {
       "title": "MediaAsset",
-      "description": "Cloud fallback compressed image document referenced via fsmedia://{id}.",
+      "description": "Cloud fallback compressed image or PDF document referenced via fsmedia://{id}.",
       "type": "object",
       "properties": {
         "familyId": { "type": "string", "enum": ["ne-nkanga"] },
         "uploaderUid": { "type": "string", "maxLength": 128 },
-        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png", "image/webp", "image/gif"] },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf"] },
         "dataUrl": { "type": "string", "minLength": 20, "maxLength": 900000 },
         "sizeBytes": { "type": "integer" },
         "isPublic": { "type": "boolean" },
@@ -128,6 +128,9 @@
         "mission": { "type": "string", "minLength": 5, "maxLength": 500 },
         "currency": { "type": "string", "enum": ["AOA", "EUR", "USD"] },
         "heroImageUrl": { "type": "string", "maxLength": 400 },
+        "logoImageUrl": { "type": "string", "maxLength": 400 },
+        "defaultLoanInterestRate": { "type": "number" },
+        "defaultLoanInterestPeriod": { "type": "string", "enum": ["monthly", "annual"] },
         "updatedBy": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -191,6 +194,9 @@
         "mentionedNames": { "type": "array" },
         "mentionedMemberIds": { "type": "array" },
         "mentionedUids": { "type": "array" },
+        "relatedToSelf": { "type": "boolean" },
+        "relatedMemberIds": { "type": "array" },
+        "relatedMemberNames": { "type": "array" },
         "reactionsCount": { "type": "integer" },
         "commentsCount": { "type": "integer" },
         "approvedForHome": { "type": "boolean" },
@@ -275,6 +281,8 @@
         "gender": { "type": "string", "enum": ["M", "F"] },
         "birthDate": { "type": "string", "minLength": 4, "maxLength": 16 },
         "vitalStatus": { "type": "string", "enum": ["alive", "deceased"] },
+        "deathDate": { "type": "string", "maxLength": 16 },
+        "deathPlace": { "type": "string", "maxLength": 120 },
         "platformAccessStatus": { "type": "string", "enum": ["active_user", "offline_no_phone", "not_registered_yet"] },
         "linkedUid": { "type": "string", "maxLength": 128 },
         "generation": { "type": "integer" },
@@ -287,6 +295,8 @@
         "fatherId": { "type": "string", "maxLength": 128 },
         "motherId": { "type": "string", "maxLength": 128 },
         "spouseId": { "type": "string", "maxLength": 128 },
+        "spouseIds": { "type": "array" },
+        "spouseNames": { "type": "array" },
         "fatherName": { "type": "string", "maxLength": 140 },
         "motherName": { "type": "string", "maxLength": 140 },
         "fatherVillage": { "type": "string", "maxLength": 80 },
@@ -296,7 +306,9 @@
         "provinceOrCity": { "type": "string", "minLength": 2, "maxLength": 100 },
         "originVillage": { "type": "string", "minLength": 2, "maxLength": 80 },
         "occupation": { "type": "string", "maxLength": 120 },
-        "biography": { "type": "string", "maxLength": 1000 },
+        "biography": { "type": "string", "maxLength": 3000 },
+        "autobiography": { "type": "string", "maxLength": 3000 },
+        "customFields": { "type": "array" },
         "documentHash": { "type": "string", "maxLength": 128 },
         "identitySignature": { "type": "string", "minLength": 6, "maxLength": 128 },
         "photoUrl": { "type": "string", "maxLength": 400 },
@@ -356,6 +368,7 @@
         "amountAOA": { "type": "number" },
         "date": { "type": "string", "minLength": 8, "maxLength": 16 },
         "reference": { "type": "string", "maxLength": 80 },
+        "fundOrigin": { "type": "string", "maxLength": 120 },
         "status": { "type": "string", "enum": ["confirmed", "pending"] },
         "notes": { "type": "string", "maxLength": 300 },
         "eventId": { "type": "string", "maxLength": 128 },
@@ -398,13 +411,18 @@
         "loanType": { "type": "string", "enum": ["emprestimo_concedido", "divida_contraida"] },
         "partyName": { "type": "string", "minLength": 2, "maxLength": 140 },
         "memberId": { "type": "string", "maxLength": 128 },
+        "debtorUid": { "type": "string", "maxLength": 128 },
         "eventId": { "type": "string", "maxLength": 128 },
         "eventTitle": { "type": "string", "maxLength": 160 },
         "principalAOA": { "type": "number" },
         "paidAmountAOA": { "type": "number" },
         "remainingAmountAOA": { "type": "number" },
+        "interestRatePercent": { "type": "number" },
+        "interestPeriod": { "type": "string", "enum": ["monthly", "annual"] },
         "date": { "type": "string", "minLength": 8, "maxLength": 16 },
         "dueDate": { "type": "string", "maxLength": 16 },
+        "settledDate": { "type": "string", "maxLength": 16 },
+        "fundOrigin": { "type": "string", "maxLength": 120 },
         "purpose": { "type": "string", "minLength": 2, "maxLength": 200 },
         "notes": { "type": "string", "maxLength": 400 },
         "status": { "type": "string", "enum": ["active", "partially_paid", "settled"] },
@@ -422,6 +440,9 @@
         "familyId": { "type": "string", "enum": ["ne-nkanga"] },
         "loanId": { "type": "string", "maxLength": 128 },
         "amountAOA": { "type": "number" },
+        "principalPortionAOA": { "type": "number" },
+        "interestPortionAOA": { "type": "number" },
+        "fundOrigin": { "type": "string", "maxLength": 120 },
         "date": { "type": "string", "minLength": 8, "maxLength": 16 },
         "paymentMethod": { "type": "string", "enum": ["Dinheiro", "Transferencia", "Multicaixa", "Outro"] },
         "treasuryPosted": { "type": "boolean" },
@@ -566,6 +587,93 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["familyId", "actorUid", "actorName", "actorRole", "action", "details", "createdAt"]
+    },
+    "DeathReport": {
+      "title": "DeathReport",
+      "description": "Report of a family member passing awaiting Elder or General Admin confirmation to archive in family history.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "memberId": { "type": "string", "maxLength": 128 },
+        "memberName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "linkedUid": { "type": "string", "maxLength": 128 },
+        "deathDate": { "type": "string", "minLength": 4, "maxLength": 16 },
+        "deathPlace": { "type": "string", "maxLength": 120 },
+        "causeOrNotes": { "type": "string", "maxLength": 400 },
+        "reportedByUid": { "type": "string", "maxLength": 128 },
+        "reportedByName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "status": { "type": "string", "enum": ["pending", "confirmed", "rejected"] },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 120 },
+        "createdEventId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "memberId", "memberName", "deathDate", "reportedByUid", "reportedByName", "status", "createdAt", "updatedAt"]
+    },
+    "PasswordSupportRequest": {
+      "title": "PasswordSupportRequest",
+      "description": "Member request to General Admin for password recovery dispatch without storing plaintext secrets.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "requesterUid": { "type": "string", "maxLength": 128 },
+        "requesterName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "requesterEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "username": { "type": "string", "maxLength": 40 },
+        "reason": { "type": "string", "minLength": 2, "maxLength": 400 },
+        "status": { "type": "string", "enum": ["pending", "resolved"] },
+        "resolvedByUid": { "type": "string", "maxLength": 128 },
+        "resolvedByName": { "type": "string", "maxLength": 120 },
+        "adminNote": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "requesterUid", "requesterName", "requesterEmail", "reason", "status", "createdAt", "updatedAt"]
+    },
+    "MemberUploadedDocument": {
+      "title": "MemberUploadedDocument",
+      "description": "Image or PDF documents uploaded by or on behalf of members or the family archive.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "category": { "type": "string", "enum": ["Biografia", "Autobiografia", "Certidao", "Identificacao", "Memoria", "Historia Familiar", "Comprovativo", "Outro"] },
+        "fileType": { "type": "string", "enum": ["image", "pdf"] },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf"] },
+        "fileUrl": { "type": "string", "maxLength": 400 },
+        "fileSizeBytes": { "type": "integer" },
+        "scope": { "type": "string", "enum": ["self", "member", "family"] },
+        "targetMemberId": { "type": "string", "maxLength": 128 },
+        "targetMemberName": { "type": "string", "maxLength": 140 },
+        "docDate": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "summary": { "type": "string", "maxLength": 1500 },
+        "approvedForOfficialDoc": { "type": "boolean" },
+        "uploadedByUid": { "type": "string", "maxLength": 128 },
+        "uploadedByName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "title", "category", "fileType", "mimeType", "fileUrl", "scope", "docDate", "uploadedByUid", "uploadedByName", "createdAt", "updatedAt"]
+    },
+    "KinshipAssertion": {
+      "title": "KinshipAssertion",
+      "description": "Explicit kinship relationship assertion linking two registered family members.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "fromMemberId": { "type": "string", "maxLength": 128 },
+        "fromMemberName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "toMemberId": { "type": "string", "maxLength": 128 },
+        "toMemberName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "relationLabel": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "reverseRelationLabel": { "type": "string", "maxLength": 80 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "fromMemberId", "fromMemberName", "toMemberId", "toMemberName", "relationLabel", "createdByUid", "createdByName", "createdAt"]
     }
   },
   "firestore": {
@@ -680,6 +788,22 @@
     "/securityAuditLogs/{logId}": {
       "schema": { "$ref": "#/entities/SecurityAuditLog" },
       "description": "Immutable security and governance audit trail."
+    },
+    "/deathReports/{reportId}": {
+      "schema": { "$ref": "#/entities/DeathReport" },
+      "description": "Death confirmation reports awaiting Elder or General Admin review."
+    },
+    "/passwordSupportRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/PasswordSupportRequest" },
+      "description": "Member support requests for password reset links handled by General Admin."
+    },
+    "/memberDocuments/{docId}": {
+      "schema": { "$ref": "#/entities/MemberUploadedDocument" },
+      "description": "Member and family uploaded documents (images or PDFs)."
+    },
+    "/kinshipAssertions/{assertionId}": {
+      "schema": { "$ref": "#/entities/KinshipAssertion" },
+      "description": "Explicitly identified kinship assertions recorded by members."
     }
   }
 }

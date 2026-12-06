@@ -25,6 +25,20 @@ export const FAMILY_ID = 'ne-nkanga' as const;
 export const MAX_IMAGE_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB
 export const MAX_POST_IMAGES = 8;
 
+export type CustomFieldType = 'text' | 'number' | 'date' | 'url';
+export type MemberDocumentScope = 'self' | 'member' | 'family';
+export type MemberDocumentFileType = 'image' | 'pdf';
+export type MemberDocumentCategory =
+  | 'Biografia'
+  | 'Autobiografia'
+  | 'Certidao'
+  | 'Identificacao'
+  | 'Memoria'
+  | 'Historia Familiar'
+  | 'Comprovativo'
+  | 'Outro';
+export type LoanInterestPeriod = 'monthly' | 'annual';
+
 export const FIELD_LIMITS = {
   username: 40,
   fullName: 140,
@@ -34,7 +48,8 @@ export const FIELD_LIMITS = {
   provinceOrCity: 100,
   originVillage: 80,
   occupation: 120,
-  biography: 1000,
+  biography: 3000,
+  autobiography: 3000,
   documentNumber: 40,
   phone: 40,
   email: 160,
@@ -44,7 +59,18 @@ export const FIELD_LIMITS = {
   notes: 400,
   postContent: 2000,
   commentText: 800,
+  fundOrigin: 120,
+  customFieldLabel: 80,
+  customFieldValue: 400,
+  relationLabel: 80,
 } as const;
+
+export interface CustomMemberField {
+  id: string;
+  label: string;
+  fieldType: CustomFieldType;
+  value: string;
+}
 
 export interface UserAccount {
   uid: string;
@@ -108,6 +134,9 @@ export interface FamilySettings {
   mission: string;
   currency: CurrencyCode;
   heroImageUrl?: string;
+  logoImageUrl?: string;
+  defaultLoanInterestRate?: number;
+  defaultLoanInterestPeriod?: LoanInterestPeriod;
   updatedBy: string;
   updatedAt?: unknown;
 }
@@ -159,6 +188,9 @@ export interface SocialPost {
   mentionedNames?: string[];
   mentionedMemberIds?: string[];
   mentionedUids?: string[];
+  relatedToSelf?: boolean;
+  relatedMemberIds?: string[];
+  relatedMemberNames?: string[];
   reactionsCount: number;
   commentsCount: number;
   approvedForHome: boolean;
@@ -223,6 +255,8 @@ export interface FamilyMember {
   gender: 'M' | 'F';
   birthDate: string;
   vitalStatus: VitalStatus;
+  deathDate?: string;
+  deathPlace?: string;
   platformAccessStatus?: PlatformAccessStatus;
   linkedUid?: string;
   generation: number;
@@ -235,6 +269,8 @@ export interface FamilyMember {
   fatherId?: string;
   motherId?: string;
   spouseId?: string;
+  spouseIds?: string[];
+  spouseNames?: string[];
   fatherName?: string;
   motherName?: string;
   fatherVillage?: string;
@@ -245,6 +281,8 @@ export interface FamilyMember {
   originVillage: string;
   occupation?: string;
   biography?: string;
+  autobiography?: string;
+  customFields?: CustomMemberField[];
   documentHash?: string;
   identitySignature: string;
   photoUrl?: string;
@@ -302,6 +340,7 @@ export interface Contribution {
   amountAOA: number;
   date: string;
   reference?: string;
+  fundOrigin?: string;
   status: 'confirmed' | 'pending';
   notes?: string;
   eventId?: string;
@@ -350,13 +389,18 @@ export interface FamilyLoan {
   loanType: LoanType;
   partyName: string;
   memberId?: string;
+  debtorUid?: string;
   eventId?: string;
   eventTitle?: string;
   principalAOA: number;
   paidAmountAOA: number;
   remainingAmountAOA: number;
+  interestRatePercent?: number;
+  interestPeriod?: LoanInterestPeriod;
   date: string;
   dueDate?: string;
+  settledDate?: string;
+  fundOrigin?: string;
   purpose: string;
   notes?: string;
   status: LoanStatus;
@@ -370,6 +414,9 @@ export interface LoanSettlement {
   familyId: typeof FAMILY_ID;
   loanId: string;
   amountAOA: number;
+  principalPortionAOA?: number;
+  interestPortionAOA?: number;
+  fundOrigin?: string;
   date: string;
   paymentMethod: LoanPaymentMethod;
   treasuryPosted: boolean;
@@ -460,6 +507,42 @@ export interface FamilyDocument {
   createdAt?: unknown;
 }
 
+export interface MemberUploadedDocument {
+  id: string;
+  familyId: typeof FAMILY_ID;
+  title: string;
+  category: MemberDocumentCategory;
+  fileType: MemberDocumentFileType;
+  mimeType: string;
+  fileUrl: string;
+  fileSizeBytes?: number;
+  scope: MemberDocumentScope;
+  targetMemberId?: string;
+  targetMemberName?: string;
+  docDate: string;
+  summary?: string;
+  approvedForOfficialDoc?: boolean;
+  uploadedByUid: string;
+  uploadedByName: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface KinshipAssertion {
+  id: string;
+  familyId: typeof FAMILY_ID;
+  fromMemberId: string;
+  fromMemberName: string;
+  toMemberId: string;
+  toMemberName: string;
+  relationLabel: string;
+  reverseRelationLabel?: string;
+  notes?: string;
+  createdByUid: string;
+  createdByName: string;
+  createdAt?: unknown;
+}
+
 export type CommunicationChannel = 'Comunicado Oficial' | 'Angola' | 'Diaspora' | 'Geral';
 
 export interface FamilyCommunication {
@@ -502,6 +585,41 @@ export interface SecurityAuditLog {
   targetId?: string;
   details: string;
   createdAt?: unknown;
+}
+
+export interface DeathReport {
+  id: string;
+  familyId: typeof FAMILY_ID;
+  memberId: string;
+  memberName: string;
+  linkedUid?: string;
+  deathDate: string;
+  deathPlace?: string;
+  causeOrNotes?: string;
+  reportedByUid: string;
+  reportedByName: string;
+  status: 'pending' | 'confirmed' | 'rejected';
+  reviewedByUid?: string;
+  reviewedByName?: string;
+  createdEventId?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PasswordSupportRequest {
+  id: string;
+  familyId: typeof FAMILY_ID;
+  requesterUid: string;
+  requesterName: string;
+  requesterEmail: string;
+  username?: string;
+  reason: string;
+  status: 'pending' | 'resolved';
+  resolvedByUid?: string;
+  resolvedByName?: string;
+  adminNote?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export type NavSection =

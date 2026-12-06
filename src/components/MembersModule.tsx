@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  addDoc,
   collection,
   deleteDoc,
   doc,
@@ -16,11 +17,16 @@ import {
   AlertTriangle,
   Award,
   AtSign,
+  BookOpen,
   Calendar,
   Camera,
   CheckCircle2,
+  Clock,
   Download,
+  ExternalLink,
   Eye,
+  FileText,
+  Flower2,
   GitBranch,
   Globe,
   HeartHandshake,
@@ -38,6 +44,7 @@ import {
   UserPlus,
   Users,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
   buildDocumentHash,
@@ -49,17 +56,25 @@ import {
 } from '../lib/antiDuplication';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
+  getInverseKinshipLabel,
   getKinshipRelationsForMember,
   getLineageBadgeClasses,
   getLineageShortLabel,
+  getMemberSpouseIds,
+  getMemberSpouses,
   inferLineageFromParents,
+  KINSHIP_DEGREE_PRESETS,
   LINEAGE_DEFINITIONS,
 } from '../lib/lineage';
 import { FamilyImage } from './FamilyImage';
+import { openOrDownloadFamilyMedia } from '../lib/mediaResolver';
 import { cloneFileToMemory, uploadFamilyImage } from '../lib/mediaUpload';
 import { isValidUsername, normalizeUsernameInput } from '../lib/usernameIndex';
 import { generateMemberLineagePDF, generateMembersPDF } from '../lib/pdfGenerator';
 import {
+  CustomFieldType,
+  CustomMemberField,
+  DeathReport,
   DocumentType,
   EventAttendance,
   FAMILY_ID,
@@ -67,13 +82,16 @@ import {
   FamilyMember,
   FamilySettings,
   FIELD_LIMITS,
+  KinshipAssertion,
   LineageType,
   MAX_IMAGE_UPLOAD_BYTES,
   MemberContact,
   MemberDirectoryEntry,
+  MemberUploadedDocument,
   PlatformAccessStatus,
   PostComment,
   SocialPost,
+  UserAccount,
   UserRole,
   VitalStatus,
 } from '../types/family';
@@ -83,14 +101,51 @@ interface MembersModuleProps {
   directory?: MemberDirectoryEntry[];
   posts?: SocialPost[];
   events?: FamilyEvent[];
+  deathReports?: DeathReport[];
+  memberDocuments?: MemberUploadedDocument[];
+  kinshipAssertions?: KinshipAssertion[];
   settings: FamilySettings;
   currentUid: string;
+  currentUser?: UserAccount;
   userRole: UserRole;
   canDownloadProtectedFiles: boolean;
   onRequestFileAccess: () => void;
   initialView?: 'directory' | 'register' | 'tree' | 'identificacao';
   externalIdentifiedMemberId?: string | null;
   onClearExternalMember?: () => void;
+}
+
+function isSafeHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeCustomFields(fields: CustomMemberField[]): CustomMemberField[] {
+  const result: CustomMemberField[] = [];
+  for (let i = 0; i < fields.length && result.length < 25; i++) {
+    const f = fields[i];
+    const cleanLabel = sanitizeField(f.label, FIELD_LIMITS.customFieldLabel);
+    if (!cleanLabel) continue;
+    const cleanId =
+      sanitizeField(f.id || `cf_${i}_${Date.now()}`, 64).replace(/[^a-zA-Z0-9_-]/g, '') ||
+      `cf_${i}_${Date.now()}`;
+    const validType: CustomFieldType =
+      f.fieldType === 'number' || f.fieldType === 'date' || f.fieldType === 'url'
+        ? f.fieldType
+        : 'text';
+    const cleanValue = sanitizeField(f.value || '', FIELD_LIMITS.customFieldValue);
+    result.push({
+      id: cleanId,
+      label: cleanLabel,
+      fieldType: validType,
+      value: cleanValue,
+    });
+  }
+  return result;
 }
 
 const ACCESS_STATUS_LABELS: Record<PlatformAccessStatus, string> = {
@@ -104,8 +159,12 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   directory = [],
   posts = [],
   events = [],
+  deathReports = [],
+  memberDocuments = [],
+  kinshipAssertions = [],
   settings,
   currentUid,
+  currentUser,
   userRole,
   canDownloadProtectedFiles,
   onRequestFileAccess,
@@ -134,13 +193,15 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const [gender, setGender] = useState<'M' | 'F'>('M');
   const [birthDate, setBirthDate] = useState('');
   const [vitalStatus, setVitalStatus] = useState<VitalStatus>('alive');
+  const [deathDate, setDeathDate] = useState('');
+  const [deathPlace, setDeathPlace] = useState('');
   const [platformAccessStatus, setPlatformAccessStatus] =
     useState<PlatformAccessStatus>('active_user');
   const [generation, setGeneration] = useState<number>(2);
   const [manualLineageType, setManualLineageType] = useState<LineageType>('familia_materna');
   const [branchName, setBranchName] = useState('Ramo Aldeia Tanga');
 
-  // Parents & Spouse (with smart searchable suggestions + parent villages)
+  // Parents & Multi-Spouses (with smart searchable suggestions + parent villages)
   const [fatherId, setFatherId] = useState('');
   const [fatherNameInput, setFatherNameInput] = useState('');
   const [fatherVillage, setFatherVillage] = useState('Tanga');
@@ -151,7 +212,8 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const [motherVillage, setMotherVillage] = useState('Tanga');
   const [showMotherSuggestions, setShowMotherSuggestions] = useState(false);
 
-  const [spouseId, setSpouseId] = useState('');
+  const [spouseIds, setSpouseIds] = useState<string[]>([]);
+  const [spouseNames, setSpouseNames] = useState<string[]>([]);
   const [spouseNameInput, setSpouseNameInput] = useState('');
   const [showSpouseSuggestions, setShowSpouseSuggestions] = useState(false);
 
@@ -161,6 +223,8 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const [originVillage, setOriginVillage] = useState('Tanga');
   const [occupation, setOccupation] = useState('');
   const [biography, setBiography] = useState('');
+  const [autobiography, setAutobiography] = useState('');
+  const [customFields, setCustomFields] = useState<CustomMemberField[]>([]);
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
 
@@ -174,18 +238,34 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const [editFatherVillage, setEditFatherVillage] = useState('');
   const [editMotherName, setEditMotherName] = useState('');
   const [editMotherVillage, setEditMotherVillage] = useState('');
+  const [editSpouseIds, setEditSpouseIds] = useState<string[]>([]);
+  const [editSpouseNames, setEditSpouseNames] = useState<string[]>([]);
+  const [editSpouseSearch, setEditSpouseSearch] = useState('');
   const [editResidesInAngola, setEditResidesInAngola] = useState(true);
   const [editCountry, setEditCountry] = useState('Angola');
   const [editProvinceOrCity, setEditProvinceOrCity] = useState('');
   const [editOccupation, setEditOccupation] = useState('');
   const [editBiography, setEditBiography] = useState('');
+  const [editAutobiography, setEditAutobiography] = useState('');
+  const [editCustomFields, setEditCustomFields] = useState<CustomMemberField[]>([]);
   const [editVitalStatus, setEditVitalStatus] = useState<VitalStatus>('alive');
+  const [editDeathDate, setEditDeathDate] = useState('');
+  const [editDeathPlace, setEditDeathPlace] = useState('');
   const [editAccessStatus, setEditAccessStatus] =
     useState<PlatformAccessStatus>('active_user');
   const [editPhotoFile, setEditPhotoFile] = useState<File | null>(null);
   const [editPhotoPreview, setEditPhotoPreview] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+
+  // Persisted Kinship Tagging State
+  const [kinToMemberId, setKinToMemberId] = useState('');
+  const [kinPresetLabel, setKinPresetLabel] = useState(KINSHIP_DEGREE_PRESETS[0].label);
+  const [kinCustomLabel, setKinCustomLabel] = useState('');
+  const [kinNotes, setKinNotes] = useState('');
+  const [savingKinship, setSavingKinship] = useState(false);
+  const [kinError, setKinError] = useState<string | null>(null);
+  const [kinSuccess, setKinSuccess] = useState<string | null>(null);
 
   // Isolated PII Contact fields
   const [documentType, setDocumentType] = useState<DocumentType>('BI');
@@ -199,6 +279,18 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const [formError, setFormError] = useState<string | null>(null);
   const [formSuccess, setFormSuccess] = useState<string | null>(null);
   const [overrideSimilar, setOverrideSimilar] = useState(false);
+
+  // Death Reporting & Elder/Admin Confirmation State
+  const [reportingDeathMember, setReportingDeathMember] = useState<FamilyMember | null>(null);
+  const [reportDeathDate, setReportDeathDate] = useState(
+    new Date().toISOString().slice(0, 10)
+  );
+  const [reportDeathPlace, setReportDeathPlace] = useState('');
+  const [reportDeathNotes, setReportDeathNotes] = useState('');
+  const [submittingDeathReport, setSubmittingDeathReport] = useState(false);
+  const [deathReportError, setDeathReportError] = useState<string | null>(null);
+  const [deathActionNotice, setDeathActionNotice] = useState<string | null>(null);
+  const [processingReportId, setProcessingReportId] = useState<string | null>(null);
 
   // Tree focus state
   const [treeFocusId, setTreeFocusId] = useState<string | null>(null);
@@ -217,6 +309,18 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const canManageAll =
     userRole === 'super_admin' || userRole === 'elder' || userRole === 'secretary';
   const isElderOrAdmin = userRole === 'super_admin' || userRole === 'elder';
+
+  const pendingDeathReports = useMemo(
+    () =>
+      deathReports
+        .filter((r) => r.status === 'pending')
+        .sort((a, b) => {
+          const secB = (b.createdAt as { seconds?: number } | undefined)?.seconds || 0;
+          const secA = (a.createdAt as { seconds?: number } | undefined)?.seconds || 0;
+          return secB - secA;
+        }),
+    [deathReports]
+  );
 
   useEffect(() => {
     setSubView(initialView);
@@ -386,14 +490,53 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     return posts.filter((p) => {
       if (targetUid && p.authorUid === targetUid) return true;
       if (p.mentionedMemberIds?.includes(identifiedMember.id)) return true;
+      if (p.relatedMemberIds?.includes(identifiedMember.id)) return true;
       if (targetUid && p.mentionedUids?.includes(targetUid)) return true;
       if (p.mentionedNames?.some((n) => normalizeText(n) === normName)) return true;
+      if (p.relatedMemberNames?.some((n) => normalizeText(n) === normName)) return true;
       return (
         normalizeText(p.content).includes(`@${normName}`) ||
         normalizeText(p.title || '').includes(normName)
       );
     });
   }, [identifiedMember, posts, directory]);
+
+  const matchedHistoricalEventsForMember = useMemo(() => {
+    if (!identifiedMember) return [];
+    const normName = normalizeText(identifiedMember.fullName);
+    const attendedEventIds = new Set(matchedEventAttendances.map((item) => item.event.id));
+    return events
+      .filter((ev) => {
+        if (attendedEventIds.has(ev.id)) return true;
+        return (
+          normalizeText(ev.title).includes(normName) ||
+          normalizeText(ev.summary).includes(normName)
+        );
+      })
+      .sort((a, b) => a.date.localeCompare(b.date));
+  }, [identifiedMember, events, matchedEventAttendances]);
+
+  const docsForIdentifiedMember = useMemo(() => {
+    if (!identifiedMember) return [];
+    const normName = normalizeText(identifiedMember.fullName);
+    return memberDocuments
+      .filter(
+        (d) =>
+          d.targetMemberId === identifiedMember.id ||
+          (identifiedMember.linkedUid &&
+            d.scope === 'self' &&
+            d.uploadedByUid === identifiedMember.linkedUid) ||
+          (d.targetMemberName && normalizeText(d.targetMemberName) === normName)
+      )
+      .sort((a, b) => a.docDate.localeCompare(b.docDate));
+  }, [identifiedMember, memberDocuments]);
+
+  const recordedKinshipsForIdentified = useMemo(() => {
+    if (!identifiedMember) return [];
+    return kinshipAssertions.filter(
+      (k) => k.fromMemberId === identifiedMember.id || k.toMemberId === identifiedMember.id
+    );
+  }, [identifiedMember, kinshipAssertions]);
 
   useEffect(() => {
     if (subView !== 'identificacao' || !identifiedMember) {
@@ -509,7 +652,69 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     }
   };
 
+  const handleSaveKinshipAssertion = async (sourceMember: FamilyMember) => {
+    setKinError(null);
+    setKinSuccess(null);
+    const target = membersById.get(kinToMemberId);
+    if (!target || target.id === sourceMember.id) {
+      setKinError('Selecione outro membro familiar distinto.');
+      return;
+    }
+    const rawLabel = kinCustomLabel.trim() || kinPresetLabel;
+    const cleanLabel = sanitizeField(rawLabel, FIELD_LIMITS.relationLabel);
+    if (cleanLabel.length < 2) {
+      setKinError('Indique o grau ou relação de parentesco.');
+      return;
+    }
+
+    setSavingKinship(true);
+    try {
+      const kinId = `kin_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const reverseLabel = sanitizeField(
+        getInverseKinshipLabel(cleanLabel),
+        FIELD_LIMITS.relationLabel
+      );
+      const cleanNotes = sanitizeField(kinNotes, FIELD_LIMITS.notes);
+      await addDoc(collection(db, 'kinshipAssertions'), {
+        familyId: FAMILY_ID,
+        fromMemberId: sourceMember.id,
+        fromMemberName: sanitizeField(sourceMember.fullName, FIELD_LIMITS.fullName),
+        toMemberId: target.id,
+        toMemberName: sanitizeField(target.fullName, FIELD_LIMITS.fullName),
+        relationLabel: cleanLabel,
+        ...(reverseLabel ? { reverseRelationLabel: reverseLabel } : {}),
+        ...(cleanNotes ? { notes: cleanNotes } : {}),
+        createdByUid: currentUid,
+        createdByName: sanitizeField(currentUser?.displayName || 'Membro Familiar', 120),
+        createdAt: serverTimestamp(),
+      });
+      void kinId;
+      setKinToMemberId('');
+      setKinCustomLabel('');
+      setKinNotes('');
+      setKinSuccess(
+        `Relação gravada: ${target.fullName} identificado(a) como ${cleanLabel} de ${sourceMember.fullName}.`
+      );
+    } catch (error) {
+      setKinError(
+        error instanceof Error ? error.message : 'Não foi possível gravar a relação.'
+      );
+    } finally {
+      setSavingKinship(false);
+    }
+  };
+
+  const handleDeleteKinshipAssertion = async (kin: KinshipAssertion) => {
+    if (!isElderOrAdmin && kin.createdByUid !== currentUid) return;
+    try {
+      await deleteDoc(doc(db, 'kinshipAssertions', kin.id));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `kinshipAssertions/${kin.id}`);
+    }
+  };
+
   const startEditMember = (member: FamilyMember) => {
+    const spousesInfo = getMemberSpouses(member, members);
     setEditUsername(member.username || '');
     setEditFamilyName(member.familyName || settings.familyName);
     setEditFatherFamilyName(member.fatherFamilyName || '');
@@ -518,12 +723,19 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     setEditFatherVillage(member.fatherVillage || '');
     setEditMotherName(member.motherName || '');
     setEditMotherVillage(member.motherVillage || '');
+    setEditSpouseIds(getMemberSpouseIds(member));
+    setEditSpouseNames(spousesInfo.externalSpouseNames);
+    setEditSpouseSearch('');
     setEditResidesInAngola(member.residesInAngola);
     setEditCountry(member.country || 'Angola');
     setEditProvinceOrCity(member.provinceOrCity || '');
     setEditOccupation(member.occupation || '');
     setEditBiography(member.biography || '');
+    setEditAutobiography(member.autobiography || '');
+    setEditCustomFields(member.customFields ? [...member.customFields] : []);
     setEditVitalStatus(member.vitalStatus);
+    setEditDeathDate(member.deathDate || '');
+    setEditDeathPlace(member.deathPlace || '');
     setEditAccessStatus(member.platformAccessStatus || 'active_user');
     setEditPhotoFile(null);
     setEditPhotoPreview(member.photoUrl || null);
@@ -557,6 +769,15 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         sanitizeField(editProvinceOrCity, FIELD_LIMITS.provinceOrCity) ||
         selectedMember.provinceOrCity;
 
+      const cleanSpouseIds = Array.from(new Set(editSpouseIds)).slice(0, 10);
+      const linkedSpouseNames = cleanSpouseIds
+        .map((id) => membersById.get(id)?.fullName || '')
+        .filter(Boolean);
+      const cleanSpouseNames = Array.from(
+        new Set([...linkedSpouseNames, ...editSpouseNames.map((n) => sanitizeField(n, 140)).filter(Boolean)])
+      ).slice(0, 10);
+      const cleanCustom = sanitizeCustomFields(editCustomFields);
+
       const patch: Record<string, unknown> = {
         familyName: sanitizeField(editFamilyName, FIELD_LIMITS.familyName) || settings.familyName,
         residesInAngola: editResidesInAngola,
@@ -565,8 +786,18 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         vitalStatus: editVitalStatus,
         platformAccessStatus:
           editVitalStatus === 'deceased' ? 'offline_no_phone' : editAccessStatus,
+        spouseIds: cleanSpouseIds,
+        spouseNames: cleanSpouseNames,
+        ...(cleanSpouseIds[0] ? { spouseId: cleanSpouseIds[0] } : {}),
+        customFields: cleanCustom,
         updatedAt: serverTimestamp(),
       };
+      if (canManageAll && editVitalStatus === 'deceased' && editDeathDate.trim()) {
+        patch.deathDate = editDeathDate.trim().slice(0, 16);
+      }
+      if (canManageAll && editVitalStatus === 'deceased' && editDeathPlace.trim()) {
+        patch.deathPlace = sanitizeField(editDeathPlace, 120);
+      }
       if (cleanEditUser) patch.username = cleanEditUser;
       if (editFatherFamilyName.trim()) {
         patch.fatherFamilyName = sanitizeField(editFatherFamilyName, FIELD_LIMITS.familyName);
@@ -592,6 +823,9 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       if (editBiography.trim()) {
         patch.biography = sanitizeField(editBiography, FIELD_LIMITS.biography);
       }
+      if (editAutobiography.trim()) {
+        patch.autobiography = sanitizeField(editAutobiography, FIELD_LIMITS.autobiography);
+      }
       if (nextPhotoUrl) patch.photoUrl = nextPhotoUrl;
 
       await updateDoc(doc(db, 'members', selectedMember.id), patch);
@@ -606,12 +840,19 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         fatherVillage: (patch.fatherVillage as string) || selectedMember.fatherVillage,
         motherName: (patch.motherName as string) || selectedMember.motherName,
         motherVillage: (patch.motherVillage as string) || selectedMember.motherVillage,
+        spouseId: cleanSpouseIds[0] || undefined,
+        spouseIds: cleanSpouseIds,
+        spouseNames: cleanSpouseNames,
         residesInAngola: editResidesInAngola,
         country: cleanCountry,
         provinceOrCity: cleanCity,
         occupation: (patch.occupation as string) || selectedMember.occupation,
         biography: (patch.biography as string) || selectedMember.biography,
+        autobiography: (patch.autobiography as string) || selectedMember.autobiography,
+        customFields: cleanCustom,
         vitalStatus: editVitalStatus,
+        deathDate: (patch.deathDate as string) || selectedMember.deathDate,
+        deathPlace: (patch.deathPlace as string) || selectedMember.deathPlace,
         platformAccessStatus: patch.platformAccessStatus as PlatformAccessStatus,
         photoUrl: nextPhotoUrl,
       });
@@ -624,6 +865,220 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       }
     } finally {
       setSavingEdit(false);
+    }
+  };
+
+  const handleSubmitDeathReport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reportingDeathMember) return;
+    setDeathReportError(null);
+    const cleanDate = reportDeathDate.trim().slice(0, 16);
+    if (cleanDate.length < 4) {
+      setDeathReportError('Indique a data ou ano do falecimento.');
+      return;
+    }
+
+    setSubmittingDeathReport(true);
+    try {
+      const cleanPlace = sanitizeField(reportDeathPlace, 120);
+      const cleanNotes = sanitizeField(reportDeathNotes, 400);
+      await addDoc(collection(db, 'deathReports'), {
+        familyId: FAMILY_ID,
+        memberId: reportingDeathMember.id,
+        memberName: reportingDeathMember.fullName,
+        ...(reportingDeathMember.linkedUid
+          ? { linkedUid: reportingDeathMember.linkedUid }
+          : {}),
+        deathDate: cleanDate,
+        ...(cleanPlace ? { deathPlace: cleanPlace } : {}),
+        ...(cleanNotes ? { causeOrNotes: cleanNotes } : {}),
+        reportedByUid: currentUid,
+        reportedByName: currentUser?.displayName || 'Membro Familiar',
+        status: 'pending',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setDeathActionNotice(
+        `Comunicação de falecimento de "${reportingDeathMember.fullName}" enviada ao Administrador e aos Mais Velhos para confirmação.`
+      );
+      setReportingDeathMember(null);
+      setReportDeathPlace('');
+      setReportDeathNotes('');
+    } catch (error) {
+      if (error instanceof Error && !error.message.includes('Firestore')) {
+        setDeathReportError(error.message);
+      } else {
+        handleFirestoreError(error, OperationType.CREATE, 'deathReports');
+      }
+    } finally {
+      setSubmittingDeathReport(false);
+    }
+  };
+
+  const handleConfirmDeathReport = async (report: DeathReport) => {
+    if (!isElderOrAdmin || processingReportId) return;
+    setProcessingReportId(report.id);
+    setDeathActionNotice(null);
+    try {
+      const member = membersById.get(report.memberId);
+      const linkedUid = member?.linkedUid || report.linkedUid;
+      let targetUser: UserAccount | null = null;
+      if (linkedUid && linkedUid !== currentUid) {
+        try {
+          const uSnap = await getDoc(doc(db, 'users', linkedUid));
+          if (uSnap.exists()) {
+            targetUser = uSnap.data() as UserAccount;
+          }
+        } catch {
+          targetUser = null;
+        }
+      }
+
+      const now = serverTimestamp();
+      const eventId = `evt_obit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const batch = writeBatch(db);
+
+      const tributeLocation =
+        sanitizeField(
+          report.deathPlace || member?.provinceOrCity || member?.originVillage || 'Aldeia Tanga',
+          120
+        ) || 'Aldeia Tanga';
+      const tributeSummary =
+        sanitizeField(
+          `Registo oficial na história familiar: ${member?.fullName || report.memberName}` +
+            (report.deathDate ? ` (Falecimento: ${report.deathDate})` : '') +
+            (report.deathPlace ? ` · Local: ${report.deathPlace}` : '') +
+            (report.causeOrNotes ? `. ${report.causeOrNotes}` : '. Memória preservada no arquivo oficial da Família Ne Nkanga.'),
+          1200
+        ) || 'Memória preservada na história da família.';
+
+      batch.set(doc(db, 'events', eventId), {
+        familyId: FAMILY_ID,
+        title: sanitizeField(`Em Memória de ${member?.fullName || report.memberName}`, 160),
+        eventType: 'Homenagem',
+        date: report.deathDate,
+        location: tributeLocation,
+        isHistorical: true,
+        approvedForPublic: false,
+        approvedForOfficialDoc: true,
+        summary: tributeSummary,
+        ...(member?.photoUrl ? { imageUrls: [member.photoUrl] } : {}),
+        attendeesCount: 0,
+        createdBy: currentUid,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      if (member) {
+        batch.update(doc(db, 'members', member.id), {
+          vitalStatus: 'deceased',
+          deathDate: report.deathDate,
+          ...(report.deathPlace ? { deathPlace: report.deathPlace } : {}),
+          platformAccessStatus: 'offline_no_phone',
+          approvedForOfficialDoc: true,
+          updatedAt: now,
+        });
+      }
+
+      batch.update(doc(db, 'deathReports', report.id), {
+        status: 'confirmed',
+        reviewedByUid: currentUid,
+        reviewedByName: currentUser?.displayName || 'Liderança Familiar',
+        createdEventId: eventId,
+        updatedAt: now,
+      });
+
+      const canDeactivateAccount =
+        Boolean(linkedUid) &&
+        linkedUid !== currentUid &&
+        Boolean(targetUser) &&
+        (userRole === 'super_admin' || targetUser?.role !== 'super_admin');
+
+      if (canDeactivateAccount && linkedUid && targetUser) {
+        batch.update(doc(db, 'users', linkedUid), {
+          status: 'suspended',
+          approvedBy: currentUid,
+          updatedAt: now,
+        });
+        batch.set(
+          doc(db, 'memberDirectory', linkedUid),
+          {
+            uid: linkedUid,
+            familyId: FAMILY_ID,
+            ...(targetUser.username ? { username: targetUser.username } : {}),
+            displayName: targetUser.displayName,
+            role: targetUser.role,
+            profileCategory: targetUser.profileCategory || 'familia',
+            lineageType: targetUser.lineageType || 'familia_materna',
+            ...(targetUser.familyName ? { familyName: targetUser.familyName } : {}),
+            village: targetUser.village || 'Tanga',
+            ...(targetUser.country ? { country: targetUser.country } : {}),
+            ...(targetUser.provinceOrCity ? { provinceOrCity: targetUser.provinceOrCity } : {}),
+            ...(targetUser.photoUrl ? { photoUrl: targetUser.photoUrl } : {}),
+            status: 'suspended',
+            isOnline: false,
+            updatedAt: now,
+          },
+          { merge: true }
+        );
+      }
+
+      await batch.commit();
+
+      await addDoc(collection(db, 'securityAuditLogs'), {
+        familyId: FAMILY_ID,
+        actorUid: currentUid,
+        actorName: currentUser?.displayName || 'Liderança Familiar',
+        actorRole: userRole,
+        action: 'CONFIRM_DEATH',
+        targetId: report.memberId,
+        details: sanitizeField(
+          `Falecimento confirmado para ${report.memberName}. Conta associada desativada e registo integrado na história da família.`,
+          400
+        ),
+        createdAt: serverTimestamp(),
+      }).catch(() => undefined);
+
+      setDeathActionNotice(
+        `Falecimento de "${report.memberName}" confirmado. O registo entrou na História da Família e a conta associada foi inativada.`
+      );
+      if (selectedMember?.id === report.memberId) {
+        setSelectedMember((prev) =>
+          prev
+            ? {
+                ...prev,
+                vitalStatus: 'deceased',
+                deathDate: report.deathDate,
+                ...(report.deathPlace ? { deathPlace: report.deathPlace } : {}),
+                platformAccessStatus: 'offline_no_phone',
+                approvedForOfficialDoc: true,
+              }
+            : null
+        );
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `deathReports/${report.id}`);
+    } finally {
+      setProcessingReportId(null);
+    }
+  };
+
+  const handleRejectDeathReport = async (report: DeathReport) => {
+    if (!isElderOrAdmin || processingReportId) return;
+    setProcessingReportId(report.id);
+    setDeathActionNotice(null);
+    try {
+      await updateDoc(doc(db, 'deathReports', report.id), {
+        status: 'rejected',
+        reviewedByUid: currentUid,
+        reviewedByName: currentUser?.displayName || 'Liderança Familiar',
+        updatedAt: serverTimestamp(),
+      });
+      setDeathActionNotice(`Comunicação de falecimento para "${report.memberName}" recusada.`);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `deathReports/${report.id}`);
+    } finally {
+      setProcessingReportId(null);
     }
   };
 
@@ -643,24 +1098,25 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     setDocumentNumber('');
     setGeneration(Math.min(12, parent.generation + 1));
     setBranchName(parent.branchName);
+    const parentSpouseIds = getMemberSpouseIds(parent);
+    const firstSpouse = parentSpouseIds[0] ? membersById.get(parentSpouseIds[0]) : undefined;
     if (parent.gender === 'M') {
       setFatherId(parent.id);
       setFatherNameInput(parent.fullName);
       setFatherVillage(parent.originVillage || 'Tanga');
-      const sp = parent.spouseId ? membersById.get(parent.spouseId) : undefined;
-      setMotherId(sp?.id || '');
-      setMotherNameInput(sp?.fullName || '');
-      setMotherVillage(sp?.originVillage || 'Tanga');
+      setMotherId(firstSpouse?.id || '');
+      setMotherNameInput(firstSpouse?.fullName || '');
+      setMotherVillage(firstSpouse?.originVillage || 'Tanga');
     } else {
       setMotherId(parent.id);
       setMotherNameInput(parent.fullName);
       setMotherVillage(parent.originVillage || 'Tanga');
-      const sp = parent.spouseId ? membersById.get(parent.spouseId) : undefined;
-      setFatherId(sp?.id || '');
-      setFatherNameInput(sp?.fullName || '');
-      setFatherVillage(sp?.originVillage || 'Tanga');
+      setFatherId(firstSpouse?.id || '');
+      setFatherNameInput(firstSpouse?.fullName || '');
+      setFatherVillage(firstSpouse?.originVillage || 'Tanga');
     }
-    setSpouseId('');
+    setSpouseIds([]);
+    setSpouseNames([]);
     setSpouseNameInput('');
     setSelectedMember(null);
     setSubView('register');
@@ -758,6 +1214,19 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       const batch = writeBatch(db);
       const now = serverTimestamp();
 
+      const cleanCustom = sanitizeCustomFields(customFields);
+      const cleanSpouseIds = Array.from(new Set(spouseIds)).slice(0, 10);
+      const linkedSpNames = cleanSpouseIds
+        .map((id) => membersById.get(id)?.fullName || '')
+        .filter(Boolean);
+      const cleanSpouseNames = Array.from(
+        new Set([
+          ...linkedSpNames,
+          ...spouseNames.map((n) => sanitizeField(n, 140)).filter(Boolean),
+          ...(spouseNameInput.trim() ? [sanitizeField(spouseNameInput, 140)] : []),
+        ])
+      ).slice(0, 10);
+
       batch.set(doc(db, 'members', memberId), {
         familyId: FAMILY_ID,
         memberCode,
@@ -771,12 +1240,20 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         gender,
         birthDate: birthDate.trim(),
         vitalStatus,
+        ...(vitalStatus === 'deceased' && deathDate.trim()
+          ? { deathDate: deathDate.trim().slice(0, 16) }
+          : {}),
+        ...(vitalStatus === 'deceased' && deathPlace.trim()
+          ? { deathPlace: sanitizeField(deathPlace, 120) }
+          : {}),
         platformAccessStatus: resolvedAccessStatus,
         generation: Number(generation),
         branchName: cleanBranch,
         ...(fatherId ? { fatherId } : {}),
         ...(motherId ? { motherId } : {}),
-        ...(spouseId ? { spouseId } : {}),
+        ...(cleanSpouseIds[0] ? { spouseId: cleanSpouseIds[0] } : {}),
+        ...(cleanSpouseIds.length > 0 ? { spouseIds: cleanSpouseIds } : {}),
+        ...(cleanSpouseNames.length > 0 ? { spouseNames: cleanSpouseNames } : {}),
         ...(fatherNameInput.trim()
           ? { fatherName: sanitizeField(fatherNameInput, FIELD_LIMITS.fullName) }
           : {}),
@@ -799,13 +1276,42 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         ...(biography.trim()
           ? { biography: sanitizeField(biography, FIELD_LIMITS.biography) }
           : {}),
+        ...(autobiography.trim()
+          ? { autobiography: sanitizeField(autobiography, FIELD_LIMITS.autobiography) }
+          : {}),
+        ...(cleanCustom.length > 0 ? { customFields: cleanCustom } : {}),
         ...(uploadedPhotoUrl ? { photoUrl: uploadedPhotoUrl } : {}),
         ...(docHash ? { documentHash: docHash } : {}),
         identitySignature,
+        ...(vitalStatus === 'deceased' ? { approvedForOfficialDoc: true } : {}),
         createdBy: currentUid,
         createdAt: now,
         updatedAt: now,
       });
+
+      if (vitalStatus === 'deceased') {
+        const memEventId = `evt_mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        batch.set(doc(db, 'events', memEventId), {
+          familyId: FAMILY_ID,
+          title: sanitizeField(`Em Memória de ${cleanName}`, 160),
+          eventType: 'Homenagem',
+          date: deathDate.trim() ? deathDate.trim().slice(0, 16) : birthDate.trim(),
+          location: sanitizeField(deathPlace.trim() || cleanCity || cleanVillage, 120),
+          isHistorical: true,
+          approvedForPublic: false,
+          approvedForOfficialDoc: true,
+          summary: sanitizeField(
+            `Registo em memória de ${cleanName} (${memberCode}), da Família ${cleanFamilyName}, Aldeia ${cleanVillage}.` +
+              (deathDate.trim() ? ` Falecimento: ${deathDate.trim()}.` : ''),
+            1200
+          ),
+          ...(uploadedPhotoUrl ? { imageUrls: [uploadedPhotoUrl] } : {}),
+          attendeesCount: 0,
+          createdBy: currentUid,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
 
       batch.set(doc(db, 'memberIdentityIndex', identitySignature), {
         familyId: FAMILY_ID,
@@ -848,24 +1354,31 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       await batch.commit();
 
       setFormSuccess(
-        `Membro "${cleanName}" registado como ${recognizedLineage.label} sob o código único ${memberCode}.`
+        `Membro "${cleanName}" registado como ${recognizedLineage.label} sob o código único ${memberCode}${
+          vitalStatus === 'deceased' ? ' e preservado na História da Família.' : '.'
+        }`
       );
       setFullName('');
       setUsernameInput('');
       setFatherFamilyName('');
       setMotherFamilyName(settings.familyName || 'Ne Nkanga');
       setBirthDate('');
+      setDeathDate('');
+      setDeathPlace('');
       setDocumentNumber('');
       setPhone('');
       setEmail('');
       setAddress('');
       setOccupation('');
       setBiography('');
+      setAutobiography('');
+      setCustomFields([]);
       setFatherId('');
       setFatherNameInput('');
       setMotherId('');
       setMotherNameInput('');
-      setSpouseId('');
+      setSpouseIds([]);
+      setSpouseNames([]);
       setSpouseNameInput('');
       setPhotoFile(null);
       setPhotoPreview(null);
@@ -971,7 +1484,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
             type="button"
             onClick={() =>
               canDownloadProtectedFiles
-                ? generateMembersPDF(
+                ? void generateMembersPDF(
                     filteredMembers,
                     geoFilter === 'angola'
                       ? 'Residentes em Angola'
@@ -997,6 +1510,89 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
           </button>
         </div>
       </div>
+
+      {deathActionNotice && (
+        <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-900 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+            <span>{deathActionNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDeathActionNotice(null)}
+            className="text-emerald-700 hover:underline shrink-0"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
+
+      {/* Pending Death Confirmation Banner for Admin & Elders */}
+      {isElderOrAdmin && pendingDeathReports.length > 0 && (
+        <div className="bg-white border border-amber-300 rounded-2xl overflow-hidden">
+          <div className="px-5 py-3.5 bg-amber-50 border-b border-amber-200 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Flower2 className="w-4 h-4 text-[#0A2E6E]" />
+              <h2 className="text-xs sm:text-sm font-bold text-[#0A2E6E]">
+                Comunicações de Falecimento Aguardando Confirmação ({pendingDeathReports.length})
+              </h2>
+            </div>
+            <span className="text-[11px] text-slate-600 hidden sm:inline">
+              Ao confirmar, a conta associada fica inativa e entra na História da Família
+            </span>
+          </div>
+          <div className="divide-y divide-slate-100">
+            {pendingDeathReports.map((rep) => (
+              <div
+                key={rep.id}
+                className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-bold text-sm text-[#0A2E6E]">
+                      {rep.memberName}
+                    </span>
+                    <span className="text-slate-500 tabular-nums">
+                      Data: {rep.deathDate}
+                    </span>
+                    {rep.deathPlace && (
+                      <span className="text-slate-500">· Local: {rep.deathPlace}</span>
+                    )}
+                  </div>
+                  <p className="text-slate-600">
+                    Comunicado por: <strong>{rep.reportedByName}</strong>
+                    {rep.causeOrNotes ? ` — ${rep.causeOrNotes}` : ''}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={processingReportId === rep.id}
+                    onClick={() => void handleConfirmDeathReport(rep)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0A2E6E] text-white font-bold hover:bg-[#155EEF] disabled:opacity-60"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[#F4B400]" />
+                    <span>
+                      {processingReportId === rep.id
+                        ? 'A confirmar...'
+                        : 'Confirmar & Registar na História'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={processingReportId === rep.id}
+                    onClick={() => void handleRejectDeathReport(rep)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-red-200 text-red-700 font-semibold hover:bg-red-50 disabled:opacity-60"
+                  >
+                    <XCircle className="w-3.5 h-3.5" />
+                    <span>Recusar</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* DIRECTORY VIEW */}
       {subView === 'directory' && (
@@ -1347,7 +1943,43 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      canDownloadProtectedFiles
+                        ? void generateMemberLineagePDF(
+                            identifiedMember,
+                            members,
+                            selectedContact,
+                            settings,
+                            {
+                              events: matchedHistoricalEventsForMember,
+                              attendances: matchedEventAttendances.map((item) => item.attendance),
+                              posts: matchedPostsForMember,
+                              memberDocuments: docsForIdentifiedMember,
+                              kinshipAssertions: recordedKinshipsForIdentified,
+                            }
+                          )
+                        : onRequestFileAccess()
+                    }
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold ${
+                      canDownloadProtectedFiles
+                        ? 'bg-[#F4B400] text-[#0A2E6E] hover:bg-[#e0a300]'
+                        : 'bg-slate-100 text-[#0A2E6E] border border-[#DCE6F5] hover:bg-blue-50'
+                    }`}
+                  >
+                    {canDownloadProtectedFiles ? (
+                      <Download className="w-3.5 h-3.5" />
+                    ) : (
+                      <Lock className="w-3.5 h-3.5 text-[#F4B400]" />
+                    )}
+                    <span>
+                      {canDownloadProtectedFiles
+                        ? 'Baixar História & Ficha (PDF)'
+                        : 'Pedir Liberação PDF'}
+                    </span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => void openMemberDetail(identifiedMember)}
@@ -1366,27 +1998,23 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
               </div>
 
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
-                {/* 1. Kinship Relations & Degrees */}
-                <div className="bg-white border border-[#DCE6F5] rounded-2xl p-5 space-y-3">
+                {/* 1. Kinship Relations & Persisted Kinship Assertions */}
+                <div className="bg-white border border-[#DCE6F5] rounded-2xl p-5 space-y-4">
                   <div className="flex items-center gap-2 text-[#0A2E6E] border-b border-slate-100 pb-3">
                     <HeartHandshake className="w-4 h-4 text-[#155EEF]" />
                     <h4 className="text-sm font-bold">
-                      Parentesco & Graus ({identifiedKinship.length})
+                      Parentesco & Graus ({identifiedKinship.length + recordedKinshipsForIdentified.length})
                     </h4>
                   </div>
 
-                  {identifiedKinship.length === 0 ? (
-                    <p className="text-xs text-slate-500 leading-relaxed">
-                      Ainda não há ligações parentais diretas registadas para este membro na árvore genealógica.
-                    </p>
-                  ) : (
-                    <div className="space-y-2 max-h-80 overflow-y-auto">
+                  {identifiedKinship.length > 0 && (
+                    <div className="space-y-2 max-h-56 overflow-y-auto">
                       {identifiedKinship.map((rel) => (
                         <button
                           key={rel.targetMember.id}
                           type="button"
                           onClick={() => openIdentificationsForMember(rel.targetMember)}
-                          className="w-full text-left p-3 rounded-xl bg-[#F2F6FC] hover:bg-blue-50 border border-[#DCE6F5] transition-colors flex items-center justify-between gap-2"
+                          className="w-full text-left p-2.5 rounded-xl bg-[#F2F6FC] hover:bg-blue-50 border border-[#DCE6F5] transition-colors flex items-center justify-between gap-2"
                         >
                           <div className="min-w-0">
                             <p className="text-xs font-bold text-[#0A2E6E] truncate">
@@ -1403,15 +2031,125 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       ))}
                     </div>
                   )}
+
+                  {recordedKinshipsForIdentified.length > 0 && (
+                    <div className="space-y-2 pt-2 border-t border-slate-100">
+                      <p className="text-[11px] font-bold text-[#0A2E6E]">
+                        Relações Identificadas e Gravadas:
+                      </p>
+                      {recordedKinshipsForIdentified.map((k) => {
+                        const isFrom = k.fromMemberId === identifiedMember.id;
+                        const otherName = isFrom ? k.toMemberName : k.fromMemberName;
+                        const otherId = isFrom ? k.toMemberId : k.fromMemberId;
+                        const relLabel = isFrom
+                          ? k.relationLabel
+                          : k.reverseRelationLabel || k.relationLabel;
+                        return (
+                          <div
+                            key={k.id}
+                            className="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200 flex items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const m = membersById.get(otherId);
+                                  if (m) openIdentificationsForMember(m);
+                                }}
+                                className="font-bold text-[#0A2E6E] hover:underline truncate block text-left"
+                              >
+                                {otherName}
+                              </button>
+                              <p className="text-[11px] text-slate-700">
+                                {relLabel}
+                                {k.notes ? ` · ${k.notes}` : ''}
+                              </p>
+                            </div>
+                            {(isElderOrAdmin || k.createdByUid === currentUid) && (
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteKinshipAssertion(k)}
+                                aria-label="Remover parentesco"
+                                className="text-slate-400 hover:text-red-600 shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {identifiedKinship.length === 0 && recordedKinshipsForIdentified.length === 0 && (
+                    <p className="text-xs text-slate-500 leading-relaxed">
+                      Ainda não há ligações parentais diretas registadas para este membro. Identifique abaixo.
+                    </p>
+                  )}
+
+                  {/* Inline Kinship Tagging Form */}
+                  <div className="pt-3 border-t border-slate-100 space-y-2 text-xs">
+                    <p className="font-bold text-[#0A2E6E]">Identificar & Gravar Parentesco</p>
+                    {kinError && <p className="text-red-600 text-[11px]">{kinError}</p>}
+                    {kinSuccess && <p className="text-emerald-700 text-[11px] font-semibold">{kinSuccess}</p>}
+                    <select
+                      value={kinToMemberId}
+                      onChange={(e) => setKinToMemberId(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
+                    >
+                      <option value="">Selecionar outro membro...</option>
+                      {members
+                        .filter((m) => m.id !== identifiedMember.id)
+                        .map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.fullName} ({m.memberCode})
+                          </option>
+                        ))}
+                    </select>
+                    <select
+                      value={kinPresetLabel}
+                      onChange={(e) => setKinPresetLabel(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
+                    >
+                      {KINSHIP_DEGREE_PRESETS.map((p) => (
+                        <option key={p.label} value={p.label}>
+                          É {p.label} de {identifiedMember.fullName}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      value={kinCustomLabel}
+                      onChange={(e) => setKinCustomLabel(e.target.value)}
+                      maxLength={FIELD_LIMITS.relationLabel}
+                      placeholder="Ou escreva grau personalizado (opcional)..."
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs"
+                    />
+                    <input
+                      type="text"
+                      value={kinNotes}
+                      onChange={(e) => setKinNotes(e.target.value)}
+                      maxLength={FIELD_LIMITS.notes}
+                      placeholder="Nota sobre este vínculo (opcional)..."
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs"
+                    />
+                    <button
+                      type="button"
+                      disabled={savingKinship || !kinToMemberId}
+                      onClick={() => void handleSaveKinshipAssertion(identifiedMember)}
+                      className="w-full py-1.5 rounded-lg bg-[#155EEF] text-white font-bold hover:bg-[#0A2E6E] disabled:opacity-50"
+                    >
+                      {savingKinship ? 'A gravar...' : 'Gravar Parentesco no Histórico'}
+                    </button>
+                  </div>
                 </div>
 
-                {/* 2. Social Network Posts & Comments (@ Mentions) */}
+                {/* 2. Social Network Posts & Comments (@ Mentions & Related Tags) */}
                 <div className="bg-white border border-[#DCE6F5] rounded-2xl p-5 space-y-3">
                   <div className="flex items-center gap-2 text-[#0A2E6E] border-b border-slate-100 pb-3">
                     <MessageSquare className="w-4 h-4 text-[#F4B400]" />
                     <h4 className="text-sm font-bold">
-                      Rede Social & Menções @ (
-                      {matchedPostsForMember.length + matchedComments.length})
+                      Rede Social & Menções ({matchedPostsForMember.length + matchedComments.length})
                     </h4>
                   </div>
 
@@ -1419,7 +2157,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                     <p className="text-xs text-slate-500">A pesquisar publicações e comentários...</p>
                   ) : matchedPostsForMember.length === 0 && matchedComments.length === 0 ? (
                     <p className="text-xs text-slate-500">
-                      Nenhuma publicação ou comentário identificou @{identifiedMember.fullName} ainda.
+                      Nenhuma publicação ou comentário identificou {identifiedMember.fullName} ainda.
                     </p>
                   ) : (
                     <div className="space-y-2.5 max-h-80 overflow-y-auto">
@@ -1450,35 +2188,161 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   )}
                 </div>
 
-                {/* 3. Events & Attendance History */}
+                {/* 3. Events, Historical Records & Attendance History */}
                 <div className="bg-white border border-[#DCE6F5] rounded-2xl p-5 space-y-3">
                   <div className="flex items-center gap-2 text-[#0A2E6E] border-b border-slate-100 pb-3">
                     <Calendar className="w-4 h-4 text-emerald-600" />
                     <h4 className="text-sm font-bold">
-                      Presenças em Eventos ({matchedEventAttendances.length})
+                      Eventos & História Familiar ({matchedHistoricalEventsForMember.length})
                     </h4>
                   </div>
 
                   {loadingMentionsAndEvents ? (
-                    <p className="text-xs text-slate-500">A verificar presenças em eventos...</p>
-                  ) : matchedEventAttendances.length === 0 ? (
+                    <p className="text-xs text-slate-500">A verificar eventos e história...</p>
+                  ) : matchedHistoricalEventsForMember.length === 0 ? (
                     <p className="text-xs text-slate-500">
-                      Este membro ainda não foi marcado como presente em eventos familiares.
+                      Este membro ainda não consta em eventos ou registos históricos.
                     </p>
                   ) : (
                     <div className="space-y-2.5 max-h-80 overflow-y-auto">
-                      {matchedEventAttendances.map(({ event, attendance }) => (
+                      {matchedHistoricalEventsForMember.map((ev) => {
+                        const att = matchedEventAttendances.find((a) => a.event.id === ev.id)?.attendance;
+                        return (
+                          <div
+                            key={ev.id}
+                            className="p-3 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-1 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <p className="font-bold text-[#0A2E6E]">{ev.title}</p>
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-white border border-emerald-200 text-emerald-800 shrink-0">
+                                {att ? 'Presença' : ev.isHistorical ? 'História' : ev.eventType}
+                              </span>
+                            </div>
+                            <p className="text-slate-600 font-mono tabular-nums">
+                              {ev.date} · {ev.location}
+                            </p>
+                            <p className="text-slate-600 line-clamp-2">{ev.summary}</p>
+                            {att?.notes && (
+                              <p className="text-slate-500 italic">{att.notes}</p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Biographies & Personal Documents for Identified Member */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+                <div className="bg-white border border-[#DCE6F5] rounded-2xl p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-[#0A2E6E] border-b border-slate-100 pb-3">
+                    <BookOpen className="w-4 h-4 text-[#155EEF]" />
+                    <h4 className="text-sm font-bold">Biografia, Autobiografia & Campos Personalizados</h4>
+                  </div>
+                  {identifiedMember.biography ? (
+                    <div className="text-xs text-slate-700 space-y-1">
+                      <p className="font-bold text-[#0A2E6E]">Biografia</p>
+                      <p className="leading-relaxed whitespace-pre-line">{identifiedMember.biography}</p>
+                    </div>
+                  ) : null}
+                  {identifiedMember.autobiography ? (
+                    <div className="text-xs text-slate-700 space-y-1 pt-2 border-t border-slate-100">
+                      <p className="font-bold text-[#0A2E6E]">Autobiografia</p>
+                      <p className="leading-relaxed whitespace-pre-line">{identifiedMember.autobiography}</p>
+                    </div>
+                  ) : null}
+                  {identifiedMember.customFields && identifiedMember.customFields.length > 0 && (
+                    <div className="pt-2 border-t border-slate-100 space-y-1.5 text-xs">
+                      <p className="font-bold text-[#0A2E6E]">Campos Personalizados</p>
+                      <div className="flex flex-wrap gap-2">
+                        {identifiedMember.customFields.map((cf) => (
+                          <span
+                            key={cf.id}
+                            className="px-2.5 py-1 rounded-lg bg-[#F2F6FC] border border-[#DCE6F5] text-slate-700"
+                          >
+                            <strong className="text-[#0A2E6E]">{cf.label}:</strong>{' '}
+                            {cf.fieldType === 'url' && isSafeHttpUrl(cf.value) ? (
+                              <a
+                                href={cf.value}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-[#155EEF] underline"
+                              >
+                                {cf.value}
+                              </a>
+                            ) : (
+                              cf.value || '—'
+                            )}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {!identifiedMember.biography &&
+                    !identifiedMember.autobiography &&
+                    (!identifiedMember.customFields ||
+                      identifiedMember.customFields.length === 0) && (
+                      <p className="text-xs text-slate-500">
+                        Nenhuma nota biográfica, autobiografia ou campo personalizado registado ainda.
+                      </p>
+                    )}
+                </div>
+
+                <div className="bg-white border border-[#DCE6F5] rounded-2xl p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-[#0A2E6E] border-b border-slate-100 pb-3">
+                    <FileText className="w-4 h-4 text-[#155EEF]" />
+                    <h4 className="text-sm font-bold">
+                      Documentos Pessoais & Biográficos ({docsForIdentifiedMember.length})
+                    </h4>
+                  </div>
+                  {docsForIdentifiedMember.length === 0 ? (
+                    <p className="text-xs text-slate-500">
+                      Nenhum documento pessoal carregado ainda para {identifiedMember.fullName}. Carregue em Documentos.
+                    </p>
+                  ) : (
+                    <div className="space-y-2 max-h-64 overflow-y-auto">
+                      {docsForIdentifiedMember.map((d) => (
                         <div
-                          key={event.id + attendance.id}
-                          className="p-3 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-1 text-xs"
+                          key={d.id}
+                          className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs"
                         >
-                          <p className="font-bold text-[#0A2E6E]">{event.title}</p>
-                          <p className="text-slate-600">
-                            {event.date} · {event.location}
-                          </p>
-                          {attendance.notes && (
-                            <p className="text-slate-500 italic">{attendance.notes}</p>
-                          )}
+                          <div className="min-w-0">
+                            <p className="font-bold text-[#0A2E6E] truncate">{d.title}</p>
+                            <p className="text-[11px] text-slate-500">
+                              {d.category} · {d.docDate} · {d.fileType === 'pdf' ? 'PDF' : 'Imagem'}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void openOrDownloadFamilyMedia(
+                                  d.fileUrl,
+                                  `${d.title}.${d.fileType === 'pdf' ? 'pdf' : 'jpg'}`,
+                                  'open'
+                                ).catch(() => undefined)
+                              }
+                              className="p-1.5 rounded-lg border border-[#DCE6F5] text-[#0A2E6E] hover:bg-white"
+                              title="Abrir documento"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void openOrDownloadFamilyMedia(
+                                  d.fileUrl,
+                                  `${d.title}.${d.fileType === 'pdf' ? 'pdf' : 'jpg'}`,
+                                  'download'
+                                ).catch(() => undefined)
+                              }
+                              className="p-1.5 rounded-lg bg-[#155EEF] text-white hover:bg-[#0A2E6E]"
+                              title="Baixar documento"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -1707,8 +2571,35 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                 </div>
               </div>
 
-              {/* Offline / Future Platform User Status */}
-              {vitalStatus === 'alive' && (
+              {/* Deceased Date & Place OR Offline / Future Platform User Status */}
+              {vitalStatus === 'deceased' ? (
+                <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Data / Ano do Falecimento
+                    </label>
+                    <input
+                      type="date"
+                      value={deathDate}
+                      onChange={(e) => setDeathDate(e.target.value)}
+                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Local do Falecimento / Memorial
+                    </label>
+                    <input
+                      type="text"
+                      value={deathPlace}
+                      onChange={(e) => setDeathPlace(e.target.value)}
+                      maxLength={120}
+                      placeholder="Ex: Aldeia Tanga ou Luanda"
+                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                    />
+                  </div>
+                </div>
+              ) : (
                 <div className="sm:col-span-2 p-3.5 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5]">
                   <label className="flex items-center gap-1.5 text-xs font-bold text-[#0A2E6E] mb-1.5">
                     <Smartphone className="w-3.5 h-3.5 text-[#155EEF]" />
@@ -2014,49 +2905,110 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   </div>
                 </div>
 
-                {/* Smart Searchable Spouse Picker */}
-                <div className="sm:col-span-2 relative">
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Cônjuge (Opcional — sugestão automática)
+                {/* Smart Searchable Multi-Spouse Picker */}
+                <div className="sm:col-span-2 relative space-y-2">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Cônjuge(s) / Uniões Conjugais (Opcional — aceita múltiplos cônjuges)
                   </label>
-                  <input
-                    type="text"
-                    value={spouseNameInput}
-                    onFocus={() => setShowSpouseSuggestions(true)}
-                    onBlur={() => setTimeout(() => setShowSpouseSuggestions(false), 180)}
-                    onChange={(e) => {
-                      setSpouseNameInput(e.target.value);
-                      setSpouseId('');
-                      setShowSpouseSuggestions(true);
-                    }}
-                    placeholder="Escreva o nome do cônjuge para associar na árvore..."
-                    maxLength={FIELD_LIMITS.fullName}
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                  />
-                  {spouseId && (
-                    <span className="text-[10px] font-bold text-emerald-700 mt-0.5 block">
-                      Cônjuge associado ({membersById.get(spouseId)?.memberCode})
-                    </span>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={spouseNameInput}
+                      onFocus={() => setShowSpouseSuggestions(true)}
+                      onBlur={() => setTimeout(() => setShowSpouseSuggestions(false), 180)}
+                      onChange={(e) => {
+                        setSpouseNameInput(e.target.value);
+                        setShowSpouseSuggestions(true);
+                      }}
+                      placeholder="Escreva o nome do cônjuge (registado ou externo)..."
+                      maxLength={FIELD_LIMITS.fullName}
+                      className="flex-1 px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    />
+                    {spouseNameInput.trim().length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const clean = sanitizeField(spouseNameInput, 140);
+                          if (clean && !spouseNames.includes(clean)) {
+                            setSpouseNames((prev) => (prev.length < 10 ? [...prev, clean] : prev));
+                          }
+                          setSpouseNameInput('');
+                        }}
+                        className="px-3 py-2 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF] whitespace-nowrap"
+                      >
+                        + Adicionar
+                      </button>
+                    )}
+                  </div>
+
+                  {(spouseIds.length > 0 || spouseNames.length > 0) && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {spouseIds.map((sid) => {
+                        const sp = membersById.get(sid);
+                        if (!sp) return null;
+                        return (
+                          <span
+                            key={sid}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-900"
+                          >
+                            <span>
+                              {sp.fullName} ({sp.memberCode})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSpouseIds((prev) => prev.filter((x) => x !== sid))
+                              }
+                              className="text-emerald-700 hover:text-red-600"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </span>
+                        );
+                      })}
+                      {spouseNames.map((sname) => (
+                        <span
+                          key={sname}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-50 border border-blue-200 text-xs font-semibold text-[#0A2E6E]"
+                        >
+                          <span>{sname}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSpouseNames((prev) => prev.filter((x) => x !== sname))
+                            }
+                            className="text-slate-500 hover:text-red-600"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
                   )}
+
                   {showSpouseSuggestions && spouseSuggestions.length > 0 && (
                     <div className="absolute left-0 right-0 top-full mt-1 z-20 bg-white border border-slate-200 rounded-lg shadow-lg max-h-44 overflow-y-auto">
-                      {spouseSuggestions.map((s) => (
-                        <button
-                          key={s.id}
-                          type="button"
-                          onMouseDown={() => {
-                            setSpouseId(s.id);
-                            setSpouseNameInput(s.fullName);
-                            setShowSpouseSuggestions(false);
-                          }}
-                          className="w-full text-left px-3 py-2 text-xs hover:bg-blue-50 flex items-center justify-between border-b last:border-b-0 border-slate-100"
-                        >
-                          <span className="font-semibold text-slate-800">{s.fullName}</span>
-                          <span className="text-[11px] text-slate-500">
-                            {s.memberCode} · Fam. {s.familyName || settings.familyName}
-                          </span>
-                        </button>
-                      ))}
+                      {spouseSuggestions
+                        .filter((s) => !spouseIds.includes(s.id))
+                        .map((s) => (
+                          <button
+                            key={s.id}
+                            type="button"
+                            onMouseDown={() => {
+                              setSpouseIds((prev) =>
+                                prev.length < 10 && !prev.includes(s.id) ? [...prev, s.id] : prev
+                              );
+                              setSpouseNameInput('');
+                              setShowSpouseSuggestions(false);
+                            }}
+                            className="w-full text-left px-3 py-2 text-xs hover:bg-blue-50 flex items-center justify-between border-b last:border-b-0 border-slate-100"
+                          >
+                            <span className="font-semibold text-slate-800">{s.fullName}</span>
+                            <span className="text-[11px] text-slate-500">
+                              {s.memberCode} · Fam. {s.familyName || settings.familyName}
+                            </span>
+                          </button>
+                        ))}
                     </div>
                   )}
                 </div>
@@ -2184,15 +3136,120 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                 </div>
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Nota Biográfica / Memória Familiar
+                    Biografia / Memória Familiar
                   </label>
                   <textarea
                     rows={2}
                     value={biography}
                     onChange={(e) => setBiography(e.target.value)}
                     maxLength={FIELD_LIMITS.biography}
+                    placeholder="História de vida, feitos ou memórias descritas pela família..."
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Autobiografia (Opcional)
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={autobiography}
+                    onChange={(e) => setAutobiography(e.target.value)}
+                    maxLength={FIELD_LIMITS.autobiography}
+                    placeholder="Relato escrito na primeira pessoa pelo próprio membro..."
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div className="sm:col-span-2 p-3.5 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-bold text-[#0A2E6E]">
+                        Campos Personalizados para Biografia & Histórico
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        Adicione campos com tipo definido (texto, número, data ou link).
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={customFields.length >= 25}
+                      onClick={() =>
+                        setCustomFields((prev) => [
+                          ...prev,
+                          {
+                            id: `cf_${Date.now()}_${prev.length}`,
+                            label: '',
+                            fieldType: 'text',
+                            value: '',
+                          },
+                        ])
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF] disabled:opacity-50"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Adicionar Campo</span>
+                    </button>
+                  </div>
+                  {customFields.map((cf, idx) => (
+                    <div key={cf.id} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                      <input
+                        type="text"
+                        value={cf.label}
+                        onChange={(e) =>
+                          setCustomFields((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, label: e.target.value } : item
+                            )
+                          )
+                        }
+                        maxLength={FIELD_LIMITS.customFieldLabel}
+                        placeholder="Nome do campo (ex: Data de Casamento)"
+                        className="sm:col-span-4 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                      />
+                      <select
+                        value={cf.fieldType}
+                        onChange={(e) =>
+                          setCustomFields((prev) =>
+                            prev.map((item, i) =>
+                              i === idx
+                                ? { ...item, fieldType: e.target.value as CustomFieldType }
+                                : item
+                            )
+                          )
+                        }
+                        className="sm:col-span-3 px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                      >
+                        <option value="text">Texto</option>
+                        <option value="number">Número</option>
+                        <option value="date">Data</option>
+                        <option value="url">Link (URL)</option>
+                      </select>
+                      <input
+                        type={cf.fieldType === 'number' ? 'number' : cf.fieldType === 'date' ? 'date' : 'text'}
+                        value={cf.value}
+                        onChange={(e) =>
+                          setCustomFields((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, value: e.target.value } : item
+                            )
+                          )
+                        }
+                        maxLength={FIELD_LIMITS.customFieldValue}
+                        placeholder="Valor..."
+                        className="sm:col-span-4 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCustomFields((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        aria-label="Remover campo"
+                        className="sm:col-span-1 p-1.5 text-slate-400 hover:text-red-600 justify-self-end"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
                 </div>
               </div>
             </div>
@@ -2436,6 +3493,19 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                               .join(' & ')}
                           </p>
                         )}
+                        {(() => {
+                          const spInfo = getMemberSpouses(m, members);
+                          const allSpNames = [
+                            ...spInfo.linkedSpouses.map((s) => s.fullName),
+                            ...spInfo.externalSpouseNames,
+                          ];
+                          if (allSpNames.length === 0) return null;
+                          return (
+                            <p className="text-[11px] text-slate-500 mt-1">
+                              Cônjuge(s): {allSpNames.join(', ')}
+                            </p>
+                          );
+                        })()}
 
                         <div className="mt-3 flex items-center justify-between text-xs pt-2 border-t border-slate-100">
                           <span className="text-slate-500 tabular-nums">
@@ -2696,6 +3766,33 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                         <option value="deceased">Em Memória</option>
                       </select>
                     </div>
+                    {editVitalStatus === 'deceased' && (
+                      <>
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            Data do Falecimento
+                          </label>
+                          <input
+                            type="date"
+                            value={editDeathDate}
+                            onChange={(e) => setEditDeathDate(e.target.value)}
+                            className="w-full px-2.5 py-2 border border-slate-300 rounded-lg"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            Local do Falecimento
+                          </label>
+                          <input
+                            type="text"
+                            value={editDeathPlace}
+                            onChange={(e) => setEditDeathPlace(e.target.value)}
+                            maxLength={120}
+                            className="w-full px-2.5 py-2 border border-slate-300 rounded-lg"
+                          />
+                        </div>
+                      </>
+                    )}
                     <div>
                       <label className="block font-semibold text-slate-700 mb-1">
                         Residência
@@ -2757,6 +3854,204 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                         className="w-full px-2.5 py-2 border border-slate-300 rounded-lg"
                       />
                     </div>
+                    <div className="col-span-2">
+                      <label className="block font-semibold text-slate-700 mb-1">
+                        Autobiografia
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={editAutobiography}
+                        onChange={(e) => setEditAutobiography(e.target.value)}
+                        maxLength={FIELD_LIMITS.autobiography}
+                        className="w-full px-2.5 py-2 border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                    <div className="col-span-2 space-y-2 p-2.5 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5]">
+                      <label className="block font-bold text-[#0A2E6E]">
+                        Cônjuge(s) Associados
+                      </label>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={editSpouseSearch}
+                          onChange={(e) => setEditSpouseSearch(e.target.value)}
+                          placeholder="Pesquisar ou escrever nome de cônjuge..."
+                          className="flex-1 px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs"
+                        />
+                        {editSpouseSearch.trim().length >= 2 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const clean = sanitizeField(editSpouseSearch, 140);
+                              if (clean && !editSpouseNames.includes(clean)) {
+                                setEditSpouseNames((prev) =>
+                                  prev.length < 10 ? [...prev, clean] : prev
+                                );
+                              }
+                              setEditSpouseSearch('');
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#0A2E6E] text-white text-[11px] font-bold"
+                          >
+                            + Externo
+                          </button>
+                        )}
+                      </div>
+                      {editSpouseSearch.trim().length > 0 && (
+                        <div className="bg-white border border-slate-200 rounded-lg max-h-28 overflow-y-auto divide-y divide-slate-100">
+                          {members
+                            .filter(
+                              (m) =>
+                                m.id !== selectedMember.id &&
+                                !editSpouseIds.includes(m.id) &&
+                                m.normalizedName.includes(normalizeText(editSpouseSearch))
+                            )
+                            .slice(0, 5)
+                            .map((m) => (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => {
+                                  setEditSpouseIds((prev) =>
+                                    prev.length < 10 ? [...prev, m.id] : prev
+                                  );
+                                  setEditSpouseSearch('');
+                                }}
+                                className="w-full text-left px-2.5 py-1.5 text-[11px] hover:bg-blue-50 flex justify-between"
+                              >
+                                <span className="font-semibold text-[#0A2E6E]">{m.fullName}</span>
+                                <span className="text-slate-500">{m.memberCode}</span>
+                              </button>
+                            ))}
+                        </div>
+                      )}
+                      {(editSpouseIds.length > 0 || editSpouseNames.length > 0) && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {editSpouseIds.map((sid) => {
+                            const sp = membersById.get(sid);
+                            if (!sp) return null;
+                            return (
+                              <span
+                                key={sid}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-emerald-300 text-[11px] font-semibold text-emerald-900"
+                              >
+                                <span>{sp.fullName}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setEditSpouseIds((prev) => prev.filter((x) => x !== sid))
+                                  }
+                                  className="text-slate-400 hover:text-red-600"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </span>
+                            );
+                          })}
+                          {editSpouseNames.map((sname) => (
+                            <span
+                              key={sname}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-blue-200 text-[11px] font-semibold text-[#0A2E6E]"
+                            >
+                              <span>{sname}</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditSpouseNames((prev) => prev.filter((x) => x !== sname))
+                                }
+                                className="text-slate-400 hover:text-red-600"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="col-span-2 space-y-2 p-2.5 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5]">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-[#0A2E6E]">Campos Personalizados</span>
+                        <button
+                          type="button"
+                          disabled={editCustomFields.length >= 25}
+                          onClick={() =>
+                            setEditCustomFields((prev) => [
+                              ...prev,
+                              {
+                                id: `cf_${Date.now()}_${prev.length}`,
+                                label: '',
+                                fieldType: 'text',
+                                value: '',
+                              },
+                            ])
+                          }
+                          className="px-2 py-1 rounded bg-[#0A2E6E] text-white text-[11px] font-bold"
+                        >
+                          + Campo
+                        </button>
+                      </div>
+                      {editCustomFields.map((cf, idx) => (
+                        <div key={cf.id} className="grid grid-cols-12 gap-1.5 items-center">
+                          <input
+                            type="text"
+                            value={cf.label}
+                            onChange={(e) =>
+                              setEditCustomFields((prev) =>
+                                prev.map((it, i) => (i === idx ? { ...it, label: e.target.value } : it))
+                              )
+                            }
+                            maxLength={FIELD_LIMITS.customFieldLabel}
+                            placeholder="Campo"
+                            className="col-span-4 px-2 py-1 text-[11px] bg-white border border-slate-300 rounded"
+                          />
+                          <select
+                            value={cf.fieldType}
+                            onChange={(e) =>
+                              setEditCustomFields((prev) =>
+                                prev.map((it, i) =>
+                                  i === idx
+                                    ? { ...it, fieldType: e.target.value as CustomFieldType }
+                                    : it
+                                )
+                              )
+                            }
+                            className="col-span-3 px-1.5 py-1 text-[11px] bg-white border border-slate-300 rounded"
+                          >
+                            <option value="text">Texto</option>
+                            <option value="number">Número</option>
+                            <option value="date">Data</option>
+                            <option value="url">URL</option>
+                          </select>
+                          <input
+                            type={
+                              cf.fieldType === 'number'
+                                ? 'number'
+                                : cf.fieldType === 'date'
+                                ? 'date'
+                                : 'text'
+                            }
+                            value={cf.value}
+                            onChange={(e) =>
+                              setEditCustomFields((prev) =>
+                                prev.map((it, i) => (i === idx ? { ...it, value: e.target.value } : it))
+                              )
+                            }
+                            maxLength={FIELD_LIMITS.customFieldValue}
+                            placeholder="Valor"
+                            className="col-span-4 px-2 py-1 text-[11px] bg-white border border-slate-300 rounded"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditCustomFields((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="col-span-1 text-slate-400 hover:text-red-600"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
                   </div>
 
                   <div className="flex items-center justify-end gap-2 pt-2">
@@ -2790,6 +4085,12 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       <dt className="text-xs text-slate-500">Estado & Acesso</dt>
                       <dd className="font-semibold text-slate-900">
                         {selectedMember.vitalStatus === 'alive' ? 'Vivo' : 'Em Memória'}
+                        {selectedMember.deathDate && (
+                          <span className="block text-[11px] text-slate-600 font-normal tabular-nums">
+                            Falecimento: {selectedMember.deathDate}
+                            {selectedMember.deathPlace ? ` (${selectedMember.deathPlace})` : ''}
+                          </span>
+                        )}
                         {selectedMember.platformAccessStatus &&
                           selectedMember.platformAccessStatus !== 'active_user' && (
                             <span className="block text-[11px] text-amber-700 font-normal">
@@ -2815,16 +4116,52 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   {selectedMember.biography && (
                     <div>
                       <h3 className="text-xs font-bold text-slate-700 mb-1">Biografia</h3>
-                      <p className="text-sm text-slate-600 leading-relaxed">
+                      <p className="text-sm text-slate-600 leading-relaxed whitespace-pre-line">
                         {selectedMember.biography}
                       </p>
                     </div>
                   )}
 
-                  {/* Genealogy & Parent Villages */}
+                  {selectedMember.autobiography && (
+                    <div className="p-3 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5]">
+                      <h3 className="text-xs font-bold text-[#0A2E6E] mb-1">Autobiografia</h3>
+                      <p className="text-xs text-slate-700 leading-relaxed whitespace-pre-line">
+                        {selectedMember.autobiography}
+                      </p>
+                    </div>
+                  )}
+
+                  {selectedMember.customFields && selectedMember.customFields.length > 0 && (
+                    <div className="space-y-1.5">
+                      <h3 className="text-xs font-bold text-[#0A2E6E]">
+                        Campos Personalizados
+                      </h3>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                        {selectedMember.customFields.map((cf) => (
+                          <div key={cf.id} className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                            <span className="text-[11px] text-slate-500 block">{cf.label}</span>
+                            {cf.fieldType === 'url' && isSafeHttpUrl(cf.value) ? (
+                              <a
+                                href={cf.value}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="font-semibold text-[#155EEF] underline break-all"
+                              >
+                                {cf.value}
+                              </a>
+                            ) : (
+                              <span className="font-semibold text-slate-900">{cf.value || '—'}</span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Genealogy, Multi-Spouses & Parent Villages */}
                   <div className="border-t border-slate-100 pt-4 space-y-2 text-xs">
                     <h3 className="text-xs font-bold text-[#0A2E6E]">
-                      Pais, Famílias, Aldeias & Graus de Parentesco
+                      Pais, Cônjuge(s), Filhos & Graus de Parentesco
                     </h3>
                     <p className="text-slate-700">
                       <span className="text-slate-500">Pai:</span>{' '}
@@ -2852,70 +4189,222 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                         ? ` · Aldeia ${selectedMember.motherVillage}`
                         : ''}
                     </p>
-                <p className="text-slate-700">
-                  <span className="text-slate-500">Filhos registados:</span>{' '}
-                  {members
-                    .filter(
-                      (c) =>
-                        c.fatherId === selectedMember.id || c.motherId === selectedMember.id
-                    )
-                    .map((c) => c.fullName)
-                    .join(', ') || 'Nenhum filho associado'}
-                </p>
-
-                {selectedMemberKinship.length > 0 && (
-                  <div className="pt-2 space-y-1.5">
-                    <p className="text-[11px] font-bold text-[#155EEF]">
-                      Graus de Parentesco Identificados ({selectedMemberKinship.length}):
-                    </p>
-                    <div className="max-h-36 overflow-y-auto space-y-1">
-                      {selectedMemberKinship.map((rel) => (
-                        <div
-                          key={rel.targetMember.id}
-                          className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-[#F2F6FC] text-[11px]"
-                        >
-                          <span className="font-semibold text-[#0A2E6E] truncate">
-                            {rel.targetMember.fullName} ({rel.relationLabel})
-                          </span>
-                          <span className="font-bold text-[#155EEF] whitespace-nowrap ml-2">
-                            {rel.degreeLabel}
-                          </span>
-                        </div>
-                      ))}
+                    {(() => {
+                      const spInfo = getMemberSpouses(selectedMember, members);
+                      const items = [
+                        ...spInfo.linkedSpouses.map((s) => `${s.fullName} (${s.memberCode})`),
+                        ...spInfo.externalSpouseNames,
+                      ];
+                      return (
+                        <p className="text-slate-700">
+                          <span className="text-slate-500">Cônjuge(s):</span>{' '}
+                          {items.length > 0 ? items.join(', ') : 'Nenhum associado'}
+                        </p>
+                      );
+                    })()}
+                    <div className="text-slate-700 space-y-1">
+                      <span className="text-slate-500 block">Filhos registados:</span>
+                      {(() => {
+                        const myChildren = members.filter(
+                          (c) =>
+                            c.fatherId === selectedMember.id || c.motherId === selectedMember.id
+                        );
+                        if (myChildren.length === 0) {
+                          return <span className="text-slate-600">Nenhum filho associado</span>;
+                        }
+                        return (
+                          <div className="flex flex-wrap gap-1.5">
+                            {myChildren.map((child) => {
+                              const otherParentName =
+                                child.fatherId === selectedMember.id
+                                  ? (child.motherId && membersById.get(child.motherId)?.fullName) ||
+                                    child.motherName
+                                  : (child.fatherId && membersById.get(child.fatherId)?.fullName) ||
+                                    child.fatherName;
+                              return (
+                                <button
+                                  key={child.id}
+                                  type="button"
+                                  onClick={() => void openMemberDetail(child)}
+                                  className="px-2 py-1 rounded-lg bg-slate-50 border border-slate-200 text-left hover:border-[#155EEF]"
+                                >
+                                  <span className="font-semibold text-[#0A2E6E]">{child.fullName}</span>
+                                  {otherParentName && (
+                                    <span className="text-[10px] text-slate-500 ml-1">
+                                      (c/ {otherParentName})
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
                     </div>
-                  </div>
-                )}
-              </div>
 
-              {/* Isolated PII Contact Block */}
-              <div className="border-t border-slate-100 pt-4">
-                <h3 className="text-xs font-bold text-[#0A2E6E] mb-2">
-                  Contactos & Identificação (Acesso Restrito)
-                </h3>
-                {loadingContact ? (
-                  <p className="text-xs text-slate-500">A carregar dados privados...</p>
-                ) : selectedContact ? (
-                  <div className="p-3 rounded-lg bg-slate-50 text-xs space-y-1 text-slate-700">
-                    <p>
-                      <strong>Documento:</strong> {selectedContact.documentType}{' '}
-                      {selectedContact.documentNumber || '—'}
-                    </p>
-                    <p>
-                      <strong>Telefone:</strong> {selectedContact.phone || '—'}
-                    </p>
-                    <p>
-                      <strong>E-mail:</strong> {selectedContact.email || '—'}
-                    </p>
-                    <p>
-                      <strong>Morada:</strong> {selectedContact.address || '—'}
-                    </p>
+                    {selectedMemberKinship.length > 0 && (
+                      <div className="pt-2 space-y-1.5">
+                        <p className="text-[11px] font-bold text-[#155EEF]">
+                          Graus de Parentesco Identificados ({selectedMemberKinship.length}):
+                        </p>
+                        <div className="max-h-36 overflow-y-auto space-y-1">
+                          {selectedMemberKinship.map((rel) => (
+                            <div
+                              key={rel.targetMember.id}
+                              className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-[#F2F6FC] text-[11px]"
+                            >
+                              <span className="font-semibold text-[#0A2E6E] truncate">
+                                {rel.targetMember.fullName} ({rel.relationLabel})
+                              </span>
+                              <span className="font-bold text-[#155EEF] whitespace-nowrap ml-2">
+                                {rel.degreeLabel}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Persisted Kinship Assertions in Drawer */}
+                    {(() => {
+                      const persisted = kinshipAssertions.filter(
+                        (k) =>
+                          k.fromMemberId === selectedMember.id ||
+                          k.toMemberId === selectedMember.id
+                      );
+                      return (
+                        <div className="pt-2 space-y-1.5">
+                          {persisted.length > 0 && (
+                            <div className="space-y-1">
+                              <p className="text-[11px] font-bold text-[#0A2E6E]">
+                                Identificações Manuais Gravadas ({persisted.length}):
+                              </p>
+                              {persisted.map((k) => {
+                                const isFrom = k.fromMemberId === selectedMember.id;
+                                const otherName = isFrom ? k.toMemberName : k.fromMemberName;
+                                const rel = isFrom
+                                  ? k.relationLabel
+                                  : k.reverseRelationLabel || k.relationLabel;
+                                return (
+                                  <div
+                                    key={k.id}
+                                    className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px]"
+                                  >
+                                    <span className="font-semibold text-[#0A2E6E]">
+                                      {otherName} — {rel}
+                                    </span>
+                                    {(isElderOrAdmin || k.createdByUid === currentUid) && (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleDeleteKinshipAssertion(k)}
+                                        className="text-slate-400 hover:text-red-600"
+                                      >
+                                        <Trash2 className="w-3 h-3" />
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
-                ) : (
-                  <p className="text-xs text-slate-500">
-                    Dados privados visíveis apenas para Administração, Secretariado ou o autor do registo.
-                  </p>
-                )}
-              </div>
+
+                  {/* Personal Documents inside Member Drawer */}
+                  {(() => {
+                    const mDocs = memberDocuments
+                      .filter(
+                        (d) =>
+                          d.targetMemberId === selectedMember.id ||
+                          (selectedMember.linkedUid &&
+                            d.scope === 'self' &&
+                            d.uploadedByUid === selectedMember.linkedUid)
+                      )
+                      .sort((a, b) => a.docDate.localeCompare(b.docDate));
+                    if (mDocs.length === 0) return null;
+                    return (
+                      <div className="border-t border-slate-100 pt-4 space-y-2 text-xs">
+                        <h3 className="text-xs font-bold text-[#0A2E6E]">
+                          Documentos Associados ({mDocs.length})
+                        </h3>
+                        <div className="space-y-1.5">
+                          {mDocs.map((d) => (
+                            <div
+                              key={d.id}
+                              className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0">
+                                <p className="font-semibold text-[#0A2E6E] truncate">{d.title}</p>
+                                <p className="text-[11px] text-slate-500">
+                                  {d.category} · {d.docDate}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void openOrDownloadFamilyMedia(
+                                      d.fileUrl,
+                                      `${d.title}.${d.fileType === 'pdf' ? 'pdf' : 'jpg'}`,
+                                      'open'
+                                    ).catch(() => undefined)
+                                  }
+                                  className="px-2 py-1 rounded border border-slate-300 text-[11px] font-semibold"
+                                >
+                                  Abrir
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void openOrDownloadFamilyMedia(
+                                      d.fileUrl,
+                                      `${d.title}.${d.fileType === 'pdf' ? 'pdf' : 'jpg'}`,
+                                      'download'
+                                    ).catch(() => undefined)
+                                  }
+                                  className="px-2 py-1 rounded bg-[#155EEF] text-white text-[11px] font-semibold"
+                                >
+                                  Baixar
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Isolated PII Contact Block */}
+                  <div className="border-t border-slate-100 pt-4">
+                    <h3 className="text-xs font-bold text-[#0A2E6E] mb-2">
+                      Contactos & Identificação (Acesso Restrito)
+                    </h3>
+                    {loadingContact ? (
+                      <p className="text-xs text-slate-500">A carregar dados privados...</p>
+                    ) : selectedContact ? (
+                      <div className="p-3 rounded-lg bg-slate-50 text-xs space-y-1 text-slate-700">
+                        <p>
+                          <strong>Documento:</strong> {selectedContact.documentType}{' '}
+                          {selectedContact.documentNumber || '—'}
+                        </p>
+                        <p>
+                          <strong>Telefone:</strong> {selectedContact.phone || '—'}
+                        </p>
+                        <p>
+                          <strong>E-mail:</strong> {selectedContact.email || '—'}
+                        </p>
+                        <p>
+                          <strong>Morada:</strong> {selectedContact.address || '—'}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-500">
+                        Dados privados visíveis apenas para Administração, Secretariado ou o autor do registo.
+                      </p>
+                    )}
+                  </div>
                 </>
               )}
             </div>
@@ -2934,11 +4423,17 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   type="button"
                   onClick={() =>
                     canDownloadProtectedFiles
-                      ? generateMemberLineagePDF(
+                      ? void generateMemberLineagePDF(
                           selectedMember,
                           members,
                           selectedContact,
-                          settings
+                          settings,
+                          {
+                            events,
+                            posts,
+                            memberDocuments,
+                            kinshipAssertions,
+                          }
                         )
                       : onRequestFileAccess()
                   }
@@ -2965,6 +4460,20 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   <Plus className="w-3.5 h-3.5" />
                   <span>+ Filho(a)</span>
                 </button>
+                {selectedMember.vitalStatus === 'alive' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeathReportError(null);
+                      setReportDeathPlace(selectedMember.provinceOrCity || selectedMember.originVillage || '');
+                      setReportingDeathMember(selectedMember);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-amber-300 bg-amber-50 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+                  >
+                    <Flower2 className="w-3.5 h-3.5 text-[#0A2E6E]" />
+                    <span>Comunicar Falecimento</span>
+                  </button>
+                )}
                 {isElderOrAdmin && (
                   <button
                     type="button"
@@ -3002,6 +4511,102 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                 </button>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* DEATH REPORT MODAL */}
+      {reportingDeathMember && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="bg-white rounded-2xl border border-[#DCE6F5] shadow-xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-full bg-amber-50 border border-amber-200 flex items-center justify-center shrink-0">
+                  <Flower2 className="w-4 h-4 text-[#0A2E6E]" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-[#0A2E6E]">
+                    Comunicar Falecimento
+                  </h3>
+                  <p className="text-xs text-slate-600">{reportingDeathMember.fullName}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReportingDeathMember(null)}
+                aria-label="Fechar"
+                className="p-1 text-slate-500 hover:bg-slate-100 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 leading-relaxed bg-[#F2F6FC] p-3 rounded-lg border border-[#DCE6F5]">
+              Esta comunicação será enviada ao Administrador Geral e aos Mais Velhos da Família. Após confirmação, o membro entra na História da Família e a sua conta na plataforma fica inativa.
+            </p>
+
+            {deathReportError && (
+              <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                {deathReportError}
+              </div>
+            )}
+
+            <form onSubmit={handleSubmitDeathReport} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Data do Falecimento *
+                </label>
+                <input
+                  type="date"
+                  value={reportDeathDate}
+                  onChange={(e) => setReportDeathDate(e.target.value)}
+                  required
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Local do Falecimento
+                </label>
+                <input
+                  type="text"
+                  value={reportDeathPlace}
+                  onChange={(e) => setReportDeathPlace(e.target.value)}
+                  maxLength={120}
+                  placeholder="Ex: Luanda / Aldeia Tanga"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Notas / Nota Biográfica para a História
+                </label>
+                <textarea
+                  rows={3}
+                  value={reportDeathNotes}
+                  onChange={(e) => setReportDeathNotes(e.target.value)}
+                  maxLength={400}
+                  placeholder="Detalhes ou mensagem de homenagem para aprovação..."
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setReportingDeathMember(null)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingDeathReport}
+                  className="px-4 py-2 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF] disabled:opacity-60"
+                >
+                  {submittingDeathReport ? 'A enviar...' : 'Enviar para Confirmação'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

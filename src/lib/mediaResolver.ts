@@ -78,3 +78,61 @@ export async function markFsMediaPublic(
     )
   );
 }
+
+function dataUrlToBlob(dataUrl: string): Blob | null {
+  try {
+    const parts = dataUrl.split(',');
+    if (parts.length !== 2) return null;
+    const mimeMatch = parts[0].match(/:(.*?);/);
+    const mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
+    const binary = atob(parts[1]);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  } catch {
+    return null;
+  }
+}
+
+export async function openOrDownloadFamilyMedia(
+  url: string,
+  filename: string,
+  mode: 'open' | 'download' = 'download'
+): Promise<void> {
+  const resolved = await resolveFamilyMediaUrl(url);
+  if (!resolved) {
+    throw new Error('Não foi possível localizar o ficheiro.');
+  }
+
+  let href = resolved;
+  let objectUrlToRevoke: string | null = null;
+
+  if (resolved.startsWith('data:')) {
+    const blob = dataUrlToBlob(resolved);
+    if (blob) {
+      objectUrlToRevoke = URL.createObjectURL(blob);
+      href = objectUrlToRevoke;
+    }
+  } else if (resolved.startsWith('/') && typeof window !== 'undefined') {
+    href = `${window.location.origin}${resolved}`;
+  }
+
+  const link = document.createElement('a');
+  link.href = href;
+  if (mode === 'download') {
+    link.download = filename;
+  } else {
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+  }
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+
+  if (objectUrlToRevoke) {
+    setTimeout(() => URL.revokeObjectURL(objectUrlToRevoke!), 60000);
+  }
+}
+

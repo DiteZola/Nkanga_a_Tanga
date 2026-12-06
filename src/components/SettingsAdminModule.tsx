@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { sendPasswordResetEmail } from 'firebase/auth';
 import {
   addDoc,
   collection,
@@ -11,21 +12,26 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
 import {
   Activity,
+  BarChart3,
   Camera,
   CheckCircle2,
   Clock,
   FileLock2,
+  KeyRound,
+  MailCheck,
   MapPin,
   Phone,
   RotateCcw,
   Save,
   Shield,
   ShieldAlert,
+  Trash2,
   Unlock,
   UserCheck,
   Users,
@@ -37,7 +43,8 @@ import {
   normalizeText,
   sanitizeField,
 } from '../lib/antiDuplication';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { defaultEmblemImg, defaultHeroImg } from '../lib/defaultAssets';
+import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   getLineageBadgeClasses,
   getLineageShortLabel,
@@ -48,10 +55,13 @@ import { cloneFileToMemory, uploadFamilyImage } from '../lib/mediaUpload';
 import {
   AccountStatus,
   FAMILY_ID,
+  FamilyMember,
   FamilySettings,
   FileDownloadRequest,
   LineageType,
+  LoanInterestPeriod,
   MAX_IMAGE_UPLOAD_BYTES,
+  PasswordSupportRequest,
   SecurityAuditLog,
   UserAccount,
   UserRole,
@@ -61,7 +71,9 @@ interface SettingsAdminModuleProps {
   settings: FamilySettings;
   currentUserAccount: UserAccount;
   fileRequests?: FileDownloadRequest[];
+  members?: FamilyMember[];
   membersCount?: number;
+  passwordRequests?: PasswordSupportRequest[];
 }
 
 const ROLE_LABELS: Record<UserRole, string> = {
@@ -72,17 +84,42 @@ const ROLE_LABELS: Record<UserRole, string> = {
   member: 'Membro Familiar',
 };
 
+function computeAgeYears(birthDate?: string): number | null {
+  if (!birthDate) return null;
+  const trimmed = birthDate.trim();
+  const yearMatch = trimmed.match(/^(\d{4})/);
+  if (!yearMatch) return null;
+  const year = Number(yearMatch[1]);
+  if (!Number.isFinite(year) || year < 1850 || year > new Date().getFullYear()) {
+    return null;
+  }
+  const now = new Date();
+  let age = now.getFullYear() - year;
+  const fullMatch = trimmed.match(/^\d{4}-(\d{2})-(\d{2})/);
+  if (fullMatch) {
+    const month = Number(fullMatch[1]);
+    const day = Number(fullMatch[2]);
+    if (now.getMonth() + 1 < month || (now.getMonth() + 1 === month && now.getDate() < day)) {
+      age -= 1;
+    }
+  }
+  return Math.max(0, age);
+}
+
 export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
   settings,
   currentUserAccount,
   fileRequests = [],
+  members = [],
   membersCount = 0,
+  passwordRequests = [],
 }) => {
   const isSuperAdmin = currentUserAccount.role === 'super_admin';
   const isElderOrAdmin =
     currentUserAccount.role === 'super_admin' || currentUserAccount.role === 'elder';
   const canEditFamily =
     isElderOrAdmin || currentUserAccount.role === 'secretary';
+  const totalMembersFallback = members.length || membersCount;
 
   const [familyName, setFamilyName] = useState(settings.familyName);
   const [village, setVillage] = useState(settings.village);
@@ -90,8 +127,18 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
   const [country, setCountry] = useState(settings.country);
   const [motto, setMotto] = useState(settings.motto);
   const [mission, setMission] = useState(settings.mission);
+  const [currency, setCurrency] = useState<'AOA' | 'EUR' | 'USD'>(
+    settings.currency || 'AOA'
+  );
   const [heroImageUrl, setHeroImageUrl] = useState(settings.heroImageUrl || '');
+  const [logoImageUrl, setLogoImageUrl] = useState(settings.logoImageUrl || '');
+  const [defaultLoanInterestRate, setDefaultLoanInterestRate] = useState(
+    String(settings.defaultLoanInterestRate ?? 0)
+  );
+  const [defaultLoanInterestPeriod, setDefaultLoanInterestPeriod] =
+    useState<LoanInterestPeriod>(settings.defaultLoanInterestPeriod || 'monthly');
   const [uploadingHero, setUploadingHero] = useState(false);
+  const [uploadingLogo, setUploadingLogo] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
 
@@ -100,6 +147,9 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
   const [lineageOverrides, setLineageOverrides] = useState<Record<string, LineageType>>({});
   const [auditLogs, setAuditLogs] = useState<SecurityAuditLog[]>([]);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [confirmDeleteUid, setConfirmDeleteUid] = useState<string | null>(null);
+  const [deletingUid, setDeletingUid] = useState<string | null>(null);
+  const [resolvingReqId, setResolvingReqId] = useState<string | null>(null);
 
   useEffect(() => {
     setFamilyName(settings.familyName);
@@ -108,7 +158,11 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
     setCountry(settings.country);
     setMotto(settings.motto);
     setMission(settings.mission);
+    setCurrency(settings.currency || 'AOA');
     setHeroImageUrl(settings.heroImageUrl || '');
+    setLogoImageUrl(settings.logoImageUrl || '');
+    setDefaultLoanInterestRate(String(settings.defaultLoanInterestRate ?? 0));
+    setDefaultLoanInterestPeriod(settings.defaultLoanInterestPeriod || 'monthly');
   }, [settings]);
 
   useEffect(() => {
@@ -187,6 +241,46 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
     }
   };
 
+  const buildSettingsPayload = (overrides?: {
+    hero?: string | null;
+    logo?: string | null;
+  }) => {
+    const nextHero =
+      overrides && 'hero' in overrides ? overrides.hero || '' : heroImageUrl.trim();
+    const nextLogo =
+      overrides && 'logo' in overrides ? overrides.logo || '' : logoImageUrl.trim();
+    const parsedRate = Math.min(100, Math.max(0, Number(defaultLoanInterestRate) || 0));
+    const roundedRate = Math.round(parsedRate * 100) / 100;
+    const interestPayload = isElderOrAdmin
+      ? {
+          defaultLoanInterestRate: roundedRate,
+          defaultLoanInterestPeriod,
+        }
+      : {
+          ...(settings.defaultLoanInterestRate !== undefined
+            ? { defaultLoanInterestRate: settings.defaultLoanInterestRate }
+            : {}),
+          ...(settings.defaultLoanInterestPeriod
+            ? { defaultLoanInterestPeriod: settings.defaultLoanInterestPeriod }
+            : {}),
+        };
+    return {
+      familyId: FAMILY_ID,
+      familyName: sanitizeField(familyName, 80),
+      village: sanitizeField(village, 80),
+      region: sanitizeField(region, 80),
+      country: sanitizeField(country, 80),
+      motto: sanitizeField(motto, 240),
+      mission: sanitizeField(mission, 500),
+      currency,
+      ...(nextHero ? { heroImageUrl: nextHero } : {}),
+      ...(nextLogo ? { logoImageUrl: nextLogo } : {}),
+      ...interestPayload,
+      updatedBy: currentUserAccount.uid,
+      updatedAt: serverTimestamp(),
+    };
+  };
+
   const handleHeroPhotoUpload = async (file: File) => {
     if (!isElderOrAdmin) return;
     if (file.size > MAX_IMAGE_UPLOAD_BYTES) {
@@ -197,19 +291,10 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
     setActionNotice(null);
     try {
       const uploaded = await uploadFamilyImage(file, { isPublic: true });
-      await setDoc(doc(db, 'familySettings', 'main'), {
-        familyId: FAMILY_ID,
-        familyName: sanitizeField(familyName, 80),
-        village: sanitizeField(village, 80),
-        region: sanitizeField(region, 80),
-        country: sanitizeField(country, 80),
-        motto: sanitizeField(motto, 240),
-        mission: sanitizeField(mission, 500),
-        currency: settings.currency || 'AOA',
-        heroImageUrl: uploaded.url,
-        updatedBy: currentUserAccount.uid,
-        updatedAt: serverTimestamp(),
-      });
+      await setDoc(
+        doc(db, 'familySettings', 'main'),
+        buildSettingsPayload({ hero: uploaded.url })
+      );
       setHeroImageUrl(uploaded.url);
       setActionNotice('Fotografia principal da Página Inicial atualizada com sucesso.');
       await appendAuditLog('UPDATE_HERO_PHOTO', 'Fotografia principal da família atualizada.', 'main');
@@ -228,18 +313,10 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
     if (!isElderOrAdmin) return;
     setUploadingHero(true);
     try {
-      await setDoc(doc(db, 'familySettings', 'main'), {
-        familyId: FAMILY_ID,
-        familyName: sanitizeField(familyName, 80),
-        village: sanitizeField(village, 80),
-        region: sanitizeField(region, 80),
-        country: sanitizeField(country, 80),
-        motto: sanitizeField(motto, 240),
-        mission: sanitizeField(mission, 500),
-        currency: settings.currency || 'AOA',
-        updatedBy: currentUserAccount.uid,
-        updatedAt: serverTimestamp(),
-      });
+      await setDoc(
+        doc(db, 'familySettings', 'main'),
+        buildSettingsPayload({ hero: null })
+      );
       setHeroImageUrl('');
       setActionNotice('Fotografia principal restaurada para a imagem padrão da família.');
       await appendAuditLog('RESET_HERO_PHOTO', 'Fotografia principal restaurada para o padrão.', 'main');
@@ -250,27 +327,63 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
     }
   };
 
+  const handleLogoUpload = async (file: File) => {
+    if (!isElderOrAdmin) return;
+    if (file.size > MAX_IMAGE_UPLOAD_BYTES) {
+      setActionNotice('O logótipo selecionado excede o limite de 15 MB.');
+      return;
+    }
+    setUploadingLogo(true);
+    setActionNotice(null);
+    try {
+      const uploaded = await uploadFamilyImage(file, { isPublic: true });
+      await setDoc(
+        doc(db, 'familySettings', 'main'),
+        buildSettingsPayload({ logo: uploaded.url })
+      );
+      setLogoImageUrl(uploaded.url);
+      setActionNotice(
+        'Logótipo da família atualizado! Será incluído automaticamente em toda a plataforma e em todos os PDFs descarregados.'
+      );
+      await appendAuditLog('UPDATE_FAMILY_LOGO', 'Logótipo oficial da família atualizado.', 'main');
+    } catch (error) {
+      if (error instanceof Error && !error.message.includes('Firestore')) {
+        setActionNotice(error.message);
+      } else {
+        handleFirestoreError(error, OperationType.WRITE, 'familySettings/main');
+      }
+    } finally {
+      setUploadingLogo(false);
+    }
+  };
+
+  const handleResetLogo = async () => {
+    if (!isElderOrAdmin) return;
+    setUploadingLogo(true);
+    try {
+      await setDoc(
+        doc(db, 'familySettings', 'main'),
+        buildSettingsPayload({ logo: null })
+      );
+      setLogoImageUrl('');
+      setActionNotice('Logótipo restaurado para o emblema padrão da Família Ne Nkanga.');
+      await appendAuditLog('RESET_FAMILY_LOGO', 'Logótipo restaurado para o padrão.', 'main');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'familySettings/main');
+    } finally {
+      setUploadingLogo(false);
+    }
+  };
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canEditFamily) return;
     setSavingSettings(true);
     setSavedNotice(false);
     try {
-      await setDoc(doc(db, 'familySettings', 'main'), {
-        familyId: FAMILY_ID,
-        familyName: sanitizeField(familyName, 80),
-        village: sanitizeField(village, 80),
-        region: sanitizeField(region, 80),
-        country: sanitizeField(country, 80),
-        motto: sanitizeField(motto, 240),
-        mission: sanitizeField(mission, 500),
-        currency: settings.currency || 'AOA',
-        ...(heroImageUrl.trim() ? { heroImageUrl: heroImageUrl.trim() } : {}),
-        updatedBy: currentUserAccount.uid,
-        updatedAt: serverTimestamp(),
-      });
+      await setDoc(doc(db, 'familySettings', 'main'), buildSettingsPayload());
       setSavedNotice(true);
-      await appendAuditLog('UPDATE_SETTINGS', 'Identidade da família atualizada.', 'main');
+      await appendAuditLog('UPDATE_SETTINGS', 'Identidade e moeda da família atualizadas.', 'main');
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, 'familySettings/main');
     } finally {
@@ -353,7 +466,7 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
             }
           } else {
             const memberId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-            const memberCode = `NNK-${String(membersCount + 1).padStart(3, '0')}`;
+            const memberCode = `NNK-${String(totalMembersFallback + 1).padStart(3, '0')}`;
             const residesInAngola =
               (target.country || 'Angola').trim().toLowerCase() === 'angola';
             const cleanCountry = target.country || 'Angola';
@@ -559,12 +672,15 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
   };
 
   const handleStatusChange = async (target: UserAccount, newStatus: AccountStatus) => {
-    if (!isSuperAdmin) return;
+    if (!isElderOrAdmin) return;
+    if (target.uid === currentUserAccount.uid) return;
+    if (!isSuperAdmin && target.role === 'super_admin') return;
     try {
       const now = serverTimestamp();
       const batch = writeBatch(db);
       batch.update(doc(db, 'users', target.uid), {
         status: newStatus,
+        approvedBy: currentUserAccount.uid,
         updatedAt: now,
       });
       if (newStatus === 'active' || newStatus === 'suspended') {
@@ -584,6 +700,7 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
             ...(target.provinceOrCity ? { provinceOrCity: target.provinceOrCity } : {}),
             ...(target.photoUrl ? { photoUrl: target.photoUrl } : {}),
             status: newStatus,
+            ...(newStatus === 'suspended' ? { isOnline: false } : {}),
             updatedAt: now,
           },
           { merge: true }
@@ -593,6 +710,11 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
       setUsersList((prev) =>
         prev.map((u) => (u.uid === target.uid ? { ...u, status: newStatus } : u))
       );
+      setActionNotice(
+        newStatus === 'suspended'
+          ? `Conta de ${target.displayName} suspensa.`
+          : `Estado da conta de ${target.displayName} atualizado para ${newStatus}.`
+      );
       await appendAuditLog(
         'CHANGE_STATUS',
         `Estado de ${target.displayName} alterado para ${newStatus}.`,
@@ -600,6 +722,93 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
       );
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `users/${target.uid}`);
+    }
+  };
+
+  const handleDeleteAccount = async (target: UserAccount) => {
+    if (!isElderOrAdmin) return;
+    if (target.uid === currentUserAccount.uid) return;
+    if (!isSuperAdmin && target.role === 'super_admin') return;
+    setDeletingUid(target.uid);
+    setActionNotice(null);
+    try {
+      await deleteDoc(doc(db, 'users', target.uid));
+      await deleteDoc(doc(db, 'memberDirectory', target.uid)).catch(() => undefined);
+      if (isSuperAdmin && target.role === 'super_admin') {
+        await deleteDoc(doc(db, 'admins', target.uid)).catch(() => undefined);
+      }
+      if (target.username) {
+        await deleteDoc(doc(db, 'usernameIndex', target.username.toLowerCase())).catch(
+          () => undefined
+        );
+      }
+      setUsersList((prev) => prev.filter((u) => u.uid !== target.uid));
+      setConfirmDeleteUid(null);
+      setActionNotice(`Conta de "${target.displayName}" eliminada da plataforma.`);
+      await appendAuditLog(
+        'DELETE_ACCOUNT',
+        `Conta de ${target.displayName} (${target.email}) eliminada.`,
+        target.uid
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `users/${target.uid}`);
+    } finally {
+      setDeletingUid(null);
+    }
+  };
+
+  const handleSendAdminPasswordReset = async (req: PasswordSupportRequest) => {
+    if (!isSuperAdmin || resolvingReqId) return;
+    setResolvingReqId(req.id);
+    setActionNotice(null);
+    try {
+      await sendPasswordResetEmail(auth, req.requesterEmail);
+      await updateDoc(doc(db, 'passwordSupportRequests', req.id), {
+        status: 'resolved',
+        resolvedByUid: currentUserAccount.uid,
+        resolvedByName: currentUserAccount.displayName,
+        adminNote: `Link oficial de redefinição enviado para ${req.requesterEmail}.`,
+        updatedAt: serverTimestamp(),
+      });
+      setActionNotice(
+        `Link de redefinição de palavra-passe enviado para ${req.requesterEmail} (${req.requesterName}).`
+      );
+      await appendAuditLog(
+        'PASSWORD_RESET_SENT',
+        `Link de troca de senha enviado para ${req.requesterName} (${req.requesterEmail}).`,
+        req.requesterUid
+      );
+    } catch (error) {
+      setActionNotice(
+        error instanceof Error
+          ? `Não foi possível enviar o e-mail de redefinição: ${error.message}`
+          : 'Erro ao enviar o e-mail de redefinição.'
+      );
+    } finally {
+      setResolvingReqId(null);
+    }
+  };
+
+  const handleResolvePasswordRequestOnly = async (req: PasswordSupportRequest) => {
+    if (!isSuperAdmin || resolvingReqId) return;
+    setResolvingReqId(req.id);
+    try {
+      await updateDoc(doc(db, 'passwordSupportRequests', req.id), {
+        status: 'resolved',
+        resolvedByUid: currentUserAccount.uid,
+        resolvedByName: currentUserAccount.displayName,
+        adminNote: 'Pedido analisado e tratado pelo Administrador Geral.',
+        updatedAt: serverTimestamp(),
+      });
+      setActionNotice(`Pedido de ${req.requesterName} marcado como resolvido.`);
+    } catch (error) {
+      handleFirestoreError(
+        error,
+        OperationType.UPDATE,
+        `passwordSupportRequests/${req.id}`
+      );
+    } finally {
+      setResolvingReqId(null);
     }
   };
 
@@ -675,7 +884,56 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
 
   const pendingUsers = usersList.filter((u) => u.status === 'pending');
   const pendingFileRequests = fileRequests.filter((r) => r.status === 'pending');
+  const pendingPasswordRequests = passwordRequests.filter((r) => r.status === 'pending');
   const eldersCount = usersList.filter((u) => u.role === 'elder' && u.status === 'active').length;
+
+  // Demographic & Account Statistics with Visual Chart Breakdown
+  const demographics = useMemo(() => {
+    const livingMembers = members.filter((m) => m.vitalStatus === 'alive');
+    const deceasedMembers = members.filter((m) => m.vitalStatus === 'deceased');
+    const activeAccounts = usersList.filter((u) => u.status === 'active');
+    const suspendedAccounts = usersList.filter((u) => u.status === 'suspended');
+
+    let children = 0;
+    let adolescents = 0;
+    let adults = 0;
+    let ageUnknown = 0;
+
+    for (const m of members) {
+      if (m.vitalStatus === 'deceased') continue;
+      const age = computeAgeYears(m.birthDate);
+      if (age === null) {
+        ageUnknown += 1;
+      } else if (age < 12) {
+        children += 1;
+      } else if (age < 18) {
+        adolescents += 1;
+      } else {
+        adults += 1;
+      }
+    }
+
+    const maleCount = members.filter((m) => m.gender === 'M').length;
+    const femaleCount = members.filter((m) => m.gender === 'F').length;
+    const angolaCount = members.filter((m) => m.residesInAngola).length;
+    const diasporaCount = members.length - angolaCount;
+
+    return {
+      totalMembers: members.length,
+      livingCount: livingMembers.length,
+      deceasedCount: deceasedMembers.length,
+      activeAccountsCount: activeAccounts.length,
+      suspendedAccountsCount: suspendedAccounts.length,
+      children,
+      adolescents,
+      adults,
+      ageUnknown,
+      maleCount,
+      femaleCount,
+      angolaCount,
+      diasporaCount,
+    };
+  }, [members, usersList]);
 
   return (
     <div className="space-y-6">
@@ -749,32 +1007,276 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
         </div>
       </div>
 
-      {/* Governance Metrics Strip for Elders & Admins */}
+      {/* Governance Metrics Strip & Demographic Charts for Elders & Admins */}
       {isElderOrAdmin && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="bg-white border border-[#DCE6F5] rounded-xl p-4">
-            <p className="text-xs text-slate-500">Cadastros Pendentes</p>
-            <p className="text-2xl font-bold text-[#0A2E6E] mt-1 tabular-nums">
-              {pendingUsers.length}
-            </p>
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white border border-[#DCE6F5] rounded-xl p-4">
+              <p className="text-xs text-slate-500">Cadastros Pendentes</p>
+              <p className="text-2xl font-bold text-[#0A2E6E] mt-1 tabular-nums">
+                {pendingUsers.length}
+              </p>
+            </div>
+            <div className="bg-white border border-[#DCE6F5] rounded-xl p-4">
+              <p className="text-xs text-slate-500">Pedidos de Ficheiro</p>
+              <p className="text-2xl font-bold text-[#0A2E6E] mt-1 tabular-nums">
+                {pendingFileRequests.length}
+              </p>
+            </div>
+            <div className="bg-white border border-[#DCE6F5] rounded-xl p-4">
+              <p className="text-xs text-slate-500">Mais Velhos Designados</p>
+              <p className="text-2xl font-bold text-[#0A2E6E] mt-1 tabular-nums">
+                {eldersCount}
+              </p>
+            </div>
+            <div className="bg-white border border-[#DCE6F5] rounded-xl p-4">
+              <p className="text-xs text-slate-500">Contas Ativas</p>
+              <p className="text-2xl font-bold text-[#0A2E6E] mt-1 tabular-nums">
+                {demographics.activeAccountsCount}
+              </p>
+            </div>
           </div>
-          <div className="bg-white border border-[#DCE6F5] rounded-xl p-4">
-            <p className="text-xs text-slate-500">Pedidos de Ficheiro</p>
-            <p className="text-2xl font-bold text-[#0A2E6E] mt-1 tabular-nums">
-              {pendingFileRequests.length}
-            </p>
-          </div>
-          <div className="bg-white border border-[#DCE6F5] rounded-xl p-4">
-            <p className="text-xs text-slate-500">Mais Velhos Designados</p>
-            <p className="text-2xl font-bold text-[#0A2E6E] mt-1 tabular-nums">
-              {eldersCount}
-            </p>
-          </div>
-          <div className="bg-white border border-[#DCE6F5] rounded-xl p-4">
-            <p className="text-xs text-slate-500">Contas Ativas</p>
-            <p className="text-2xl font-bold text-[#0A2E6E] mt-1 tabular-nums">
-              {usersList.filter((u) => u.status === 'active').length}
-            </p>
+
+          {/* Comprehensive Demographic Statistics & Visual Charts */}
+          <div className="bg-white border border-[#DCE6F5] rounded-2xl p-5 sm:p-6 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2">
+                <BarChart3 className="w-5 h-5 text-[#155EEF]" />
+                <h2 className="text-base font-bold text-[#0A2E6E]">
+                  Estatísticas & Gráficos da Família
+                </h2>
+              </div>
+              <span className="text-xs text-slate-500 tabular-nums">
+                Total de {demographics.totalMembers} membros registados · {demographics.angolaCount} Angola · {demographics.diasporaCount} Diáspora
+              </span>
+            </div>
+
+            {/* Key Demographic Figures */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3 text-center">
+              <div className="p-3 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5]">
+                <p className="text-[11px] text-slate-600">Vivos</p>
+                <p className="text-lg font-extrabold text-emerald-700 tabular-nums mt-0.5">
+                  {demographics.livingCount}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5]">
+                <p className="text-[11px] text-slate-600">Ativos (Conta)</p>
+                <p className="text-lg font-extrabold text-[#155EEF] tabular-nums mt-0.5">
+                  {demographics.activeAccountsCount}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5]">
+                <p className="text-[11px] text-slate-600">Falecidos</p>
+                <p className="text-lg font-extrabold text-slate-700 tabular-nums mt-0.5">
+                  {demographics.deceasedCount}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-[#FFF8E6] border border-[#F4B400]/40">
+                <p className="text-[11px] text-slate-600">Crianças (&lt;12)</p>
+                <p className="text-lg font-extrabold text-[#0A2E6E] tabular-nums mt-0.5">
+                  {demographics.children}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-[#FFF8E6] border border-[#F4B400]/40">
+                <p className="text-[11px] text-slate-600">Adolescentes (12–17)</p>
+                <p className="text-lg font-extrabold text-[#0A2E6E] tabular-nums mt-0.5">
+                  {demographics.adolescents}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-[#FFF8E6] border border-[#F4B400]/40">
+                <p className="text-[11px] text-slate-600">Adultos (18+)</p>
+                <p className="text-lg font-extrabold text-[#0A2E6E] tabular-nums mt-0.5">
+                  {demographics.adults}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-blue-50 border border-blue-200">
+                <p className="text-[11px] text-slate-600">Masculino</p>
+                <p className="text-lg font-extrabold text-[#155EEF] tabular-nums mt-0.5">
+                  {demographics.maleCount}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200">
+                <p className="text-[11px] text-slate-600">Feminino</p>
+                <p className="text-lg font-extrabold text-rose-700 tabular-nums mt-0.5">
+                  {demographics.femaleCount}
+                </p>
+              </div>
+            </div>
+
+            {/* Visual Charts Grid */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 pt-1">
+              {/* Chart 1: Estado Vital & Contas */}
+              <div className="p-4 rounded-xl border border-[#DCE6F5] bg-[#FAFCFF] space-y-3">
+                <h3 className="text-xs font-bold text-[#0A2E6E]">
+                  Estado Vital & Contas na Plataforma
+                </h3>
+                {[
+                  {
+                    label: 'Membros Vivos',
+                    value: demographics.livingCount,
+                    total: Math.max(1, demographics.totalMembers),
+                    barClass: 'bg-emerald-500',
+                  },
+                  {
+                    label: 'Contas Digitais Ativas',
+                    value: demographics.activeAccountsCount,
+                    total: Math.max(1, usersList.length || 1),
+                    barClass: 'bg-[#155EEF]',
+                  },
+                  {
+                    label: 'Membros Falecidos (Em Memória)',
+                    value: demographics.deceasedCount,
+                    total: Math.max(1, demographics.totalMembers),
+                    barClass: 'bg-slate-500',
+                  },
+                ].map((item) => {
+                  const pct = Math.round((item.value / item.total) * 100);
+                  return (
+                    <div key={item.label} className="space-y-1">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-slate-700 font-medium">{item.label}</span>
+                        <span className="font-bold text-[#0A2E6E] tabular-nums">
+                          {item.value} ({pct}%)
+                        </span>
+                      </div>
+                      <div className="h-2.5 w-full bg-slate-200/80 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${item.barClass}`}
+                          style={{ width: `${Math.min(100, pct)}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Chart 2: Faixas Etárias (Vivos) */}
+              <div className="p-4 rounded-xl border border-[#DCE6F5] bg-[#FAFCFF] space-y-3">
+                <h3 className="text-xs font-bold text-[#0A2E6E]">
+                  Distribuição Etária (Membros Vivos)
+                </h3>
+                {[
+                  {
+                    label: 'Crianças (0–11 anos)',
+                    value: demographics.children,
+                    barClass: 'bg-[#F4B400]',
+                  },
+                  {
+                    label: 'Adolescentes (12–17 anos)',
+                    value: demographics.adolescents,
+                    barClass: 'bg-amber-500',
+                  },
+                  {
+                    label: 'Adultos (18+ anos)',
+                    value: demographics.adults,
+                    barClass: 'bg-[#0A2E6E]',
+                  },
+                  ...(demographics.ageUnknown > 0
+                    ? [
+                        {
+                          label: 'Idade não informada',
+                          value: demographics.ageUnknown,
+                          barClass: 'bg-slate-400',
+                        },
+                      ]
+                    : []),
+                ].map((item) => {
+                  const base = Math.max(1, demographics.livingCount);
+                  const pct = Math.round((item.value / base) * 100);
+                  return (
+                    <div key={item.label} className="space-y-1">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-slate-700 font-medium">{item.label}</span>
+                        <span className="font-bold text-[#0A2E6E] tabular-nums">
+                          {item.value} ({pct}%)
+                        </span>
+                      </div>
+                      <div className="h-2.5 w-full bg-slate-200/80 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${item.barClass}`}
+                          style={{ width: `${Math.min(100, pct)}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Chart 3: Proporção Masculino vs Feminino (SVG Ring Chart) */}
+              <div className="p-4 rounded-xl border border-[#DCE6F5] bg-[#FAFCFF] flex flex-col justify-between gap-3">
+                <h3 className="text-xs font-bold text-[#0A2E6E]">
+                  Composição por Género
+                </h3>
+                {(() => {
+                  const totalGender = Math.max(1, demographics.maleCount + demographics.femaleCount);
+                  const malePct = Math.round((demographics.maleCount / totalGender) * 100);
+                  const femalePct =
+                    demographics.maleCount + demographics.femaleCount > 0 ? 100 - malePct : 0;
+                  const radius = 36;
+                  const circ = 2 * Math.PI * radius;
+                  const maleDash = (malePct / 100) * circ;
+                  return (
+                    <div className="flex items-center gap-4">
+                      <svg
+                        viewBox="0 0 96 96"
+                        className="w-24 h-24 shrink-0"
+                        aria-label="Gráfico de composição por género"
+                      >
+                        <circle
+                          cx="48"
+                          cy="48"
+                          r={radius}
+                          fill="none"
+                          stroke="#E11D48"
+                          strokeWidth="12"
+                          strokeOpacity={
+                            demographics.maleCount + demographics.femaleCount === 0 ? 0.2 : 0.85
+                          }
+                        />
+                        <circle
+                          cx="48"
+                          cy="48"
+                          r={radius}
+                          fill="none"
+                          stroke="#155EEF"
+                          strokeWidth="12"
+                          strokeDasharray={`${maleDash} ${circ}`}
+                          transform="rotate(-90 48 48)"
+                        />
+                        <text
+                          x="48"
+                          y="52"
+                          textAnchor="middle"
+                          className="fill-[#0A2E6E] text-sm font-extrabold"
+                        >
+                          {demographics.totalMembers}
+                        </text>
+                      </svg>
+                      <div className="space-y-2 text-xs flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                            <span className="w-2.5 h-2.5 rounded-full bg-[#155EEF] shrink-0" />
+                            Masculino
+                          </span>
+                          <span className="font-bold text-[#0A2E6E] tabular-nums">
+                            {demographics.maleCount} ({malePct}%)
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                            <span className="w-2.5 h-2.5 rounded-full bg-rose-600 shrink-0" />
+                            Feminino
+                          </span>
+                          <span className="font-bold text-[#0A2E6E] tabular-nums">
+                            {demographics.femaleCount} ({femalePct}%)
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -1007,14 +1509,21 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
         </div>
       )}
 
-      {/* Super Admin: Designate Elders, Lineage & Roles */}
-      {isSuperAdmin && (
+      {/* Admin & Elders: Account Suspension/Deletion, Lineage & Admin Assignment */}
+      {isElderOrAdmin && (
         <div className="bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden">
-          <div className="px-5 py-4 bg-[#F2F6FC] border-b border-[#DCE6F5] flex items-center gap-2">
-            <Users className="w-4 h-4 text-[#155EEF]" />
-            <h2 className="text-sm font-bold text-[#0A2E6E]">
-              Indicação dos Mais Velhos da Família, Perfis & Níveis de Acesso
-            </h2>
+          <div className="px-5 py-4 bg-[#F2F6FC] border-b border-[#DCE6F5] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Users className="w-4 h-4 text-[#155EEF]" />
+              <h2 className="text-sm font-bold text-[#0A2E6E]">
+                Gestão de Contas, Mais Velhos, Administradores & Linhagem
+              </h2>
+            </div>
+            <span className="text-xs text-slate-600">
+              {isSuperAdmin
+                ? 'Administrador Geral pode promover administradores, suspender ou eliminar contas'
+                : 'Mais Velho pode suspender, reativar ou eliminar contas de membros'}
+            </span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-sm">
@@ -1024,90 +1533,230 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
                   <th className="py-3 px-4">Linhagem / Perfil</th>
                   <th className="py-3 px-4">Cargo Familiar</th>
                   <th className="py-3 px-4">Estado</th>
+                  <th className="py-3 px-4 text-right">Ações</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {usersList.map((u) => (
-                  <tr key={u.uid}>
-                    <td className="py-3 px-4">
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-8 h-8 rounded-full bg-[#DCEEFF] text-[#0A2E6E] font-bold text-xs flex items-center justify-center overflow-hidden shrink-0">
-                          {u.photoUrl ? (
-                            <FamilyImage
-                              src={u.photoUrl}
-                              alt={u.displayName}
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            u.displayName.slice(0, 2).toUpperCase()
-                          )}
-                        </div>
-                        <div>
-                          <div className="font-semibold text-slate-900">
-                            {u.displayName}
-                            {u.username ? (
-                              <span className="ml-1.5 text-[11px] font-mono font-normal text-[#155EEF]">
-                                @{u.username}
-                              </span>
-                            ) : null}
+                {usersList.map((u) => {
+                  const isSelf = u.uid === currentUserAccount.uid;
+                  const canManageTarget =
+                    !isSelf && (isSuperAdmin || u.role !== 'super_admin');
+                  return (
+                    <tr key={u.uid}>
+                      <td className="py-3 px-4">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-8 h-8 rounded-full bg-[#DCEEFF] text-[#0A2E6E] font-bold text-xs flex items-center justify-center overflow-hidden shrink-0">
+                            {u.photoUrl ? (
+                              <FamilyImage
+                                src={u.photoUrl}
+                                alt={u.displayName}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              u.displayName.slice(0, 2).toUpperCase()
+                            )}
                           </div>
-                          <div className="text-xs text-slate-500">{u.email}</div>
+                          <div>
+                            <div className="font-semibold text-slate-900">
+                              {u.displayName}
+                              {u.username ? (
+                                <span className="ml-1.5 text-[11px] font-mono font-normal text-[#155EEF]">
+                                  @{u.username}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="text-xs text-slate-500">{u.email}</div>
+                          </div>
                         </div>
-                      </div>
-                    </td>
-                    <td className="py-3 px-4">
-                      <select
-                        value={u.lineageType || 'familia_materna'}
-                        onChange={(e) =>
-                          void handleUserLineageUpdate(u, e.target.value as LineageType)
-                        }
-                        aria-label={`Linhagem de ${u.displayName}`}
-                        className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white font-medium"
-                      >
-                        <option value="familia_materna">Família Ne Nkanga</option>
-                        <option value="filho_paterno">Filho(a) da Família</option>
-                        <option value="neto_geracao">Neto(a) / Geração</option>
-                        <option value="conjuge">Cônjuge</option>
-                        <option value="amigo">Amigo</option>
-                        <option value="convidado">Convidado</option>
-                      </select>
-                    </td>
-                    <td className="py-3 px-4">
-                      <select
-                        value={u.role}
-                        onChange={(e) =>
-                          void handleRoleChange(u, e.target.value as UserRole)
-                        }
-                        aria-label={`Cargo de ${u.displayName}`}
-                        className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white font-medium"
-                      >
-                        <option value="super_admin">Administrador do Sistema</option>
-                        <option value="elder">Mais Velho(a) da Família</option>
-                        <option value="treasurer">Tesoureiro(a)</option>
-                        <option value="secretary">Secretário(a)</option>
-                        <option value="member">Membro Familiar</option>
-                      </select>
-                    </td>
-                    <td className="py-3 px-4">
-                      <select
-                        value={u.status}
-                        onChange={(e) =>
-                          void handleStatusChange(u, e.target.value as AccountStatus)
-                        }
-                        aria-label={`Estado da conta de ${u.displayName}`}
-                        className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white"
-                      >
-                        <option value="active">Ativo</option>
-                        <option value="pending">Pendente</option>
-                        <option value="suspended">Suspenso</option>
-                        <option value="rejected">Recusado</option>
-                      </select>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="py-3 px-4">
+                        <select
+                          value={u.lineageType || 'familia_materna'}
+                          disabled={!canManageTarget && !isSuperAdmin}
+                          onChange={(e) =>
+                            void handleUserLineageUpdate(u, e.target.value as LineageType)
+                          }
+                          aria-label={`Linhagem de ${u.displayName}`}
+                          className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white font-medium disabled:bg-slate-50"
+                        >
+                          <option value="familia_materna">Família Ne Nkanga</option>
+                          <option value="filho_paterno">Filho(a) da Família</option>
+                          <option value="neto_geracao">Neto(a) / Geração</option>
+                          <option value="conjuge">Cônjuge</option>
+                          <option value="amigo">Amigo</option>
+                          <option value="convidado">Convidado</option>
+                        </select>
+                      </td>
+                      <td className="py-3 px-4">
+                        {isSuperAdmin ? (
+                          <select
+                            value={u.role}
+                            disabled={isSelf}
+                            onChange={(e) =>
+                              void handleRoleChange(u, e.target.value as UserRole)
+                            }
+                            aria-label={`Cargo de ${u.displayName}`}
+                            className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white font-medium disabled:bg-slate-50"
+                          >
+                            <option value="super_admin">Administrador do Sistema</option>
+                            <option value="elder">Mais Velho(a) da Família</option>
+                            <option value="treasurer">Tesoureiro(a)</option>
+                            <option value="secretary">Secretário(a)</option>
+                            <option value="member">Membro Familiar</option>
+                          </select>
+                        ) : (
+                          <span className="text-xs font-medium text-slate-700">
+                            {ROLE_LABELS[u.role]}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        {canManageTarget ? (
+                          <select
+                            value={u.status}
+                            onChange={(e) =>
+                              void handleStatusChange(u, e.target.value as AccountStatus)
+                            }
+                            aria-label={`Estado da conta de ${u.displayName}`}
+                            className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white"
+                          >
+                            <option value="active">Ativo</option>
+                            <option value="pending">Pendente</option>
+                            <option value="suspended">Suspenso</option>
+                            <option value="rejected">Recusado</option>
+                          </select>
+                        ) : (
+                          <span className="text-xs font-semibold text-slate-600">
+                            {u.status === 'active'
+                              ? 'Ativo'
+                              : u.status === 'suspended'
+                              ? 'Suspenso'
+                              : u.status === 'pending'
+                              ? 'Pendente'
+                              : 'Recusado'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        {canManageTarget ? (
+                          confirmDeleteUid === u.uid ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={deletingUid === u.uid}
+                                onClick={() => void handleDeleteAccount(u)}
+                                className="px-2.5 py-1 rounded-md bg-red-600 text-white text-xs font-bold hover:bg-red-700 disabled:opacity-50"
+                              >
+                                {deletingUid === u.uid ? 'A eliminar...' : 'Confirmar'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteUid(null)}
+                                className="px-2 py-1 rounded-md border border-slate-300 text-xs text-slate-600 hover:bg-slate-50"
+                              >
+                                Cancelar
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteUid(u.uid)}
+                              title={`Eliminar conta de ${u.displayName}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-red-200 text-red-700 text-xs font-semibold hover:bg-red-50"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Eliminar</span>
+                            </button>
+                          )
+                        ) : (
+                          <span className="text-[11px] text-slate-400">
+                            {isSelf ? 'Conta atual' : 'Protegida'}
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {/* Super Admin: Password Support & Official Reset Queue */}
+      {isSuperAdmin && (
+        <div className="bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden">
+          <div className="px-5 py-4 bg-[#FFF8E6] border-b border-[#F4B400]/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-[#0A2E6E]" />
+              <h2 className="text-sm font-bold text-[#0A2E6E]">
+                Pedidos de Apoio com Palavra-passe ({pendingPasswordRequests.length} pendentes)
+              </h2>
+            </div>
+            <span className="text-[11px] text-slate-600">
+              Por segurança, as senhas são encriptadas — o Administrador envia o link oficial de troca para o e-mail do membro
+            </span>
+          </div>
+          {passwordRequests.length === 0 ? (
+            <div className="p-6 text-sm text-slate-500">
+              Nenhum pedido de ajuda ou troca de palavra-passe registado.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {passwordRequests.slice(0, 15).map((req) => (
+                <div
+                  key={req.id}
+                  className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                >
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold text-sm text-[#0A2E6E]">
+                        {req.requesterName}
+                      </span>
+                      {req.username && (
+                        <span className="font-mono text-[#155EEF]">@{req.username}</span>
+                      )}
+                      <span className="text-slate-600">{req.requesterEmail}</span>
+                      {req.status === 'pending' ? (
+                        <span className="text-amber-700 font-bold">· Pendente</span>
+                      ) : (
+                        <span className="text-emerald-700 font-bold">· Resolvido</span>
+                      )}
+                    </div>
+                    <p className="text-slate-700">{req.reason}</p>
+                    {req.adminNote && (
+                      <p className="text-emerald-700 font-medium">{req.adminNote}</p>
+                    )}
+                  </div>
+                  {req.status === 'pending' && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={resolvingReqId === req.id}
+                        onClick={() => void handleSendAdminPasswordReset(req)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#155EEF] text-white font-bold hover:bg-[#0A2E6E] disabled:opacity-60"
+                      >
+                        <MailCheck className="w-3.5 h-3.5" />
+                        <span>
+                          {resolvingReqId === req.id
+                            ? 'A enviar...'
+                            : 'Enviar Link de Nova Senha'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={resolvingReqId === req.id}
+                        onClick={() => void handleResolvePasswordRequestOnly(req)}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50"
+                      >
+                        Marcar Resolvido
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -1149,14 +1798,14 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
         </div>
       )}
 
-      {/* Institutional Settings Form + Hero Photo Control */}
+      {/* Institutional Settings Form + Hero Photo & Family Logo Control */}
       <form
         onSubmit={handleSaveSettings}
         className="bg-white border border-[#DCE6F5] rounded-2xl p-6 space-y-5"
       >
         <div className="flex items-center justify-between border-b border-slate-100 pb-3">
           <h2 className="text-base font-bold text-[#0A2E6E]">
-            Identidade Pública da Família (Página Principal)
+            Identidade Pública, Logótipo & Configurações Gerais
           </h2>
           {savedNotice && (
             <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700">
@@ -1166,64 +1815,128 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
           )}
         </div>
 
-        {/* Hero Photo Management (Super Admin & Elders Only) */}
-        <div className="p-4 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] flex flex-col md:flex-row md:items-center gap-4">
-          <div className="w-full md:w-52 h-32 rounded-xl overflow-hidden border-2 border-[#F4B400]/70 bg-white shrink-0">
-            <FamilyImage
-              src={heroImageUrl || '/src/assets/images/hero_nkanga_family_1796459162147.jpg'}
-              alt="Fotografia principal da família"
-              className="w-full h-full object-cover"
-            />
+        {/* Family Logo + Hero Photo Management (Super Admin & Elders Only) */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Custom Family Logo (used across UI & ALL PDFs) */}
+          <div className="p-4 rounded-xl bg-[#FFF8E6] border border-[#F4B400]/50 flex flex-col sm:flex-row sm:items-center gap-4">
+            <div className="w-24 h-24 rounded-full overflow-hidden border-2 border-[#F4B400] bg-white shrink-0 mx-auto sm:mx-0">
+              <FamilyImage
+                src={logoImageUrl || defaultEmblemImg}
+                fallbackSrc={defaultEmblemImg}
+                alt="Logótipo oficial da família"
+                className="w-full h-full object-cover"
+              />
+            </div>
+            <div className="flex-1 space-y-2 min-w-0">
+              <h3 className="text-xs font-bold text-[#0A2E6E]">
+                Logótipo Oficial da Família (Plataforma & Todos os PDFs)
+              </h3>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                O logótipo escolhido aparece no cabeçalho, na página principal e é inserido automaticamente em todos os relatórios PDF gerados na plataforma.
+              </p>
+              {isElderOrAdmin && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF] cursor-pointer">
+                    <Camera className="w-3.5 h-3.5 text-[#F4B400]" />
+                    <span>{uploadingLogo ? 'A guardar...' : 'Trocar Logótipo'}</span>
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      disabled={uploadingLogo}
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0];
+                        if (!f) return;
+                        try {
+                          const buffered = await cloneFileToMemory(f);
+                          e.target.value = '';
+                          void handleLogoUpload(buffered);
+                        } catch (err) {
+                          setActionNotice(
+                            err instanceof Error
+                              ? err.message
+                              : 'Não foi possível ler a imagem do logótipo.'
+                          );
+                        }
+                      }}
+                      className="hidden"
+                    />
+                  </label>
+                  {logoImageUrl && (
+                    <button
+                      type="button"
+                      disabled={uploadingLogo}
+                      onClick={() => void handleResetLogo()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Padrão</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
-          <div className="flex-1 space-y-2">
-            <h3 className="text-xs font-bold text-[#0A2E6E]">
-              Fotografia Principal da Família (Página Inicial & Painel)
-            </h3>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Apenas o Administrador Geral e os Mais Velhos da Família podem alterar a fotografia principal exibida na entrada da plataforma.
-            </p>
-            {isElderOrAdmin && (
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] cursor-pointer">
-                  <Camera className="w-3.5 h-3.5 text-[#F4B400]" />
-                  <span>{uploadingHero ? 'A enviar foto...' : 'Alterar Foto Principal'}</span>
-                  <input
-                    type="file"
-                    accept="image/jpeg,image/png,image/webp,image/gif"
-                    disabled={uploadingHero}
-                    onChange={async (e) => {
-                      const f = e.target.files?.[0];
-                      if (!f) return;
-                      try {
-                        const buffered = await cloneFileToMemory(f);
-                        e.target.value = '';
-                        void handleHeroPhotoUpload(buffered);
-                      } catch (err) {
-                        setActionNotice(
-                          err instanceof Error ? err.message : 'Não foi possível ler a imagem.'
-                        );
-                      }
-                    }}
-                    className="hidden"
-                  />
-                </label>
-                {heroImageUrl && (
-                  <button
-                    type="button"
-                    disabled={uploadingHero}
-                    onClick={() => void handleResetHeroPhoto()}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Restaurar Padrão</span>
-                  </button>
-                )}
-              </div>
-            )}
+
+          {/* Hero Photo */}
+          <div className="p-4 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] flex flex-col sm:flex-row sm:items-center gap-4">
+            <div className="w-full sm:w-36 h-24 rounded-xl overflow-hidden border-2 border-[#155EEF]/40 bg-white shrink-0">
+              <FamilyImage
+                src={heroImageUrl || defaultHeroImg}
+                fallbackSrc={defaultHeroImg}
+                alt="Fotografia principal da família"
+                className="w-full h-full object-cover"
+              />
+            </div>
+            <div className="flex-1 space-y-2 min-w-0">
+              <h3 className="text-xs font-bold text-[#0A2E6E]">
+                Fotografia Principal (Página Inicial & Início)
+              </h3>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Alterável apenas pelo Administrador Geral e pelos Mais Velhos da Família.
+              </p>
+              {isElderOrAdmin && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] cursor-pointer">
+                    <Camera className="w-3.5 h-3.5 text-[#F4B400]" />
+                    <span>{uploadingHero ? 'A enviar...' : 'Alterar Foto Principal'}</span>
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,image/gif"
+                      disabled={uploadingHero}
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0];
+                        if (!f) return;
+                        try {
+                          const buffered = await cloneFileToMemory(f);
+                          e.target.value = '';
+                          void handleHeroPhotoUpload(buffered);
+                        } catch (err) {
+                          setActionNotice(
+                            err instanceof Error ? err.message : 'Não foi possível ler a imagem.'
+                          );
+                        }
+                      }}
+                      className="hidden"
+                    />
+                  </label>
+                  {heroImageUrl && (
+                    <button
+                      type="button"
+                      disabled={uploadingHero}
+                      onClick={() => void handleResetHeroPhoto()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Restaurar</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1">
               Nome da Família
@@ -1280,6 +1993,21 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
               required
             />
           </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              Moeda da Caixa
+            </label>
+            <select
+              value={currency}
+              onChange={(e) => setCurrency(e.target.value as 'AOA' | 'EUR' | 'USD')}
+              disabled={!canEditFamily}
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white disabled:bg-slate-50"
+            >
+              <option value="AOA">Kwanza (AOA)</option>
+              <option value="EUR">Euro (EUR)</option>
+              <option value="USD">Dólar (USD)</option>
+            </select>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -1310,6 +2038,57 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
               className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg disabled:bg-slate-50"
               required
             />
+          </div>
+        </div>
+
+        <div className="p-4 rounded-xl bg-[#F8FAFF] border border-[#DCE6F5] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-bold text-[#0A2E6E]">
+                Taxa de Juros Padrão para Empréstimos & Dívidas da Caixa
+              </h3>
+              <p className="text-[11px] text-slate-600 mt-0.5">
+                Definida pelo Administrador Geral ou Mais Velhos da Família. Aplicada automaticamente no cálculo de juros acumulados por mês ou por ano e visível aos devedores.
+              </p>
+            </div>
+            {!isElderOrAdmin && (
+              <span className="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800">
+                Exclusivo Administrador / Mais Velhos
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Taxa de Juro Padrão (%)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                step="0.1"
+                value={defaultLoanInterestRate}
+                onChange={(e) => setDefaultLoanInterestRate(e.target.value)}
+                disabled={!isElderOrAdmin}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white disabled:bg-slate-50 tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Periodicidade dos Juros
+              </label>
+              <select
+                value={defaultLoanInterestPeriod}
+                onChange={(e) =>
+                  setDefaultLoanInterestPeriod(e.target.value as LoanInterestPeriod)
+                }
+                disabled={!isElderOrAdmin}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white disabled:bg-slate-50"
+              >
+                <option value="monthly">Por Mês (% ao mês)</option>
+                <option value="annual">Por Ano (% ao ano)</option>
+              </select>
+            </div>
           </div>
         </div>
 

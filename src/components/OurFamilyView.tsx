@@ -1,5 +1,6 @@
 import React, { useMemo } from 'react';
 import { GitBranch, Globe, MapPin, Users } from 'lucide-react';
+import { defaultTangaVistaImg } from '../lib/defaultAssets';
 import { FamilyMember, FamilySettings, NavSection } from '../types/family';
 
 interface OurFamilyViewProps {
@@ -54,7 +55,7 @@ export const OurFamilyView: React.FC<OurFamilyViewProps> = ({
       <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden grid grid-cols-1 lg:grid-cols-12 items-stretch">
         <div className="lg:col-span-5 min-h-[240px]">
           <img
-            src="/src/assets/images/aldeia_tanga_vista_1796459161390.jpg"
+            src={defaultTangaVistaImg}
             alt="Vista da Aldeia Tanga, Província do Zaire, Angola"
             referrerPolicy="no-referrer"
             className="w-full h-full object-cover"

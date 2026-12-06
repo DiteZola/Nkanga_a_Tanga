@@ -13,7 +13,9 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { defaultEmblemImg } from '../lib/defaultAssets';
 import { NavSection } from '../types/family';
+import { FamilyImage } from './FamilyImage';
 
 interface SidebarProps {
   activeSection: NavSection;
@@ -23,7 +25,9 @@ interface SidebarProps {
   onCloseMobile: () => void;
   familyName: string;
   village: string;
+  logoImageUrl?: string;
   isCoreFamilyMember?: boolean;
+  hasPersonalDebts?: boolean;
 }
 
 const NAV_ITEMS: {
@@ -51,13 +55,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobile,
   familyName,
   village,
+  logoImageUrl,
   isCoreFamilyMember = true,
+  hasPersonalDebts = false,
 }) => {
   const visibleItems = isCoreFamilyMember
     ? NAV_ITEMS
     : NAV_ITEMS.filter(
         (item) =>
-          item.id !== 'membros' && item.id !== 'caixa' && item.id !== 'documentos'
+          item.id !== 'membros' && (item.id !== 'caixa' || hasPersonalDebts)
+      ).map((item) =>
+        item.id === 'caixa' ? { ...item, label: 'Minhas Dívidas' } : item
       );
   const navContent = (
     <div className="flex flex-col h-full bg-gradient-to-b from-[#0A2E6E] to-[#082252] text-white w-64 shrink-0 select-none border-r border-[#155EEF]/25">
@@ -65,10 +73,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="px-5 py-5 flex items-center justify-between border-b border-white/10">
         <div className="flex items-center gap-3 min-w-0">
           <div className="w-11 h-11 rounded-full bg-white border-2 border-[#F4B400] p-0.5 shrink-0 overflow-hidden">
-            <img
-              src="/src/assets/images/nkanga_family_emblem_1796459159872.jpg"
-              alt="Emblema Família Ne Nkanga"
-              referrerPolicy="no-referrer"
+            <FamilyImage
+              src={logoImageUrl || defaultEmblemImg}
+              fallbackSrc={defaultEmblemImg}
+              alt={`Emblema Família ${familyName}`}
               className="w-full h-full object-contain rounded-full"
             />
           </div>

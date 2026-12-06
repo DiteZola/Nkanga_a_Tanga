@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { resolveBundledAssetPath } from '../lib/defaultAssets';
 import { getCachedMediaUrl, isFsMediaUrl, resolveFamilyMediaUrl } from '../lib/mediaResolver';
 
 interface FamilyImageProps extends Omit<React.ImgHTMLAttributes<HTMLImageElement>, 'src'> {
@@ -8,11 +9,11 @@ interface FamilyImageProps extends Omit<React.ImgHTMLAttributes<HTMLImageElement
 
 function isSafeImageSrc(url?: string | null): boolean {
   if (!url) return false;
-  if (url.startsWith('/')) return true;
+  if (url.startsWith('/') || url.startsWith('./') || url.startsWith('assets/')) return true;
   if (url.startsWith('blob:')) return true;
   if (url.startsWith('https://') || url.startsWith('http://')) return true;
   if (url.startsWith('fsmedia://')) return true;
-  if (/^data:image\/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(url)) return true;
+  if (/^data:image\/(jpeg|png|webp|gif|svg\+xml);base64,[A-Za-z0-9+/=]+$/i.test(url)) return true;
   return false;
 }
 
@@ -23,13 +24,15 @@ export const FamilyImage: React.FC<FamilyImageProps> = ({
   referrerPolicy = 'no-referrer',
   ...rest
 }) => {
-  const safeInput = isSafeImageSrc(src) ? src! : fallbackSrc || '';
+  const normalizedSrc = resolveBundledAssetPath(src);
+  const normalizedFallback = resolveBundledAssetPath(fallbackSrc);
+  const safeInput = isSafeImageSrc(normalizedSrc) ? normalizedSrc : normalizedFallback || '';
   const initial = safeInput ? getCachedMediaUrl(safeInput) || (isFsMediaUrl(safeInput) ? '' : safeInput) : '';
   const [resolvedSrc, setResolvedSrc] = useState<string>(initial);
 
   useEffect(() => {
     let active = true;
-    const candidate = isSafeImageSrc(src) ? src! : fallbackSrc || '';
+    const candidate = isSafeImageSrc(normalizedSrc) ? normalizedSrc : normalizedFallback || '';
 
     if (!candidate) {
       setResolvedSrc('');
@@ -49,13 +52,13 @@ export const FamilyImage: React.FC<FamilyImageProps> = ({
 
     void resolveFamilyMediaUrl(candidate).then((dataUrl) => {
       if (!active) return;
-      setResolvedSrc(dataUrl || fallbackSrc || '');
+      setResolvedSrc(dataUrl || normalizedFallback || '');
     });
 
     return () => {
       active = false;
     };
-  }, [src, fallbackSrc]);
+  }, [normalizedSrc, normalizedFallback]);
 
   if (!resolvedSrc) {
     return <div className={rest.className} aria-label={alt} />;

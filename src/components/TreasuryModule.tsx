@@ -23,6 +23,7 @@ import {
   History,
   Landmark,
   Lock,
+  Percent,
   Plus,
   TrendingDown,
   TrendingUp,
@@ -31,6 +32,11 @@ import {
 } from 'lucide-react';
 import { sanitizeField } from '../lib/antiDuplication';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  CalculatedLoanMetrics,
+  calculateLoanMetrics,
+  formatInterestRateLabel,
+} from '../lib/loanInterest';
 import { formatAOA, generateTreasuryPDF } from '../lib/pdfGenerator';
 import {
   Contribution,
@@ -45,15 +51,18 @@ import {
   FamilyMember,
   FamilySettings,
   FIELD_LIMITS,
+  LoanInterestPeriod,
   LoanPaymentMethod,
   LoanSettlement,
   LoanStatus,
   LoanType,
+  MemberDirectoryEntry,
   UserRole,
 } from '../types/family';
 
 interface TreasuryModuleProps {
   members: FamilyMember[];
+  directory?: MemberDirectoryEntry[];
   contributions: Contribution[];
   expenses: Expense[];
   loans?: FamilyLoan[];
@@ -98,6 +107,7 @@ const LOAN_STATUS_META: Record<
 
 export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   members,
+  directory = [],
   contributions,
   expenses,
   loans = [],
@@ -115,6 +125,9 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     'contributions' | 'expenses' | 'loans' | 'enterprises' | 'stats'
   >('contributions');
   const isTreasurer = userRole === 'super_admin' || userRole === 'treasurer';
+  const defaultInterestRate = settings.defaultLoanInterestRate ?? 0;
+  const defaultInterestPeriod: LoanInterestPeriod =
+    settings.defaultLoanInterestPeriod || 'monthly';
 
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
@@ -135,6 +148,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   const [cAmount, setCAmount] = useState('');
   const [cCurrency, setCCurrency] = useState<CurrencyCode>('AOA');
   const [cDate, setCDate] = useState(new Date().toISOString().slice(0, 10));
+  const [cFundOrigin, setCFundOrigin] = useState('Quota Pessoal / Rendimento Próprio');
   const [cRef, setCRef] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -162,9 +176,14 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   const [showLoanForm, setShowLoanForm] = useState(false);
   const [lType, setLType] = useState<LoanType>('emprestimo_concedido');
   const [lMemberId, setLMemberId] = useState('');
+  const [lDebtorUid, setLDebtorUid] = useState('');
   const [lPartyName, setLPartyName] = useState('');
   const [lEventId, setLEventId] = useState('');
   const [lPrincipal, setLPrincipal] = useState('');
+  const [lInterestRate, setLInterestRate] = useState(String(defaultInterestRate));
+  const [lInterestPeriod, setLInterestPeriod] =
+    useState<LoanInterestPeriod>(defaultInterestPeriod);
+  const [lFundOrigin, setLFundOrigin] = useState('Caixa Geral da Família');
   const [lDate, setLDate] = useState(new Date().toISOString().slice(0, 10));
   const [lDueDate, setLDueDate] = useState('');
   const [lPurpose, setLPurpose] = useState('');
@@ -176,6 +195,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   const [sAmount, setSAmount] = useState('');
   const [sDate, setSDate] = useState(new Date().toISOString().slice(0, 10));
   const [sMethod, setSMethod] = useState<LoanPaymentMethod>('Dinheiro');
+  const [sFundOrigin, setSFundOrigin] = useState('Rendimento Próprio / Reembolso');
   const [sNotes, setSNotes] = useState('');
   const [sPostToTreasury, setSPostToTreasury] = useState(true);
   const [settlementError, setSettlementError] = useState<string | null>(null);
@@ -183,6 +203,17 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   const [expandedLoanId, setExpandedLoanId] = useState<string | null>(null);
   const [settlementsByLoan, setSettlementsByLoan] = useState<Record<string, LoanSettlement[]>>({});
   const [loadingSettlementsFor, setLoadingSettlementsFor] = useState<string | null>(null);
+
+  const loanMetricsById = useMemo(() => {
+    const map = new Map<string, CalculatedLoanMetrics>();
+    for (const loan of loans) {
+      map.set(
+        loan.id,
+        calculateLoanMetrics(loan, defaultInterestRate, defaultInterestPeriod)
+      );
+    }
+    return map;
+  }, [loans, defaultInterestRate, defaultInterestPeriod]);
 
   const stats = useMemo(() => {
     const confirmedContributions = contributions.filter((c) => c.status === 'confirmed');
@@ -209,16 +240,92 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       return acc;
     }, {});
 
-    // Loans & Debts totals
-    const openLoans = loans.filter(
-      (l) => l.loanType === 'emprestimo_concedido' && l.status !== 'settled'
-    );
+    // Loans & Debts totals (including accumulated interest)
+    const grantedLoans = loans.filter((l) => l.loanType === 'emprestimo_concedido');
+    const openLoans = grantedLoans.filter((l) => l.status !== 'settled');
     const openLoansReceivable = openLoans.reduce((s, l) => s + l.remainingAmountAOA, 0);
+    const openLoansReceivableWithInterest = openLoans.reduce((s, l) => {
+      const m = loanMetricsById.get(l.id);
+      return s + (m ? m.remainingWithInterestAOA : l.remainingAmountAOA);
+    }, 0);
+    const openLoansAccruedInterestAOA = openLoans.reduce((s, l) => {
+      const m = loanMetricsById.get(l.id);
+      return s + (m ? m.accumulatedInterestAOA : 0);
+    }, 0);
+    const totalLoansGrantedAOA = grantedLoans.reduce((s, l) => s + l.principalAOA, 0);
+    const totalLoansSettledAOA = grantedLoans.reduce((s, l) => s + l.paidAmountAOA, 0);
 
     const openDebts = loans.filter(
       (l) => l.loanType === 'divida_contraida' && l.status !== 'settled'
     );
     const openDebtsPayable = openDebts.reduce((s, l) => s + l.remainingAmountAOA, 0);
+    const openDebtsPayableWithInterest = openDebts.reduce((s, l) => {
+      const m = loanMetricsById.get(l.id);
+      return s + (m ? m.remainingWithInterestAOA : l.remainingAmountAOA);
+    }, 0);
+
+    // Debtors Breakdown Table
+    const debtorsMap = new Map<
+      string,
+      {
+        partyName: string;
+        loansCount: number;
+        openCount: number;
+        principalAOA: number;
+        accruedInterestAOA: number;
+        paidAOA: number;
+        remainingWithInterestAOA: number;
+        latestLoanDate: string;
+        latestSettledDate?: string;
+        origins: string[];
+        maxRateLabel: string;
+      }
+    >();
+    for (const l of grantedLoans) {
+      const m = loanMetricsById.get(l.id);
+      const key = l.partyName.trim().toLowerCase();
+      const existing = debtorsMap.get(key) || {
+        partyName: l.partyName,
+        loansCount: 0,
+        openCount: 0,
+        principalAOA: 0,
+        accruedInterestAOA: 0,
+        paidAOA: 0,
+        remainingWithInterestAOA: 0,
+        latestLoanDate: l.date,
+        latestSettledDate: l.settledDate,
+        origins: [],
+        maxRateLabel: m ? formatInterestRateLabel(m.ratePercent, m.period) : '0%/mês',
+      };
+      existing.loansCount += 1;
+      if (l.status !== 'settled') existing.openCount += 1;
+      existing.principalAOA += l.principalAOA;
+      existing.accruedInterestAOA += m ? m.accumulatedInterestAOA : 0;
+      existing.paidAOA += l.paidAmountAOA;
+      existing.remainingWithInterestAOA += m ? m.remainingWithInterestAOA : l.remainingAmountAOA;
+      if (l.date > existing.latestLoanDate) existing.latestLoanDate = l.date;
+      if (l.settledDate && (!existing.latestSettledDate || l.settledDate > existing.latestSettledDate)) {
+        existing.latestSettledDate = l.settledDate;
+      }
+      if (l.fundOrigin && !existing.origins.includes(l.fundOrigin)) {
+        existing.origins.push(l.fundOrigin);
+      }
+      debtorsMap.set(key, existing);
+    }
+
+    // Fund Origin Breakdown (Contributions)
+    const originMap = new Map<string, { origin: string; totalAOA: number; count: number }>();
+    for (const c of confirmedContributions) {
+      const originName = (c.fundOrigin || c.category || 'Não especificada').trim();
+      const entry = originMap.get(originName) || {
+        origin: originName,
+        totalAOA: 0,
+        count: 0,
+      };
+      entry.totalAOA += c.amountAOA;
+      entry.count += 1;
+      originMap.set(originName, entry);
+    }
 
     // Event Finances summary
     const eventInTotal = confirmedContributions
@@ -272,16 +379,25 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       enterpriseAnnual,
       byExpenseCategory,
       openLoansReceivable,
+      openLoansReceivableWithInterest,
+      openLoansAccruedInterestAOA,
+      totalLoansGrantedAOA,
+      totalLoansSettledAOA,
       openLoansCount: openLoans.length,
       openDebtsPayable,
+      openDebtsPayableWithInterest,
       openDebtsCount: openDebts.length,
+      debtorsBreakdown: Array.from(debtorsMap.values()).sort(
+        (a, b) => b.remainingWithInterestAOA - a.remainingWithInterestAOA
+      ),
+      byFundOrigin: Array.from(originMap.values()).sort((a, b) => b.totalAOA - a.totalAOA),
       eventInTotal,
       eventOutTotal,
       eventBreakdown: Array.from(eventMap.values()).sort(
         (a, b) => b.revenueAOA + b.expenseAOA - (a.revenueAOA + a.expenseAOA)
       ),
     };
-  }, [contributions, expenses, enterprises, loans, events]);
+  }, [contributions, expenses, enterprises, loans, loanMetricsById, events]);
 
   const filteredContributions = useMemo(
     () =>
@@ -322,6 +438,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     const found = members.find((m) => m.id === memberId);
     if (found) {
       setLPartyName(found.fullName);
+      setLDebtorUid(found.linkedUid || '');
     }
   };
 
@@ -331,8 +448,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     setActionSuccess(null);
     const numeric = Number(cAmount);
     const cleanName = sanitizeField(cMemberName, FIELD_LIMITS.fullName);
+    const cleanOrigin = sanitizeField(cFundOrigin, FIELD_LIMITS.fundOrigin);
     if (cleanName.length < 2 || Number.isNaN(numeric) || numeric <= 0) {
       setActionError('Preencha o nome do contribuinte (mín. 2 caracteres) e um valor válido.');
+      return;
+    }
+    if (cleanOrigin.length < 2) {
+      setActionError('Indique a origem do valor arrecadado.');
       return;
     }
     setSaving(true);
@@ -351,6 +473,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         currency: cCurrency,
         amountAOA,
         date: cDate,
+        fundOrigin: cleanOrigin,
         ...(cRef.trim() ? { reference: sanitizeField(cRef, 80) } : {}),
         ...(linkedEvent
           ? {
@@ -368,6 +491,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       setCMemberName('');
       setCEventId('');
       setCAmount('');
+      setCFundOrigin('Quota Pessoal / Rendimento Próprio');
       setCRef('');
       setActionSuccess('Contribuição registada com sucesso na Caixa da Família.');
     } catch (error) {
@@ -504,7 +628,16 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     const cleanParty = sanitizeField(lPartyName, 140);
     const cleanPurpose = sanitizeField(lPurpose, 200);
     const cleanNotes = sanitizeField(lNotes, FIELD_LIMITS.notes);
+    const cleanFundOrigin = sanitizeField(
+      lFundOrigin ||
+        (lType === 'emprestimo_concedido'
+          ? 'Caixa Geral da Família'
+          : 'Financiamento Externo'),
+      FIELD_LIMITS.fundOrigin
+    );
     const principal = Number(lPrincipal);
+    const parsedRate = Math.min(100, Math.max(0, Number(lInterestRate) || 0));
+    const safeRate = Math.round(parsedRate * 100) / 100;
 
     if (cleanParty.length < 2) {
       setActionError('Indique o nome do mutuário/credor (mínimo 2 caracteres).');
@@ -525,6 +658,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       const loanId = makeSafeId('loan');
       const linkedEvent = lEventId ? events.find((ev) => ev.id === lEventId) : undefined;
       const selectedMember = lMemberId ? members.find((m) => m.id === lMemberId) : undefined;
+      const effectiveDebtorUid = lDebtorUid || selectedMember?.linkedUid || '';
 
       const batch = writeBatch(db);
       const loanRef = doc(db, 'loans', loanId);
@@ -534,6 +668,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         loanType: lType,
         partyName: cleanParty,
         ...(selectedMember ? { memberId: selectedMember.id } : {}),
+        ...(effectiveDebtorUid ? { debtorUid: effectiveDebtorUid } : {}),
         ...(linkedEvent
           ? {
               eventId: linkedEvent.id,
@@ -543,8 +678,11 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         principalAOA: principal,
         paidAmountAOA: 0,
         remainingAmountAOA: principal,
+        interestRatePercent: safeRate,
+        interestPeriod: lInterestPeriod,
         date: lDate,
         ...(lDueDate ? { dueDate: lDueDate } : {}),
+        ...(cleanFundOrigin ? { fundOrigin: cleanFundOrigin } : {}),
         purpose: cleanPurpose,
         ...(cleanNotes ? { notes: cleanNotes } : {}),
         status: 'active',
@@ -594,6 +732,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             amountAOA: principal,
             date: lDate,
             reference: sanitizeField(`DIV-${loanId.slice(-6).toUpperCase()}`, 80),
+            ...(cleanFundOrigin ? { fundOrigin: cleanFundOrigin } : {}),
             status: 'confirmed',
             ...(cleanNotes ? { notes: cleanNotes } : {}),
             ...(linkedEvent
@@ -613,9 +752,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       await batch.commit();
       setShowLoanForm(false);
       setLMemberId('');
+      setLDebtorUid('');
       setLPartyName('');
       setLEventId('');
       setLPrincipal('');
+      setLInterestRate(String(defaultInterestRate));
+      setLInterestPeriod(defaultInterestPeriod);
+      setLFundOrigin('Caixa Geral da Família');
       setLDueDate('');
       setLPurpose('');
       setLNotes('');
@@ -665,10 +808,22 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   };
 
   const openSettlementModal = (loan: FamilyLoan) => {
+    const today = new Date().toISOString().slice(0, 10);
+    const metrics = calculateLoanMetrics(
+      loan,
+      defaultInterestRate,
+      defaultInterestPeriod,
+      today
+    );
     setSettlingLoan(loan);
-    setSAmount(String(loan.remainingAmountAOA));
-    setSDate(new Date().toISOString().slice(0, 10));
+    setSAmount(String(metrics.remainingWithInterestAOA || loan.remainingAmountAOA));
+    setSDate(today);
     setSMethod('Dinheiro');
+    setSFundOrigin(
+      loan.loanType === 'emprestimo_concedido'
+        ? 'Reembolso do Mutuário / Rendimento Próprio'
+        : 'Caixa Geral da Família'
+    );
     setSNotes('');
     setSPostToTreasury(true);
     setSettlementError(null);
@@ -680,17 +835,33 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     setSettlementError(null);
     setActionError(null);
 
+    const metrics = calculateLoanMetrics(
+      settlingLoan,
+      defaultInterestRate,
+      defaultInterestPeriod,
+      sDate
+    );
+    const maxAllowed = Math.max(
+      settlingLoan.remainingAmountAOA,
+      metrics.remainingWithInterestAOA
+    );
     const numericAmount = Number(sAmount);
     if (Number.isNaN(numericAmount) || numericAmount <= 0) {
       setSettlementError('Indique um valor de liquidação positivo.');
       return;
     }
-    if (numericAmount > settlingLoan.remainingAmountAOA) {
+    if (numericAmount > maxAllowed + 0.01) {
       setSettlementError(
-        `O valor não pode ultrapassar o saldo em aberto (${formatAOA(
-          settlingLoan.remainingAmountAOA
+        `O valor não pode ultrapassar o saldo total em aberto c/ juros (${formatAOA(
+          maxAllowed
         )}).`
       );
+      return;
+    }
+
+    const cleanFundOrigin = sanitizeField(sFundOrigin, FIELD_LIMITS.fundOrigin);
+    if (cleanFundOrigin.length < 2) {
+      setSettlementError('Indique a origem do valor utilizado nesta liquidação.');
       return;
     }
 
@@ -698,15 +869,22 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     try {
       const now = serverTimestamp();
       const stlId = makeSafeId('stl');
-      const rawPaid = settlingLoan.paidAmountAOA + numericAmount;
-      const rawRemaining = settlingLoan.remainingAmountAOA - numericAmount;
-      const nextRemaining = rawRemaining <= 0.01 ? 0 : Math.round(rawRemaining * 100) / 100;
-      const nextPaid =
-        nextRemaining === 0
-          ? settlingLoan.principalAOA
-          : Math.round(rawPaid * 100) / 100;
-      const nextStatus: LoanStatus =
-        nextRemaining === 0 ? 'settled' : 'partially_paid';
+
+      const unpaidInterest = Math.max(
+        0,
+        metrics.remainingWithInterestAOA - settlingLoan.remainingAmountAOA
+      );
+      const interestPortion = Math.round(Math.min(numericAmount, unpaidInterest) * 100) / 100;
+      const principalPortion =
+        Math.round(Math.max(0, numericAmount - interestPortion) * 100) / 100;
+
+      const rawRemainingWithInterest = metrics.remainingWithInterestAOA - numericAmount;
+      const isFullySettled = rawRemainingWithInterest <= 0.01;
+      const nextRemaining = isFullySettled
+        ? 0
+        : Math.max(0, Math.round((settlingLoan.remainingAmountAOA - principalPortion) * 100) / 100);
+      const nextPaid = Math.round(((settlingLoan.paidAmountAOA || 0) + numericAmount) * 100) / 100;
+      const nextStatus: LoanStatus = isFullySettled ? 'settled' : 'partially_paid';
 
       const cleanNotes = sanitizeField(sNotes, 300);
       const rawRecorder = sanitizeField(currentUserName || 'Tesouraria', 120);
@@ -719,6 +897,9 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         familyId: FAMILY_ID,
         loanId: settlingLoan.id,
         amountAOA: numericAmount,
+        principalPortionAOA: principalPortion,
+        interestPortionAOA: interestPortion,
+        fundOrigin: cleanFundOrigin,
         date: sDate,
         paymentMethod: sMethod,
         treasuryPosted: sPostToTreasury,
@@ -733,6 +914,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         paidAmountAOA: nextPaid,
         remainingAmountAOA: nextRemaining,
         status: nextStatus,
+        ...(nextStatus === 'settled' ? { settledDate: sDate } : {}),
         updatedAt: now,
       });
 
@@ -764,6 +946,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               `LIQ-${settlingLoan.id.slice(-6).toUpperCase()}`,
               80
             ),
+            fundOrigin: cleanFundOrigin,
             status: 'confirmed',
             ...(cleanNotes ? { notes: cleanNotes } : {}),
             ...(settlingLoan.eventId
@@ -827,19 +1010,177 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
   const maxRegion = Math.max(1, stats.angolaIn, stats.diasporaIn);
   const maxCategorySpend = Math.max(1, ...Object.values(stats.byExpenseCategory));
+  const myDebtorLoans = useMemo(
+    () =>
+      loans.filter(
+        (l) => l.debtorUid === currentUid || l.memberId === currentUid
+      ),
+    [loans, currentUid]
+  );
 
   if (!isCoreFamilyMember) {
     return (
-      <div className="bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center space-y-3 max-w-xl mx-auto">
-        <div className="w-12 h-12 rounded-full bg-[#DCEEFF] text-[#0A2E6E] flex items-center justify-center mx-auto">
-          <Lock className="w-6 h-6" />
-        </div>
-        <h2 className="text-lg font-bold text-[#0A2E6E]">
-          Área Financeira Exclusiva da Família
-        </h2>
-        <p className="text-sm text-slate-600 leading-relaxed">
-          O acesso à Caixa da Família, contribuições, gastos, empréstimos e empresas é reservado aos membros de linhagem familiar (Família Ne Nkanga, Filhos, Netos e Cônjuges). Contas de Amigos e Convidados têm acesso à Rede Social, Chat e Eventos.
-        </p>
+      <div className="space-y-6">
+        {myDebtorLoans.length > 0 ? (
+          <>
+            <div className="bg-white border border-[#DCE6F5] rounded-2xl p-6 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h1 className="text-2xl font-bold text-[#0A2E6E]">
+                    As Minhas Dívidas & Empréstimos
+                  </h1>
+                  <p className="text-sm text-slate-600 mt-1">
+                    Consulte o capital emprestado, a taxa de juros aplicada pela família, juros acumulados e datas de liquidação.
+                  </p>
+                </div>
+                <div className="px-3 py-1.5 rounded-lg bg-[#F2F6FC] border border-[#DCE6F5] text-xs font-semibold text-[#0A2E6E]">
+                  Taxa padrão: {formatInterestRateLabel(defaultInterestRate, defaultInterestPeriod)}
+                </div>
+              </div>
+
+              <div className="space-y-4">
+                {myDebtorLoans.map((loan) => {
+                  const m =
+                    loanMetricsById.get(loan.id) ||
+                    calculateLoanMetrics(loan, defaultInterestRate, defaultInterestPeriod);
+                  const statusMeta = LOAN_STATUS_META[loan.status];
+                  const isExpanded = expandedLoanId === loan.id;
+                  const historyList = settlementsByLoan[loan.id] || [];
+
+                  return (
+                    <div
+                      key={loan.id}
+                      className="border border-slate-200 rounded-xl p-5 space-y-3 bg-[#FAFCFF]"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`px-2.5 py-0.5 rounded text-[11px] font-bold border ${statusMeta.badgeClass}`}
+                            >
+                              {statusMeta.label}
+                            </span>
+                            <span className="text-xs font-mono text-slate-600">
+                              Empréstimo em {loan.date}
+                            </span>
+                            {loan.dueDate && (
+                              <span className="text-xs text-slate-500">
+                                · Vencimento: <strong>{loan.dueDate}</strong>
+                              </span>
+                            )}
+                            {loan.settledDate && (
+                              <span className="text-xs text-emerald-700 font-semibold">
+                                · Liquidado em {loan.settledDate}
+                              </span>
+                            )}
+                          </div>
+                          <h3 className="text-base font-bold text-[#0A2E6E] mt-1">
+                            {loan.purpose}
+                          </h3>
+                          {loan.fundOrigin && (
+                            <p className="text-xs text-slate-500">
+                              Origem do valor: <strong>{loan.fundOrigin}</strong>
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleLoanHistory(loan.id)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50"
+                        >
+                          <History className="w-3.5 h-3.5" />
+                          <span>Histórico de Pagamentos</span>
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-200 text-xs">
+                        <div>
+                          <span className="text-slate-500 block">Capital Inicial</span>
+                          <span className="font-mono font-bold text-slate-900">
+                            {formatAOA(loan.principalAOA)}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500 block">
+                            Juros Acumulados ({m.accumulatedInterestRatePct}%)
+                          </span>
+                          <span className="font-mono font-bold text-amber-700">
+                            +{formatAOA(m.accumulatedInterestAOA)} ({formatInterestRateLabel(m.ratePercent, m.period)})
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500 block">Total Liquidado</span>
+                          <span className="font-mono font-bold text-emerald-700">
+                            {formatAOA(loan.paidAmountAOA)}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500 block">Saldo Total c/ Juros</span>
+                          <span className="font-mono font-bold text-[#0A2E6E]">
+                            {formatAOA(m.remainingWithInterestAOA)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${
+                            loan.status === 'settled' ? 'bg-emerald-600' : 'bg-[#155EEF]'
+                          }`}
+                          style={{ width: `${m.settlementProgressPct}%` }}
+                        />
+                      </div>
+
+                      {isExpanded && (
+                        <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-2">
+                          <div className="text-xs font-bold text-[#0A2E6E]">
+                            Liquidações Registadas
+                          </div>
+                          {loadingSettlementsFor === loan.id ? (
+                            <p className="text-xs text-slate-500">A carregar...</p>
+                          ) : historyList.length === 0 ? (
+                            <p className="text-xs text-slate-500">
+                              Ainda não existem liquidações registadas.
+                            </p>
+                          ) : (
+                            <div className="divide-y divide-slate-100 text-xs">
+                              {historyList.map((st) => (
+                                <div key={st.id} className="py-2 flex justify-between gap-2">
+                                  <div>
+                                    <span className="font-mono text-slate-600">{st.date}</span> ·{' '}
+                                    <strong>{st.paymentMethod}</strong>
+                                    {st.fundOrigin && (
+                                      <span className="text-slate-500"> · Origem: {st.fundOrigin}</span>
+                                    )}
+                                  </div>
+                                  <span className="font-mono font-bold text-emerald-700">
+                                    +{formatAOA(st.amountAOA)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center space-y-3 max-w-xl mx-auto">
+            <div className="w-12 h-12 rounded-full bg-[#DCEEFF] text-[#0A2E6E] flex items-center justify-center mx-auto">
+              <Lock className="w-6 h-6" />
+            </div>
+            <h2 className="text-lg font-bold text-[#0A2E6E]">
+              Área Financeira Exclusiva da Família
+            </h2>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              O acesso à Caixa geral da Família é reservado aos membros de linhagem familiar. Caso tenha algum empréstimo associado à sua conta, os valores e juros aparecerão automaticamente aqui.
+            </p>
+          </div>
+        )}
       </div>
     );
   }
@@ -858,11 +1199,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         </div>
         <button
           type="button"
-          onClick={() =>
-            canDownloadProtectedFiles
-              ? generateTreasuryPDF(contributions, expenses, enterprises, settings, loans)
-              : onRequestFileAccess()
-          }
+          onClick={() => {
+            if (canDownloadProtectedFiles) {
+              void generateTreasuryPDF(contributions, expenses, enterprises, settings, loans);
+            } else {
+              onRequestFileAccess();
+            }
+          }}
           className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
             canDownloadProtectedFiles
               ? 'bg-[#F4B400] text-slate-950 hover:bg-[#c58a10]'
@@ -1075,7 +1418,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         {tab === 'loans' && isTreasurer && (
           <button
             type="button"
-            onClick={() => setShowLoanForm(!showLoanForm)}
+            onClick={() => {
+              if (!showLoanForm) {
+                setLInterestRate(String(defaultInterestRate));
+                setLInterestPeriod(defaultInterestPeriod);
+              }
+              setShowLoanForm(!showLoanForm);
+            }}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E] whitespace-nowrap"
           >
             <Plus className="w-4 h-4" />
@@ -1235,7 +1584,31 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                 </div>
               </div>
 
-              <div className="sm:col-span-3">
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Origem do Valor Arrecadado *
+                </label>
+                <input
+                  type="text"
+                  list="fund-origin-presets"
+                  value={cFundOrigin}
+                  onChange={(e) => setCFundOrigin(e.target.value)}
+                  maxLength={FIELD_LIMITS.fundOrigin}
+                  placeholder="Ex: Salário / Rendimento Próprio, Empresa Familiar, Receita de Evento..."
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  required
+                />
+                <datalist id="fund-origin-presets">
+                  <option value="Quota Pessoal / Rendimento Próprio" />
+                  <option value="Empresa Familiar" />
+                  <option value="Receita de Evento Familiar" />
+                  <option value="Transferência da Diáspora" />
+                  <option value="Doação de Membro" />
+                  <option value="Reembolso / Caixa Familiar" />
+                </datalist>
+              </div>
+
+              <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Associar a Evento (Opcional)
                 </label>
@@ -1246,6 +1619,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                     setCEventId(id);
                     if (id && cCategory === 'Quota Mensal') {
                       setCCategory('Receita de Evento');
+                      setCFundOrigin('Receita de Evento Familiar');
                     }
                   }}
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
@@ -1324,6 +1698,11 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                       </td>
                       <td className="py-3 px-4">
                         <div className="font-semibold text-slate-900">{c.memberName}</div>
+                        {c.fundOrigin && (
+                          <div className="text-[11px] font-medium text-[#0A2E6E] mt-0.5">
+                            Origem: {c.fundOrigin}
+                          </div>
+                        )}
                         {c.reference && (
                           <div className="text-xs font-normal font-mono text-slate-400">
                             {c.reference}
@@ -1629,7 +2008,15 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                 </label>
                 <select
                   value={lType}
-                  onChange={(e) => setLType(e.target.value as LoanType)}
+                  onChange={(e) => {
+                    const nextType = e.target.value as LoanType;
+                    setLType(nextType);
+                    setLFundOrigin(
+                      nextType === 'emprestimo_concedido'
+                        ? 'Caixa Geral da Família'
+                        : 'Financiamento Externo / Membro'
+                    );
+                  }}
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                 >
                   <option value="emprestimo_concedido">
@@ -1642,7 +2029,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Associar Membro (Opcional)
+                  Associar Membro (Registo Civil)
                 </label>
                 <select
                   value={lMemberId}
@@ -1660,7 +2047,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   {lType === 'emprestimo_concedido'
-                    ? 'Mutuário (Quem recebe) *'
+                    ? 'Mutuário / Devedor (Quem recebe) *'
                     : 'Credor (A quem se deve) *'}
                 </label>
                 <input
@@ -1672,6 +2059,33 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   required
                 />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Conta do Devedor (para ver sua dívida)
+                </label>
+                <select
+                  value={lDebtorUid}
+                  onChange={(e) => {
+                    const uid = e.target.value;
+                    setLDebtorUid(uid);
+                    const acc = directory.find((u) => u.uid === uid);
+                    if (acc && !lPartyName.trim()) {
+                      setLPartyName(acc.displayName);
+                    }
+                  }}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="">Sem vínculo direto a conta</option>
+                  {directory
+                    .filter((d) => d.status === 'active')
+                    .map((d) => (
+                      <option key={d.uid} value={d.uid}>
+                        {d.displayName} {d.username ? `(@${d.username})` : ''}
+                      </option>
+                    ))}
+                </select>
               </div>
 
               <div>
@@ -1688,9 +2102,41 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                   required
                 />
               </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Taxa de Juros (%)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.1"
+                    value={lInterestRate}
+                    onChange={(e) => setLInterestRate(e.target.value)}
+                    className="w-full px-2.5 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Período
+                  </label>
+                  <select
+                    value={lInterestPeriod}
+                    onChange={(e) =>
+                      setLInterestPeriod(e.target.value as LoanInterestPeriod)
+                    }
+                    className="w-full px-2 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="monthly">Por Mês</option>
+                    <option value="annual">Por Ano</option>
+                  </select>
+                </div>
+              </div>
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Data do Registo *
+                  Data do Empréstimo *
                 </label>
                 <input
                   type="date"
@@ -1709,6 +2155,21 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                   value={lDueDate}
                   onChange={(e) => setLDueDate(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Origem do Valor *
+                </label>
+                <input
+                  type="text"
+                  value={lFundOrigin}
+                  onChange={(e) => setLFundOrigin(e.target.value)}
+                  maxLength={FIELD_LIMITS.fundOrigin}
+                  placeholder="Ex: Caixa Geral da Família, Fundo Solidário..."
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  required
                 />
               </div>
 
@@ -1792,6 +2253,97 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             </form>
           )}
 
+          {/* Debtors Summary & Accumulated Interest Overview */}
+          {stats.debtorsBreakdown.length > 0 && (
+            <div className="bg-white border border-[#DCE6F5] rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-[#0A2E6E] flex items-center gap-1.5">
+                    <Percent className="w-4 h-4 text-[#155EEF]" />
+                    <span>Quadro de Devedores, Total em Empréstimo & Juros Acumulados</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Taxa padrão configurada pelos Mais Velhos / Administrador:{' '}
+                    <strong>
+                      {formatInterestRateLabel(defaultInterestRate, defaultInterestPeriod)}
+                    </strong>
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-3 text-xs">
+                  <div className="px-3 py-1.5 rounded-lg bg-[#F2F6FC] border border-[#DCE6F5]">
+                    <span className="text-slate-500">Total Emprestado:</span>{' '}
+                    <strong className="font-mono text-[#0A2E6E]">
+                      {formatAOA(stats.totalLoansGrantedAOA)}
+                    </strong>
+                  </div>
+                  <div className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200">
+                    <span className="text-amber-800">Juros Acumulados:</span>{' '}
+                    <strong className="font-mono text-amber-900">
+                      +{formatAOA(stats.openLoansAccruedInterestAOA)}
+                    </strong>
+                  </div>
+                  <div className="px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200">
+                    <span className="text-emerald-800">Em Aberto c/ Juros:</span>{' '}
+                    <strong className="font-mono text-emerald-900">
+                      {formatAOA(stats.openLoansReceivableWithInterest)}
+                    </strong>
+                  </div>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 font-semibold text-slate-600">
+                      <th className="py-2.5 px-3">Devedor</th>
+                      <th className="py-2.5 px-3">Empréstimo / Liquidação</th>
+                      <th className="py-2.5 px-3">Origem do Valor</th>
+                      <th className="py-2.5 px-3 text-right">Principal</th>
+                      <th className="py-2.5 px-3 text-right">Juros Acum.</th>
+                      <th className="py-2.5 px-3 text-right">Liquidado</th>
+                      <th className="py-2.5 px-3 text-right">Saldo c/ Juros</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {stats.debtorsBreakdown.map((d) => (
+                      <tr key={d.partyName} className="hover:bg-slate-50">
+                        <td className="py-2.5 px-3 font-bold text-[#0A2E6E]">
+                          {d.partyName}
+                          <div className="text-[11px] font-normal text-slate-500">
+                            {d.loansCount} registo(s) · {d.openCount} em aberto
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600">
+                          <div>Empréstimo: {d.latestLoanDate}</div>
+                          {d.latestSettledDate && (
+                            <div className="text-emerald-700 font-medium">
+                              Liquidação: {d.latestSettledDate}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600">
+                          {d.origins.length > 0 ? d.origins.join(', ') : 'Caixa da Família'}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                          {formatAOA(d.principalAOA)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-amber-700 tabular-nums">
+                          +{formatAOA(d.accruedInterestAOA)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-emerald-700 tabular-nums">
+                          {formatAOA(d.paidAOA)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-bold text-[#0A2E6E] tabular-nums">
+                          {formatAOA(d.remainingWithInterestAOA)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           {/* Filter Toggle */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200">
@@ -1833,10 +2385,9 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
           <div className="space-y-4">
             {filteredLoans.map((loan) => {
-              const pct =
-                loan.principalAOA > 0
-                  ? Math.min(100, Math.round((loan.paidAmountAOA / loan.principalAOA) * 100))
-                  : 0;
+              const metrics =
+                loanMetricsById.get(loan.id) ||
+                calculateLoanMetrics(loan, defaultInterestRate, defaultInterestPeriod);
               const statusMeta = LOAN_STATUS_META[loan.status];
               const isExpanded = expandedLoanId === loan.id;
               const historyList = settlementsByLoan[loan.id] || [];
@@ -1865,15 +2416,30 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                         >
                           {statusMeta.label}
                         </span>
-                        <span className="font-mono text-xs text-slate-500">{loan.date}</span>
+                        <span className="px-2 py-0.5 rounded bg-slate-100 text-[11px] font-semibold text-slate-700">
+                          Juro: {formatInterestRateLabel(metrics.ratePercent, metrics.period)}
+                        </span>
+                        <span className="font-mono text-xs text-slate-500">
+                          Data: {loan.date}
+                        </span>
                         {loan.dueDate && (
                           <span className="text-xs text-slate-500">
                             · Vencimento: <strong>{loan.dueDate}</strong>
                           </span>
                         )}
+                        {loan.settledDate && (
+                          <span className="text-xs text-emerald-700 font-semibold">
+                            · Liquidação Total: <strong>{loan.settledDate}</strong>
+                          </span>
+                        )}
                       </div>
                       <h3 className="text-base font-bold text-[#0A2E6E]">{loan.partyName}</h3>
                       <p className="text-sm text-slate-600">{loan.purpose}</p>
+                      {loan.fundOrigin && (
+                        <p className="text-xs text-slate-600">
+                          Origem do Valor: <strong>{loan.fundOrigin}</strong>
+                        </p>
+                      )}
                       {loan.notes && (
                         <p className="text-xs text-slate-500 italic">{loan.notes}</p>
                       )}
@@ -1912,9 +2478,9 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                     </div>
                   </div>
 
-                  {/* Progress & Numbers */}
+                  {/* Progress & Numbers (with Accumulated Interest) */}
                   <div className="space-y-2 pt-2 border-t border-slate-100">
-                    <div className="grid grid-cols-3 gap-2 text-xs">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                       <div>
                         <span className="text-slate-500 block">Valor Principal</span>
                         <span className="font-mono font-bold text-slate-900 tabular-nums">
@@ -1922,15 +2488,23 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                         </span>
                       </div>
                       <div>
-                        <span className="text-slate-500 block">Total Liquidado</span>
-                        <span className="font-mono font-bold text-emerald-700 tabular-nums">
-                          {formatAOA(loan.paidAmountAOA)} ({pct}%)
+                        <span className="text-slate-500 block">
+                          Juros Acum. (+{metrics.accumulatedInterestRatePct}% · {metrics.elapsedDays}d)
+                        </span>
+                        <span className="font-mono font-bold text-amber-700 tabular-nums">
+                          +{formatAOA(metrics.accumulatedInterestAOA)}
                         </span>
                       </div>
-                      <div className="text-right">
-                        <span className="text-slate-500 block">Saldo em Aberto</span>
+                      <div>
+                        <span className="text-slate-500 block">Total Liquidado</span>
+                        <span className="font-mono font-bold text-emerald-700 tabular-nums">
+                          {formatAOA(loan.paidAmountAOA)} ({metrics.settlementProgressPct}%)
+                        </span>
+                      </div>
+                      <div className="sm:text-right">
+                        <span className="text-slate-500 block">Saldo c/ Juros</span>
                         <span className="font-mono font-bold text-[#0A2E6E] tabular-nums">
-                          {formatAOA(loan.remainingAmountAOA)}
+                          {formatAOA(metrics.remainingWithInterestAOA)}
                         </span>
                       </div>
                     </div>
@@ -1939,7 +2513,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                         className={`h-full rounded-full transition-all ${
                           loan.status === 'settled' ? 'bg-emerald-600' : 'bg-[#155EEF]'
                         }`}
-                        style={{ width: `${pct}%` }}
+                        style={{ width: `${metrics.settlementProgressPct}%` }}
                       />
                     </div>
                   </div>
@@ -1973,6 +2547,17 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                                 <span className="text-slate-500">
                                   por {st.recordedByName}
                                 </span>
+                                {st.fundOrigin && (
+                                  <span className="ml-2 text-slate-600">
+                                    · Origem: <strong>{st.fundOrigin}</strong>
+                                  </span>
+                                )}
+                                {typeof st.interestPortionAOA === 'number' &&
+                                  st.interestPortionAOA > 0 && (
+                                    <span className="ml-2 text-amber-700 font-medium">
+                                      (Juros: {formatAOA(st.interestPortionAOA)})
+                                    </span>
+                                  )}
                                 {st.treasuryPosted && (
                                   <span className="ml-2 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-semibold">
                                     Lançado na Caixa
@@ -2234,6 +2819,39 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             </div>
           </div>
 
+          {/* Fund Origins Breakdown */}
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <h3 className="text-base font-bold text-[#0A2E6E]">
+              Origens dos Valores Arrecadados na Caixa
+            </h3>
+            {stats.byFundOrigin.length === 0 ? (
+              <p className="text-xs text-slate-500">
+                Ainda não existem contribuições confirmadas para detalhar origens.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {stats.byFundOrigin.map((item) => (
+                  <div
+                    key={item.origin}
+                    className="p-3.5 rounded-xl bg-[#F8FAFF] border border-[#DCE6F5] flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-[#0A2E6E] truncate">
+                        {item.origin}
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {item.count} lançamento(s)
+                      </div>
+                    </div>
+                    <span className="font-mono text-xs font-bold text-emerald-700 whitespace-nowrap">
+                      {formatAOA(item.totalAOA)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           {/* Event Financial Summary Table */}
           <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2298,147 +2916,192 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       )}
 
       {/* SETTLEMENT MODAL */}
-      {settlingLoan && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full p-6 space-y-4 shadow-xl">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3 className="text-lg font-bold text-[#0A2E6E]">
-                  Registar Liquidação
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  {settlingLoan.loanType === 'emprestimo_concedido'
-                    ? 'Recebimento de empréstimo concedido'
-                    : 'Pagamento de dívida contraída'}{' '}
-                  · <strong>{settlingLoan.partyName}</strong>
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSettlingLoan(null)}
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="bg-[#F8FAFF] border border-[#DCE6F5] rounded-xl p-3 flex items-center justify-between text-xs">
-              <span className="text-slate-600">Saldo atualmente em aberto:</span>
-              <span className="font-mono font-bold text-[#0A2E6E] text-sm tabular-nums">
-                {formatAOA(settlingLoan.remainingAmountAOA)}
-              </span>
-            </div>
-
-            {settlementError && (
-              <div className="bg-red-50 border border-red-200 text-red-700 text-xs px-3 py-2 rounded-lg">
-                {settlementError}
-              </div>
-            )}
-
-            <form onSubmit={handleRecordSettlement} className="space-y-4">
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-xs font-semibold text-slate-700">
-                    Valor a Liquidar (AOA) *
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setSAmount(String(settlingLoan.remainingAmountAOA))}
-                    className="text-[11px] font-semibold text-[#155EEF] hover:underline"
-                  >
-                    Liquidar Totalidade
-                  </button>
+      {settlingLoan && (() => {
+        const settlingMetrics = calculateLoanMetrics(
+          settlingLoan,
+          defaultInterestRate,
+          defaultInterestPeriod,
+          sDate
+        );
+        const maxSettlementAllowed = Math.max(
+          settlingLoan.remainingAmountAOA,
+          settlingMetrics.remainingWithInterestAOA
+        );
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+            <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full p-6 space-y-4 shadow-xl my-8">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-lg font-bold text-[#0A2E6E]">
+                    Registar Liquidação
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {settlingLoan.loanType === 'emprestimo_concedido'
+                      ? 'Recebimento de empréstimo concedido'
+                      : 'Pagamento de dívida contraída'}{' '}
+                    · <strong>{settlingLoan.partyName}</strong>
+                  </p>
                 </div>
-                <input
-                  type="number"
-                  min="1"
-                  max={settlingLoan.remainingAmountAOA}
-                  step="any"
-                  value={sAmount}
-                  onChange={(e) => setSAmount(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
-                  required
-                />
+                <button
+                  type="button"
+                  onClick={() => setSettlingLoan(null)}
+                  className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+                >
+                  <X className="w-5 h-5" />
+                </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="bg-[#F8FAFF] border border-[#DCE6F5] rounded-xl p-3.5 space-y-1.5 text-xs">
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Principal em aberto:</span>
+                  <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                    {formatAOA(settlingLoan.remainingAmountAOA)}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">
+                    Juros acumulados ({formatInterestRateLabel(settlingMetrics.ratePercent, settlingMetrics.period)} · {settlingMetrics.elapsedDays} dias):
+                  </span>
+                  <span className="font-mono font-semibold text-amber-700 tabular-nums">
+                    +{formatAOA(settlingMetrics.accumulatedInterestAOA)}
+                  </span>
+                </div>
+                <div className="flex justify-between pt-1.5 border-t border-[#DCE6F5]">
+                  <span className="font-bold text-[#0A2E6E]">Total em aberto c/ juros:</span>
+                  <span className="font-mono font-bold text-[#0A2E6E] text-sm tabular-nums">
+                    {formatAOA(settlingMetrics.remainingWithInterestAOA)}
+                  </span>
+                </div>
+              </div>
+
+              {settlementError && (
+                <div className="bg-red-50 border border-red-200 text-red-700 text-xs px-3 py-2 rounded-lg">
+                  {settlementError}
+                </div>
+              )}
+
+              <form onSubmit={handleRecordSettlement} className="space-y-4">
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-semibold text-slate-700">
+                      Valor a Liquidar (AOA) *
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSAmount(String(settlingMetrics.remainingWithInterestAOA))
+                      }
+                      className="text-[11px] font-semibold text-[#155EEF] hover:underline"
+                    >
+                      Liquidar Totalidade c/ Juros
+                    </button>
+                  </div>
+                  <input
+                    type="number"
+                    min="1"
+                    max={maxSettlementAllowed}
+                    step="any"
+                    value={sAmount}
+                    onChange={(e) => setSAmount(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+                    required
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Data de Liquidação *
+                    </label>
+                    <input
+                      type="date"
+                      value={sDate}
+                      onChange={(e) => setSDate(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Meio de Pagamento
+                    </label>
+                    <select
+                      value={sMethod}
+                      onChange={(e) => setSMethod(e.target.value as LoanPaymentMethod)}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                    >
+                      <option value="Dinheiro">Dinheiro</option>
+                      <option value="Transferencia">Transferência Bancária</option>
+                      <option value="Multicaixa">Multicaixa / Express</option>
+                      <option value="Outro">Outro</option>
+                    </select>
+                  </div>
+                </div>
+
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Data *
+                    Origem do Valor da Liquidação *
                   </label>
                   <input
-                    type="date"
-                    value={sDate}
-                    onChange={(e) => setSDate(e.target.value)}
+                    type="text"
+                    value={sFundOrigin}
+                    onChange={(e) => setSFundOrigin(e.target.value)}
+                    maxLength={FIELD_LIMITS.fundOrigin}
+                    placeholder="Ex: Rendimento Próprio, Transferência, Caixa Geral..."
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                     required
                   />
                 </div>
+
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Meio de Pagamento
+                    Observações
                   </label>
-                  <select
-                    value={sMethod}
-                    onChange={(e) => setSMethod(e.target.value as LoanPaymentMethod)}
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                  >
-                    <option value="Dinheiro">Dinheiro</option>
-                    <option value="Transferencia">Transferência Bancária</option>
-                    <option value="Multicaixa">Multicaixa / Express</option>
-                    <option value="Outro">Outro</option>
-                  </select>
+                  <input
+                    type="text"
+                    value={sNotes}
+                    onChange={(e) => setSNotes(e.target.value)}
+                    maxLength={300}
+                    placeholder="Comprovativo ou detalhe da parcela..."
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
                 </div>
-              </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Observações
+                <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={sPostToTreasury}
+                    onChange={(e) => setSPostToTreasury(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-[#155EEF]"
+                  />
+                  <span>
+                    {settlingLoan.loanType === 'emprestimo_concedido'
+                      ? 'Lançar automaticamente na Caixa como entrada (Liquidação de Empréstimo)'
+                      : 'Lançar automaticamente na Caixa como saída paga (Liquidação de Dívida)'}
+                  </span>
                 </label>
-                <input
-                  type="text"
-                  value={sNotes}
-                  onChange={(e) => setSNotes(e.target.value)}
-                  maxLength={300}
-                  placeholder="Comprovativo ou detalhe da parcela..."
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                />
-              </div>
 
-              <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={sPostToTreasury}
-                  onChange={(e) => setSPostToTreasury(e.target.checked)}
-                  className="mt-0.5 rounded border-slate-300 text-[#155EEF]"
-                />
-                <span>
-                  {settlingLoan.loanType === 'emprestimo_concedido'
-                    ? 'Lançar automaticamente na Caixa como entrada (Liquidação de Empréstimo)'
-                    : 'Lançar automaticamente na Caixa como saída paga (Liquidação de Dívida)'}
-                </span>
-              </label>
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setSettlingLoan(null)}
-                  className="px-4 py-2 text-xs font-medium text-slate-600 rounded-lg hover:bg-slate-100"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="px-5 py-2 text-xs font-semibold bg-[#155EEF] text-white rounded-lg hover:bg-[#0A2E6E]"
-                >
-                  {saving ? 'A liquidar...' : 'Confirmar Liquidação'}
-                </button>
-              </div>
-            </form>
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setSettlingLoan(null)}
+                    className="px-4 py-2 text-xs font-medium text-slate-600 rounded-lg hover:bg-slate-100"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="px-5 py-2 text-xs font-semibold bg-[#155EEF] text-white rounded-lg hover:bg-[#0A2E6E]"
+                  >
+                    {saving ? 'A liquidar...' : 'Confirmar Liquidação'}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

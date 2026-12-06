@@ -177,6 +177,9 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   );
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [previewUrls, setPreviewUrls] = useState<string[]>([]);
+  const [postRelatedToSelf, setPostRelatedToSelf] = useState(false);
+  const [postRelatedMemberIds, setPostRelatedMemberIds] = useState<string[]>([]);
+  const [postTagSearch, setPostTagSearch] = useState('');
   const [posting, setPosting] = useState(false);
   const [postError, setPostError] = useState<string | null>(null);
 
@@ -184,6 +187,9 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   const [editingPostId, setEditingPostId] = useState<string | null>(null);
   const [editPostTitle, setEditPostTitle] = useState('');
   const [editPostContent, setEditPostContent] = useState('');
+  const [editPostRelatedToSelf, setEditPostRelatedToSelf] = useState(false);
+  const [editPostRelatedMemberIds, setEditPostRelatedMemberIds] = useState<string[]>([]);
+  const [editTagSearch, setEditTagSearch] = useState('');
   const [savingPostEdit, setSavingPostEdit] = useState(false);
 
   // Comment Input & @ Mentions
@@ -618,6 +624,22 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       const { mentionedNames, mentionedMemberIds, mentionedUids } =
         extractMentionsFromText(cleanBody);
 
+      const finalRelatedIds = Array.from(
+        new Set([
+          ...postRelatedMemberIds,
+          ...(postRelatedToSelf && currentUser.linkedMemberId
+            ? [currentUser.linkedMemberId]
+            : []),
+        ])
+      ).slice(0, 25);
+
+      const membersById = new Map(members.map((m) => [m.id, m]));
+      const finalRelatedNames = finalRelatedIds
+        .map((id) => membersById.get(id)?.fullName || '')
+        .filter(Boolean)
+        .map((n) => sanitizeField(n, 140))
+        .slice(0, 25);
+
       await setDoc(doc(db, 'posts', postId), {
         familyId: FAMILY_ID,
         authorUid: currentUser.uid,
@@ -631,6 +653,9 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         ...(mentionedNames.length > 0 ? { mentionedNames } : {}),
         ...(mentionedMemberIds.length > 0 ? { mentionedMemberIds } : {}),
         ...(mentionedUids.length > 0 ? { mentionedUids } : {}),
+        relatedToSelf: postRelatedToSelf,
+        ...(finalRelatedIds.length > 0 ? { relatedMemberIds: finalRelatedIds } : {}),
+        ...(finalRelatedNames.length > 0 ? { relatedMemberNames: finalRelatedNames } : {}),
         ...(uploadedUrls.length > 0
           ? {
               imageUrl: uploadedUrls[0],
@@ -651,6 +676,9 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       setShowPostMentionMenu(false);
       setSelectedFiles([]);
       setPreviewUrls([]);
+      setPostRelatedToSelf(false);
+      setPostRelatedMemberIds([]);
+      setPostTagSearch('');
     } catch (err) {
       setPostError(err instanceof Error ? err.message : 'Erro ao publicar.');
     } finally {
@@ -832,12 +860,30 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
     try {
       const { mentionedNames, mentionedMemberIds, mentionedUids } =
         extractMentionsFromText(cleanBody);
+      const finalRelatedIds = Array.from(
+        new Set([
+          ...editPostRelatedMemberIds,
+          ...(editPostRelatedToSelf && currentUser.linkedMemberId
+            ? [currentUser.linkedMemberId]
+            : []),
+        ])
+      ).slice(0, 25);
+      const membersById = new Map(members.map((m) => [m.id, m]));
+      const finalRelatedNames = finalRelatedIds
+        .map((id) => membersById.get(id)?.fullName || '')
+        .filter(Boolean)
+        .map((n) => sanitizeField(n, 140))
+        .slice(0, 25);
+
       await updateDoc(doc(db, 'posts', post.id), {
         title: sanitizeField(editPostTitle, 160),
         content: cleanBody,
         mentionedNames,
         mentionedMemberIds,
         mentionedUids,
+        relatedToSelf: editPostRelatedToSelf,
+        relatedMemberIds: finalRelatedIds,
+        relatedMemberNames: finalRelatedNames,
         updatedAt: serverTimestamp(),
       });
       setEditingPostId(null);
@@ -957,6 +1003,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
           p.authorName,
           p.authorLocation || '',
           ...(p.mentionedNames || []),
+          ...(p.relatedMemberNames || []),
         ].join(' ')
       );
       return hay.includes(q);
@@ -1178,6 +1225,88 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
               )}
             </div>
 
+            {/* Related to Self / Family Members Tagging */}
+            <div className="p-3.5 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] space-y-2.5">
+              <label className="flex items-center gap-2 text-xs font-semibold text-[#0A2E6E] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={postRelatedToSelf}
+                  onChange={(e) => setPostRelatedToSelf(e.target.checked)}
+                  className="rounded border-slate-300 text-[#155EEF]"
+                />
+                <span>Esta publicação / foto é sobre mim</span>
+              </label>
+
+              {members.length > 0 && (
+                <div className="space-y-2">
+                  <input
+                    type="text"
+                    value={postTagSearch}
+                    onChange={(e) => setPostTagSearch(e.target.value)}
+                    placeholder="Identificar familiares na foto ou publicação..."
+                    className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                  />
+                  {postRelatedMemberIds.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {postRelatedMemberIds.map((id) => {
+                        const m = members.find((item) => item.id === id);
+                        if (!m) return null;
+                        return (
+                          <span
+                            key={id}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-[#155EEF]/30 text-[11px] font-semibold text-[#0A2E6E]"
+                          >
+                            <span>{m.fullName}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPostRelatedMemberIds((prev) => prev.filter((x) => x !== id))
+                              }
+                              aria-label={`Remover ${m.fullName}`}
+                              className="text-slate-400 hover:text-red-600"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {postTagSearch.trim().length > 0 && (
+                    <div className="bg-white border border-slate-200 rounded-lg max-h-36 overflow-y-auto divide-y divide-slate-100">
+                      {members
+                        .filter((m) =>
+                          normalizeText(m.fullName).includes(normalizeText(postTagSearch))
+                        )
+                        .filter((m) => !postRelatedMemberIds.includes(m.id))
+                        .slice(0, 6)
+                        .map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => {
+                              setPostRelatedMemberIds((prev) =>
+                                prev.length < 25 ? [...prev, m.id] : prev
+                              );
+                              setPostTagSearch('');
+                            }}
+                            className="w-full text-left px-3 py-1.5 text-xs hover:bg-blue-50 flex items-center justify-between gap-2"
+                          >
+                            <span className="font-semibold text-[#0A2E6E] truncate">
+                              {m.fullName}
+                            </span>
+                            <span className="text-[10px] text-slate-500 shrink-0">
+                              {m.memberCode}
+                              {m.vitalStatus === 'deceased' ? ' · Em Memória' : ''}
+                            </span>
+                          </button>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             <button
               type="submit"
               disabled={posting}
@@ -1316,6 +1445,9 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                               setEditingPostId(post.id);
                               setEditPostTitle(post.title || '');
                               setEditPostContent(post.content);
+                              setEditPostRelatedToSelf(Boolean(post.relatedToSelf));
+                              setEditPostRelatedMemberIds(post.relatedMemberIds || []);
+                              setEditTagSearch('');
                             }
                           }}
                           aria-label="Editar publicação"
@@ -1338,7 +1470,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                   </div>
 
                   {/* Post Text or Inline Edit Form */}
-                  <div className="px-5 pb-4">
+                  <div className="px-5 pb-4 space-y-2.5">
                     {isEditingThisPost ? (
                       <div className="space-y-2.5 bg-[#F2F6FC] border border-[#DCE6F5] rounded-xl p-3">
                         <input
@@ -1356,6 +1488,87 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                           maxLength={FIELD_LIMITS.postContent}
                           className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                         />
+                        <div className="space-y-2 pt-1">
+                          <label className="flex items-center gap-2 text-xs font-semibold text-[#0A2E6E] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={editPostRelatedToSelf}
+                              onChange={(e) => setEditPostRelatedToSelf(e.target.checked)}
+                              className="rounded border-slate-300 text-[#155EEF]"
+                            />
+                            <span>Sobre mim</span>
+                          </label>
+                          {members.length > 0 && (
+                            <div className="space-y-1.5">
+                              <input
+                                type="text"
+                                value={editTagSearch}
+                                onChange={(e) => setEditTagSearch(e.target.value)}
+                                placeholder="Adicionar familiar identificado..."
+                                className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                              />
+                              {editPostRelatedMemberIds.length > 0 && (
+                                <div className="flex flex-wrap gap-1">
+                                  {editPostRelatedMemberIds.map((id) => {
+                                    const m = members.find((item) => item.id === id);
+                                    if (!m) return null;
+                                    return (
+                                      <span
+                                        key={id}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-[#155EEF]/30 text-[11px] font-semibold text-[#0A2E6E]"
+                                      >
+                                        <span>{m.fullName}</span>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setEditPostRelatedMemberIds((prev) =>
+                                              prev.filter((x) => x !== id)
+                                            )
+                                          }
+                                          className="text-slate-400 hover:text-red-600"
+                                        >
+                                          <X className="w-3 h-3" />
+                                        </button>
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                              {editTagSearch.trim().length > 0 && (
+                                <div className="bg-white border border-slate-200 rounded-lg max-h-32 overflow-y-auto divide-y divide-slate-100">
+                                  {members
+                                    .filter((m) =>
+                                      normalizeText(m.fullName).includes(
+                                        normalizeText(editTagSearch)
+                                      )
+                                    )
+                                    .filter((m) => !editPostRelatedMemberIds.includes(m.id))
+                                    .slice(0, 5)
+                                    .map((m) => (
+                                      <button
+                                        key={m.id}
+                                        type="button"
+                                        onClick={() => {
+                                          setEditPostRelatedMemberIds((prev) =>
+                                            prev.length < 25 ? [...prev, m.id] : prev
+                                          );
+                                          setEditTagSearch('');
+                                        }}
+                                        className="w-full text-left px-2.5 py-1.5 text-xs hover:bg-blue-50 flex items-center justify-between"
+                                      >
+                                        <span className="font-semibold text-[#0A2E6E]">
+                                          {m.fullName}
+                                        </span>
+                                        <span className="text-[10px] text-slate-500">
+                                          {m.memberCode}
+                                        </span>
+                                      </button>
+                                    ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
                         <div className="flex justify-end gap-2">
                           <button
                             type="button"
@@ -1375,9 +1588,50 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                         </div>
                       </div>
                     ) : (
-                      <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">
-                        {renderTextWithMentions(post.content)}
-                      </p>
+                      <>
+                        <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">
+                          {renderTextWithMentions(post.content)}
+                        </p>
+                        {(post.relatedToSelf ||
+                          (post.relatedMemberIds && post.relatedMemberIds.length > 0)) && (
+                          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                            <span className="text-[11px] font-semibold text-slate-500">
+                              Relacionado a:
+                            </span>
+                            {post.relatedToSelf && (
+                              <span className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-[11px] font-semibold text-[#0A2E6E]">
+                                Sobre {post.authorName}
+                              </span>
+                            )}
+                            {(post.relatedMemberIds || []).map((id, idx) => {
+                              const label =
+                                members.find((m) => m.id === id)?.fullName ||
+                                post.relatedMemberNames?.[idx] ||
+                                'Membro';
+                              if (onOpenMemberProfile) {
+                                return (
+                                  <button
+                                    key={id}
+                                    type="button"
+                                    onClick={() => onOpenMemberProfile(id)}
+                                    className="px-2 py-0.5 rounded bg-[#F2F6FC] border border-[#DCE6F5] text-[11px] font-bold text-[#0A2E6E] hover:bg-[#155EEF] hover:text-white transition-colors"
+                                  >
+                                    {label}
+                                  </button>
+                                );
+                              }
+                              return (
+                                <span
+                                  key={id}
+                                  className="px-2 py-0.5 rounded bg-[#F2F6FC] border border-[#DCE6F5] text-[11px] font-bold text-[#0A2E6E]"
+                                >
+                                  {label}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
 

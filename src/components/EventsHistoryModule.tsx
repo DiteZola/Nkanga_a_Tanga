@@ -66,9 +66,11 @@ import {
   FamilyMember,
   FamilySettings,
   FIELD_LIMITS,
+  KinshipAssertion,
   MAX_IMAGE_UPLOAD_BYTES,
   MAX_POST_IMAGES,
   MemberDirectoryEntry,
+  MemberUploadedDocument,
   UserRole,
 } from '../types/family';
 
@@ -79,6 +81,8 @@ interface EventsHistoryModuleProps {
   directory?: MemberDirectoryEntry[];
   contributions?: Contribution[];
   expenses?: Expense[];
+  memberDocuments?: MemberUploadedDocument[];
+  kinshipAssertions?: KinshipAssertion[];
   authorName?: string;
   settings: FamilySettings;
   currentUid: string;
@@ -112,6 +116,8 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
   directory = [],
   contributions = [],
   expenses = [],
+  memberDocuments = [],
+  kinshipAssertions = [],
   authorName = 'Familiar',
   settings,
   currentUid,
@@ -175,6 +181,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
   const [evContribAmount, setEvContribAmount] = useState('');
   const [evContribCurrency, setEvContribCurrency] = useState<CurrencyCode>('AOA');
   const [evContribDate, setEvContribDate] = useState(new Date().toISOString().slice(0, 10));
+  const [evContribFundOrigin, setEvContribFundOrigin] = useState('Receita de Evento Familiar');
   const [evContribNotes, setEvContribNotes] = useState('');
   const [evExpTitle, setEvExpTitle] = useState('');
   const [evExpCategory, setEvExpCategory] = useState<ExpenseCategory>('Eventos Familiares');
@@ -656,6 +663,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
     setEvContribMemberId('');
     setEvContribMemberName(authorName || 'Familiar');
     setEvContribAmount('');
+    setEvContribFundOrigin('Receita de Evento Familiar');
     setEvContribNotes('');
     setEvContribDate(ev.date || new Date().toISOString().slice(0, 10));
     setEvExpTitle('');
@@ -671,8 +679,16 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
     if (!financeEvent || !isCoreFamilyMember) return;
     setFinanceError(null);
     const numeric = Number(evContribAmount);
+    const cleanOrigin = sanitizeField(
+      evContribFundOrigin || 'Receita de Evento Familiar',
+      FIELD_LIMITS.fundOrigin
+    );
     if (!evContribMemberName.trim() || Number.isNaN(numeric) || numeric <= 0) {
       setFinanceError('Indique o nome do contribuinte e um valor positivo.');
+      return;
+    }
+    if (cleanOrigin.length < 2) {
+      setFinanceError('Indique a origem do valor arrecadado.');
       return;
     }
     setSavingFinance(true);
@@ -690,6 +706,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
         currency: evContribCurrency,
         amountAOA,
         date: evContribDate,
+        fundOrigin: cleanOrigin,
         ...(evContribNotes.trim() ? { notes: sanitizeField(evContribNotes, 300) } : {}),
         status: isTreasurer ? 'confirmed' : 'pending',
         eventId: financeEvent.id,
@@ -847,11 +864,17 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
           {isCoreFamilyMember && (
             <button
               type="button"
-              onClick={() =>
-                canDownloadProtectedFiles
-                  ? generateHistoryEventsPDF(events, documents, settings)
-                  : onRequestFileAccess()
-              }
+              onClick={() => {
+                if (canDownloadProtectedFiles) {
+                  void generateHistoryEventsPDF(events, documents, settings, {
+                    members,
+                    memberDocuments,
+                    kinshipAssertions,
+                  });
+                } else {
+                  onRequestFileAccess();
+                }
+              }}
               className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-extrabold whitespace-nowrap ${
                 canDownloadProtectedFiles
                   ? 'bg-[#F4B400] text-[#0A2E6E] hover:bg-[#E0A300]'
@@ -1943,11 +1966,20 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                       />
                       <input
                         type="text"
+                        value={evContribFundOrigin}
+                        onChange={(e) => setEvContribFundOrigin(e.target.value)}
+                        maxLength={FIELD_LIMITS.fundOrigin}
+                        placeholder="Origem do valor arrecadado (ex: Ofertas, Cantina) *"
+                        className="px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                        required
+                      />
+                      <input
+                        type="text"
                         value={evContribNotes}
                         onChange={(e) => setEvContribNotes(e.target.value)}
                         maxLength={300}
                         placeholder="Observação / Comprovativo"
-                        className="px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                        className="sm:col-span-2 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
                       />
                     </div>
                     <div className="flex justify-end">
@@ -2061,6 +2093,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                               </p>
                               <p className="text-[11px] text-slate-500">
                                 {c.date} · {c.status === 'confirmed' ? 'Confirmado' : 'Pendente'}
+                                {c.fundOrigin ? ` · Origem: ${c.fundOrigin}` : ''}
                                 {c.notes ? ` · ${c.notes}` : ''}
                               </p>
                             </div>

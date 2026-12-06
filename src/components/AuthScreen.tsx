@@ -27,6 +27,7 @@ import {
   User,
   Users,
 } from 'lucide-react';
+import { defaultEmblemImg, defaultTangaVistaImg } from '../lib/defaultAssets';
 import { auth, googleProvider } from '../lib/firebase';
 import { classifyFromRegistrationLink, OriginLinkInput } from '../lib/lineage';
 import { cloneFileToMemory } from '../lib/mediaUpload';
@@ -38,6 +39,7 @@ import {
   suggestUsernameFromName,
 } from '../lib/usernameIndex';
 import { DocumentType, MAX_IMAGE_UPLOAD_BYTES } from '../types/family';
+import { FamilyImage } from './FamilyImage';
 
 export interface PendingRegistrationPayload {
   username?: string;
@@ -76,6 +78,7 @@ export const PENDING_PHOTO_STORAGE_KEY = 'nkanga_pending_photo_data_v1';
 
 interface AuthScreenProps {
   initialMode?: 'login' | 'register';
+  logoImageUrl?: string;
   onBackToHome?: () => void;
   pendingVerificationEmail?: string | null;
   onResendVerification?: () => Promise<void>;
@@ -145,6 +148,7 @@ async function fileToCompactDataUrl(rawFile: File): Promise<string> {
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   initialMode = 'login',
+  logoImageUrl,
   onBackToHome,
   pendingVerificationEmail,
   onResendVerification,
@@ -411,7 +415,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         {/* Left Heritage Showcase */}
         <div className="lg:col-span-4 relative flex flex-col justify-between p-8 bg-gradient-to-b from-[#DCEEFF] via-white to-[#FFF8E6] overflow-hidden">
           <img
-            src="/src/assets/images/aldeia_tanga_vista_1796459161390.jpg"
+            src={defaultTangaVistaImg}
             alt="Paisagem da Aldeia Tanga na província do Zaire, Angola"
             referrerPolicy="no-referrer"
             className="absolute inset-0 w-full h-full object-cover opacity-20 pointer-events-none"
@@ -431,10 +435,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
           <div className="relative z-10 flex flex-col items-center text-center my-auto py-6">
             <div className="w-36 h-36 rounded-full bg-white border-2 border-[#F4B400] shadow-sm p-1.5 mb-5 flex items-center justify-center overflow-hidden">
-              <img
-                src="/src/assets/images/nkanga_family_emblem_1796459159872.jpg"
+              <FamilyImage
+                src={logoImageUrl || defaultEmblemImg}
+                fallbackSrc={defaultEmblemImg}
                 alt="Emblema oficial da Família Ne Nkanga — Aldeia Tanga"
-                referrerPolicy="no-referrer"
                 className="w-full h-full object-contain rounded-full"
               />
             </div>

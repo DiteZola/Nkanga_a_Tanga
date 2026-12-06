@@ -9,7 +9,9 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
+import { defaultEmblemImg, defaultHeroImg } from '../lib/defaultAssets';
 import { FamilyImage } from './FamilyImage';
+import { PWAInstallButton } from './PWAInstallButton';
 import {
   FamilySettings,
   PublicEvent,
@@ -42,14 +44,14 @@ export const PublicHomePage: React.FC<PublicHomePageProps> = ({
             className="flex items-center gap-3 whitespace-nowrap shrink-0"
           >
             <div className="w-10 h-10 rounded-full border-2 border-[#F4B400] bg-white p-0.5 overflow-hidden shrink-0">
-              <img
-                src="/src/assets/images/nkanga_family_emblem_1796459159872.jpg"
-                alt="Emblema Família Ne Nkanga"
-                referrerPolicy="no-referrer"
+              <FamilyImage
+                src={settings.logoImageUrl || defaultEmblemImg}
+                fallbackSrc={defaultEmblemImg}
+                alt={`Emblema Família ${settings.familyName}`}
                 className="w-full h-full object-contain rounded-full"
               />
             </div>
-            <span className="font-display font-extrabold text-lg text-[#0A2E6E] tracking-tight">
+            <span className="font-display font-extrabold text-base sm:text-lg text-[#0A2E6E] tracking-tight truncate max-w-[160px] sm:max-w-none">
               Família {settings.familyName}
             </span>
           </a>
@@ -66,11 +68,14 @@ export const PublicHomePage: React.FC<PublicHomePageProps> = ({
             </a>
           </nav>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="hidden sm:block">
+              <PWAInstallButton variant="header" />
+            </div>
             <button
               type="button"
               onClick={() => onOpenAuth('login')}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[#155EEF] text-[#0A2E6E] text-xs sm:text-sm font-bold hover:bg-blue-50 transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-lg border border-[#155EEF] text-[#0A2E6E] text-xs sm:text-sm font-bold hover:bg-blue-50 transition-colors whitespace-nowrap"
             >
               <LogIn className="w-4 h-4" />
               <span>Entrar</span>
@@ -78,7 +83,7 @@ export const PublicHomePage: React.FC<PublicHomePageProps> = ({
             <button
               type="button"
               onClick={() => onOpenAuth('register')}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs sm:text-sm font-bold hover:bg-[#0A2E6E] transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs sm:text-sm font-bold hover:bg-[#0A2E6E] transition-colors whitespace-nowrap"
             >
               <UserPlus className="w-4 h-4 text-[#F4B400]" />
               <span>Cadastrar-se</span>
@@ -97,10 +102,10 @@ export const PublicHomePage: React.FC<PublicHomePageProps> = ({
             <div className="lg:col-span-6 space-y-6">
               <div className="flex items-center gap-4">
                 <div className="w-20 h-20 rounded-full bg-white border-2 border-[#F4B400] shadow-sm p-1 shrink-0 overflow-hidden">
-                  <img
-                    src="/src/assets/images/nkanga_family_emblem_1796459159872.jpg"
-                    alt="Brasão Família Ne Nkanga"
-                    referrerPolicy="no-referrer"
+                  <FamilyImage
+                    src={settings.logoImageUrl || defaultEmblemImg}
+                    fallbackSrc={defaultEmblemImg}
+                    alt={`Brasão Família ${settings.familyName}`}
                     className="w-full h-full object-contain rounded-full"
                   />
                 </div>
@@ -145,9 +150,9 @@ export const PublicHomePage: React.FC<PublicHomePageProps> = ({
             <div className="lg:col-span-6">
               <div className="relative rounded-2xl overflow-hidden border-2 border-[#F4B400]/60 shadow-sm bg-white">
                 <FamilyImage
-                  src={settings.heroImageUrl || '/src/assets/images/hero_nkanga_family_1796459162147.jpg'}
+                  src={settings.heroImageUrl || defaultHeroImg}
+                  fallbackSrc={defaultHeroImg}
                   alt={`Família ${settings.familyName} — Aldeia ${settings.village}, ${settings.region}, ${settings.country}`}
-                  referrerPolicy="no-referrer"
                   className="w-full h-[320px] sm:h-[380px] object-cover"
                 />
                 <div className="absolute inset-x-0 bottom-0 h-2 bg-gradient-to-r from-[#0A2E6E] via-[#F4B400] to-[#155EEF]" />

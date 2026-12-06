@@ -6,7 +6,9 @@
 3. **Anti-Duplication Lock Atomicity**: Every member created in `/members/{memberId}` MUST have an atomic `/memberIdentityIndex/{identitySignature}` lock document created in the same batch (`existsAfter`). Existing identity index locks are immutable (`allow update: if false`).
 4. **PII Isolation**: Sensitive civil ID numbers (`BI`, `Passaporte`), phone numbers, emails, and residential addresses are isolated in `/memberContacts/{memberId}` and readable only by `super_admin`, `secretary`, or the creator/owner (`ownerUid == request.auth.uid`).
 5. **Treasury Governance & Terminal Locking**: Only `treasurer` or `super_admin` may confirm contributions, approve/pay expenses, or manage family enterprises. Once an expense reaches `status == "paid"`, non-admin modifications are blocked.
-6. **Temporal Integrity**: All `createdAt` and `updatedAt` timestamps must match `request.time`.
+8. **Death & Account Governance**: Only `super_admin` or `elder` can confirm death reports, suspend/delete member accounts, or modify configurable loan interest rates (`defaultLoanInterestRate` / `defaultLoanInterestPeriod`).
+9. **Debtor Read Scoping & Personal Document Isolation**: Non-core active accounts (`amigo`/`convidado`) may list/read only `/loans` and `/memberDocuments` records explicitly scoped to their own `debtorUid == request.auth.uid` or `uploadedByUid == request.auth.uid`.
+10. **Temporal Integrity**: All `createdAt` and `updatedAt` timestamps must match `request.time`.
 
 ## 2. The "Dirty Dozen" Adversarial Payloads
 1. **Unverified Admin Email Spoof**: Request with `email: "ngongamanuel@gmail.com"` and `email_verified: false` -> MUST be `PERMISSION_DENIED`.
@@ -21,3 +23,8 @@
 10. **Unauthorized Expense Creation**: Regular member creating `/expenses/{id}` -> MUST be `PERMISSION_DENIED`.
 11. **Paid Expense Mutation by Non-Admin**: Updating an expense whose `status == "paid"` without `super_admin` privileges -> MUST be `PERMISSION_DENIED`.
 12. **Client-Forged Timestamp**: Creating `/communications/{id}` with backdated `createdAt` instead of `request.time` -> MUST be `PERMISSION_DENIED`.
+13. **Unauthorized Death Confirmation**: Regular member updating `/deathReports/{id}` to `status: "confirmed"` -> MUST be `PERMISSION_DENIED`.
+14. **Cross-User Password Support Snooping or Secret Injection**: Non-admin reading `/passwordSupportRequests/{otherId}` or injecting a `password` field -> MUST be `PERMISSION_DENIED`.
+15. **Unauthorized Interest Rate Tampering**: Regular secretary or member modifying `defaultLoanInterestRate` on `/familySettings/main` without `elder` or `super_admin` privileges -> MUST be `PERMISSION_DENIED`.
+16. **Cross-Debtor Loan Enumeration**: Guest/friend querying `/loans` without `debtorUid == request.auth.uid` -> MUST be `PERMISSION_DENIED`.
+

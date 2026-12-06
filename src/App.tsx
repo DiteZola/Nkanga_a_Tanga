@@ -43,6 +43,7 @@ import { EventsHistoryModule } from './components/EventsHistoryModule';
 import { FamilyImage } from './components/FamilyImage';
 import { GlobalSearchSelection, HeaderGlobalSearch } from './components/HeaderGlobalSearch';
 import { MembersModule } from './components/MembersModule';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { OurFamilyView } from './components/OurFamilyView';
 import { ProfileModule } from './components/ProfileModule';
 import { PublicHomePage } from './components/PublicHomePage';
@@ -54,8 +55,6 @@ import {
   auth,
   BOOTSTRAPPED_ADMIN_EMAIL,
   db,
-  handleFirestoreError,
-  OperationType,
 } from './lib/firebase';
 import { getLineageBadgeClasses, getLineageShortLabel } from './lib/lineage';
 import { cloneFileToMemory, uploadFamilyImage } from './lib/mediaUpload';
@@ -69,6 +68,7 @@ import {
 } from './lib/usernameIndex';
 import {
   Contribution,
+  DeathReport,
   Expense,
   FAMILY_ID,
   FamilyCommunication,
@@ -79,9 +79,12 @@ import {
   FamilyMember,
   FamilySettings,
   FileDownloadRequest,
+  KinshipAssertion,
   MAX_IMAGE_UPLOAD_BYTES,
   MemberDirectoryEntry,
+  MemberUploadedDocument,
   NavSection,
+  PasswordSupportRequest,
   PublicEvent,
   PublicHighlight,
   SocialPost,
@@ -144,10 +147,35 @@ function readPendingRegistrationDraft(userEmail: string): PendingRegistrationPay
   }
 }
 
+const CACHED_ACCOUNT_PREFIX = 'nkanga_cached_account_v1:';
+
+function cacheUserAccount(account: UserAccount | null) {
+  if (!account?.uid) return;
+  try {
+    const safeCopy = { ...account };
+    delete safeCopy.createdAt;
+    delete safeCopy.updatedAt;
+    localStorage.setItem(`${CACHED_ACCOUNT_PREFIX}${account.uid}`, JSON.stringify(safeCopy));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function readCachedUserAccount(uid: string): UserAccount | null {
+  try {
+    const raw = localStorage.getItem(`${CACHED_ACCOUNT_PREFIX}${uid}`);
+    if (!raw) return null;
+    return JSON.parse(raw) as UserAccount;
+  } catch {
+    return null;
+  }
+}
+
 function FamilyPlatformApp() {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userAccount, setUserAccount] = useState<UserAccount | null>(null);
+  const [bootProfileError, setBootProfileError] = useState<string | null>(null);
 
   // Public landing vs Auth screen toggle (auth only opens when clicking Entrar / Cadastrar-se)
   const [showAuthScreen, setShowAuthScreen] = useState(false);
@@ -176,8 +204,12 @@ function FamilyPlatformApp() {
   const [enterprises, setEnterprises] = useState<FamilyEnterprise[]>([]);
   const [events, setEvents] = useState<FamilyEvent[]>([]);
   const [documents, setDocuments] = useState<FamilyDocument[]>([]);
+  const [memberDocuments, setMemberDocuments] = useState<MemberUploadedDocument[]>([]);
+  const [kinshipAssertions, setKinshipAssertions] = useState<KinshipAssertion[]>([]);
   const [communications, setCommunications] = useState<FamilyCommunication[]>([]);
   const [fileRequests, setFileRequests] = useState<FileDownloadRequest[]>([]);
+  const [deathReports, setDeathReports] = useState<DeathReport[]>([]);
+  const [passwordRequests, setPasswordRequests] = useState<PasswordSupportRequest[]>([]);
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
 
   // 1. Public Landing Subscriptions (only real approved data)
@@ -251,6 +283,7 @@ function FamilyPlatformApp() {
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
+      setBootProfileError(null);
       if (!user) {
         setUserAccount(null);
         setShowAuthScreen(false);
@@ -264,12 +297,20 @@ function FamilyPlatformApp() {
         return;
       }
 
+      const cached = readCachedUserAccount(user.uid);
+      if (cached) {
+        setUserAccount(cached);
+        setAuthReady(true);
+      }
+
       try {
         const userRef = doc(db, 'users', user.uid);
         const snap = await getDoc(userRef);
 
         if (snap.exists()) {
-          setUserAccount(snap.data() as UserAccount);
+          const fresh = snap.data() as UserAccount;
+          cacheUserAccount(fresh);
+          setUserAccount(fresh);
         } else {
           const safeEmail = (user.email || 'membro@nkanga.ao').slice(0, 160);
           const draft = readPendingRegistrationDraft(safeEmail);
@@ -483,11 +524,25 @@ function FamilyPlatformApp() {
             username: chosenUsername,
           }).catch(() => undefined);
 
+          cacheUserAccount(
+            !initSnap.exists()
+              ? (await getDoc(userRef)).data() as UserAccount
+              : null
+          );
           localStorage.removeItem(PENDING_REG_STORAGE_KEY);
           sessionStorage.removeItem(PENDING_PHOTO_STORAGE_KEY);
         }
       } catch (error) {
-        handleFirestoreError(error, OperationType.GET, `users/${user.uid}`);
+        const fallback = readCachedUserAccount(user.uid);
+        if (fallback) {
+          setUserAccount(fallback);
+        } else {
+          setBootProfileError(
+            error instanceof Error
+              ? 'Não foi possível carregar o seu perfil familiar (verifique a ligação à internet).'
+              : 'Erro ao carregar o perfil familiar.'
+          );
+        }
       } finally {
         setAuthReady(true);
       }
@@ -503,11 +558,14 @@ function FamilyPlatformApp() {
       doc(db, 'users', firebaseUser.uid),
       (snap) => {
         if (snap.exists()) {
-          setUserAccount(snap.data() as UserAccount);
+          const next = snap.data() as UserAccount;
+          cacheUserAccount(next);
+          setUserAccount(next);
+          setBootProfileError(null);
         }
       },
       () => {
-        // Ignore transient read errors during bootstrap commit
+        // Ignore transient read errors during offline or bootstrap commit
       }
     );
     return unsub;
@@ -599,7 +657,7 @@ function FamilyPlatformApp() {
       (snap) => {
         setDirectory(snap.docs.map((d) => d.data() as MemberDirectoryEntry));
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'memberDirectory')
+      (err) => console.warn('memberDirectory snapshot warning:', err.message)
     );
 
     const qPosts = query(
@@ -614,7 +672,7 @@ function FamilyPlatformApp() {
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SocialPost, 'id'>) }))
         );
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'posts')
+      (err) => console.warn('posts snapshot warning:', err.message)
     );
 
     const qEvents = query(
@@ -629,7 +687,7 @@ function FamilyPlatformApp() {
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyEvent, 'id'>) }))
         );
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'events')
+      (err) => console.warn('events snapshot warning:', err.message)
     );
 
     const qComms = query(
@@ -647,17 +705,45 @@ function FamilyPlatformApp() {
           }))
         );
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'communications')
+      (err) => console.warn('communications snapshot warning:', err.message)
     );
 
-    // Core Family Members Only: civil registry, finances, official docs, protected file requests
+    // Core Family Members Only: civil registry, finances, official docs, protected file requests, death reports, kinship assertions
     let unsubMembers: (() => void) | undefined;
     let unsubContribs: (() => void) | undefined;
     let unsubExpenses: (() => void) | undefined;
     let unsubLoans: (() => void) | undefined;
     let unsubEnts: (() => void) | undefined;
     let unsubDocs: (() => void) | undefined;
+    let unsubMemberDocs: (() => void) | undefined;
+    let unsubKinships: (() => void) | undefined;
     let unsubFileReqs: (() => void) | undefined;
+    let unsubDeathReports: (() => void) | undefined;
+
+    const qMemberDocs = isCoreFamilyMember
+      ? query(
+          collection(db, 'memberDocuments'),
+          where('familyId', '==', FAMILY_ID),
+          limit(200)
+        )
+      : query(
+          collection(db, 'memberDocuments'),
+          where('familyId', '==', FAMILY_ID),
+          where('uploadedByUid', '==', activeUid),
+          limit(80)
+        );
+    unsubMemberDocs = onSnapshot(
+      qMemberDocs,
+      (snap) => {
+        setMemberDocuments(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<MemberUploadedDocument, 'id'>),
+          }))
+        );
+      },
+      (err) => console.warn('memberDocuments snapshot warning:', err.message)
+    );
 
     if (isCoreFamilyMember) {
       unsubMembers = onSnapshot(
@@ -667,7 +753,7 @@ function FamilyPlatformApp() {
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyMember, 'id'>) }))
           );
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'members')
+        (err) => console.warn('members snapshot warning:', err.message)
       );
 
       unsubContribs = onSnapshot(
@@ -681,7 +767,7 @@ function FamilyPlatformApp() {
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Contribution, 'id'>) }))
           );
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'contributions')
+        (err) => console.warn('contributions snapshot warning:', err.message)
       );
 
       unsubExpenses = onSnapshot(
@@ -691,7 +777,7 @@ function FamilyPlatformApp() {
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Expense, 'id'>) }))
           );
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'expenses')
+        (err) => console.warn('expenses snapshot warning:', err.message)
       );
 
       unsubLoans = onSnapshot(
@@ -701,7 +787,7 @@ function FamilyPlatformApp() {
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyLoan, 'id'>) }))
           );
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'loans')
+        (err) => console.warn('loans snapshot warning:', err.message)
       );
 
       unsubEnts = onSnapshot(
@@ -714,7 +800,7 @@ function FamilyPlatformApp() {
             }))
           );
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'enterprises')
+        (err) => console.warn('enterprises snapshot warning:', err.message)
       );
 
       unsubDocs = onSnapshot(
@@ -724,7 +810,7 @@ function FamilyPlatformApp() {
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyDocument, 'id'>) }))
           );
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'documents')
+        (err) => console.warn('documents snapshot warning:', err.message)
       );
 
       const qFileReqs =
@@ -753,15 +839,81 @@ function FamilyPlatformApp() {
         },
         () => setFileRequests([])
       );
+
+      unsubDeathReports = onSnapshot(
+        query(collection(db, 'deathReports'), where('familyId', '==', FAMILY_ID), limit(80)),
+        (snap) => {
+          setDeathReports(
+            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<DeathReport, 'id'>) }))
+          );
+        },
+        () => setDeathReports([])
+      );
+
+      unsubKinships = onSnapshot(
+        query(collection(db, 'kinshipAssertions'), where('familyId', '==', FAMILY_ID), limit(250)),
+        (snap) => {
+          setKinshipAssertions(
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<KinshipAssertion, 'id'>),
+            }))
+          );
+        },
+        () => setKinshipAssertions([])
+      );
     } else {
       setMembers([]);
       setContributions([]);
       setExpenses([]);
-      setLoans([]);
       setEnterprises([]);
       setDocuments([]);
       setFileRequests([]);
+      setDeathReports([]);
+      setKinshipAssertions([]);
+
+      // Debtors outside core lineage can view their own debts & accumulated interest
+      unsubLoans = onSnapshot(
+        query(
+          collection(db, 'loans'),
+          where('familyId', '==', FAMILY_ID),
+          where('debtorUid', '==', activeUid),
+          limit(50)
+        ),
+        (snap) => {
+          setLoans(
+            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyLoan, 'id'>) }))
+          );
+        },
+        () => setLoans([])
+      );
     }
+
+    const qPasswordReqs =
+      activeRole === 'super_admin'
+        ? query(
+            collection(db, 'passwordSupportRequests'),
+            where('familyId', '==', FAMILY_ID),
+            limit(60)
+          )
+        : query(
+            collection(db, 'passwordSupportRequests'),
+            where('familyId', '==', FAMILY_ID),
+            where('requesterUid', '==', activeUid),
+            limit(20)
+          );
+    const unsubPasswordReqs = onSnapshot(
+      qPasswordReqs,
+      (snap) => {
+        setPasswordRequests(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<PasswordSupportRequest, 'id'>),
+          }))
+        );
+      },
+      () => setPasswordRequests([])
+    );
 
     let unsubPending: (() => void) | undefined;
     if (activeRole === 'super_admin' || activeRole === 'elder') {
@@ -790,7 +942,11 @@ function FamilyPlatformApp() {
       if (unsubLoans) unsubLoans();
       if (unsubEnts) unsubEnts();
       if (unsubDocs) unsubDocs();
+      if (unsubMemberDocs) unsubMemberDocs();
+      if (unsubKinships) unsubKinships();
       if (unsubFileReqs) unsubFileReqs();
+      if (unsubDeathReports) unsubDeathReports();
+      unsubPasswordReqs();
       if (unsubPending) unsubPending();
     };
   }, [authReady, activeUid, activeRole, isCoreFamilyMember]);
@@ -798,11 +954,16 @@ function FamilyPlatformApp() {
   const handleRefreshAccountStatus = async () => {
     if (!firebaseUser) return;
     setCheckingStatus(true);
+    setBootProfileError(null);
     try {
       const snap = await getDoc(doc(db, 'users', firebaseUser.uid));
       if (snap.exists()) {
-        setUserAccount(snap.data() as UserAccount);
+        const fresh = snap.data() as UserAccount;
+        cacheUserAccount(fresh);
+        setUserAccount(fresh);
       }
+    } catch {
+      setBootProfileError('Ainda sem ligação ao servidor. Tente novamente quando houver internet.');
     } finally {
       setCheckingStatus(false);
     }
@@ -865,46 +1026,78 @@ function FamilyPlatformApp() {
   if (!firebaseUser) {
     if (showAuthScreen) {
       return (
-        <AuthScreen
-          initialMode={authMode}
-          onBackToHome={() => setShowAuthScreen(false)}
-        />
+        <>
+          <AuthScreen
+            initialMode={authMode}
+            logoImageUrl={settings.logoImageUrl}
+            onBackToHome={() => setShowAuthScreen(false)}
+          />
+          <OfflineIndicator />
+        </>
       );
     }
     return (
-      <PublicHomePage
-        settings={settings}
-        highlights={publicHighlights}
-        events={publicEvents}
-        onOpenAuth={(mode) => {
-          setAuthMode(mode);
-          setShowAuthScreen(true);
-        }}
-      />
+      <>
+        <PublicHomePage
+          settings={settings}
+          highlights={publicHighlights}
+          events={publicEvents}
+          onOpenAuth={(mode) => {
+            setAuthMode(mode);
+            setShowAuthScreen(true);
+          }}
+        />
+        <OfflineIndicator />
+      </>
     );
   }
 
   if (!firebaseUser.emailVerified) {
     return (
-      <AuthScreen
-        pendingVerificationEmail={firebaseUser.email}
-        onBackToHome={() => void handleBackToPublicHome()}
-        onResendVerification={async () => {
-          await sendEmailVerification(firebaseUser);
-        }}
-        onSignOutPending={async () => {
-          await handleBackToPublicHome();
-        }}
-      />
+      <>
+        <AuthScreen
+          logoImageUrl={settings.logoImageUrl}
+          pendingVerificationEmail={firebaseUser.email}
+          onBackToHome={() => void handleBackToPublicHome()}
+          onResendVerification={async () => {
+            await sendEmailVerification(firebaseUser);
+          }}
+          onSignOutPending={async () => {
+            await handleBackToPublicHome();
+          }}
+        />
+        <OfflineIndicator />
+      </>
     );
   }
 
   if (!userAccount) {
     return (
-      <div className="min-h-screen bg-[#F2F6FC] flex items-center justify-center">
-        <p className="text-sm font-medium text-[#0A2E6E]">
-          A carregar perfil familiar...
-        </p>
+      <div className="min-h-screen bg-[#F2F6FC] flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white border border-[#DCE6F5] rounded-2xl p-6 text-center space-y-4 shadow-sm">
+          <p className="text-sm font-semibold text-[#0A2E6E]">
+            {bootProfileError || 'A carregar perfil familiar...'}
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              disabled={checkingStatus}
+              onClick={() => void handleRefreshAccountStatus()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingStatus ? 'animate-spin' : ''}`} />
+              <span>Tentar Novamente</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleBackToPublicHome()}
+              className="px-4 py-2 rounded-lg border border-slate-300 text-slate-700 text-xs font-semibold hover:bg-slate-50"
+            >
+              Voltar à Página Principal
+            </button>
+          </div>
+        </div>
+        <OfflineIndicator />
       </div>
     );
   }
@@ -1058,7 +1251,9 @@ function FamilyPlatformApp() {
         onCloseMobile={() => setMobileMenuOpen(false)}
         familyName={settings.familyName}
         village={settings.village}
+        logoImageUrl={settings.logoImageUrl}
         isCoreFamilyMember={isCoreFamilyMember}
+        hasPersonalDebts={loans.length > 0}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
@@ -1104,6 +1299,8 @@ function FamilyPlatformApp() {
               posts={posts}
               events={events}
               documents={documents}
+              memberDocuments={memberDocuments}
+              kinshipAssertions={kinshipAssertions}
               communications={communications}
               isCoreFamilyMember={isCoreFamilyMember}
               onSelectResult={handleGlobalSearchSelect}
@@ -1130,11 +1327,13 @@ function FamilyPlatformApp() {
             {isCoreFamilyMember && (
               <button
                 type="button"
-                onClick={() =>
-                  canDownloadProtectedFiles
-                    ? generateMembersPDF(members, 'Todos os Membros', settings)
-                    : setActiveSection('documentos')
-                }
+                onClick={() => {
+                  if (canDownloadProtectedFiles) {
+                    void generateMembersPDF(members, 'Todos os Membros', settings);
+                  } else {
+                    setActiveSection('documentos');
+                  }
+                }}
                 className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
                   canDownloadProtectedFiles
                     ? 'bg-[#155EEF] text-white hover:bg-[#0A2E6E]'
@@ -1165,11 +1364,18 @@ function FamilyPlatformApp() {
               expenses={expenses}
               enterprises={enterprises}
               events={events}
+              posts={posts}
+              directory={directory}
+              currentUser={userAccount}
               canEditSettings={isPrivilegedManager}
               isCoreFamilyMember={isCoreFamilyMember}
               pendingApprovalsCount={pendingApprovalsCount}
               pendingFileRequestsCount={pendingFileRequestsCount}
               onNavigate={setActiveSection}
+              onOpenPost={(postId) => {
+                setJumpPostId(postId);
+                setActiveSection('redesocial');
+              }}
             />
           )}
 
@@ -1177,7 +1383,12 @@ function FamilyPlatformApp() {
             <ProfileModule
               currentUser={userAccount}
               settings={settings}
-              onProfileUpdated={(updated) => setUserAccount(updated)}
+              members={members}
+              passwordRequests={passwordRequests}
+              onProfileUpdated={(updated) => {
+                cacheUserAccount(updated);
+                setUserAccount(updated);
+              }}
             />
           )}
 
@@ -1196,8 +1407,12 @@ function FamilyPlatformApp() {
                 directory={directory}
                 posts={posts}
                 events={events}
+                deathReports={deathReports}
+                memberDocuments={memberDocuments}
+                kinshipAssertions={kinshipAssertions}
                 settings={settings}
                 currentUid={userAccount.uid}
+                currentUser={userAccount}
                 userRole={userAccount.role}
                 canDownloadProtectedFiles={canDownloadProtectedFiles}
                 onRequestFileAccess={() => setActiveSection('documentos')}
@@ -1233,6 +1448,7 @@ function FamilyPlatformApp() {
           {activeSection === 'caixa' && (
             <TreasuryModule
               members={members}
+              directory={directory}
               contributions={contributions}
               expenses={expenses}
               loans={loans}
@@ -1256,6 +1472,8 @@ function FamilyPlatformApp() {
               directory={directory}
               contributions={contributions}
               expenses={expenses}
+              memberDocuments={memberDocuments}
+              kinshipAssertions={kinshipAssertions}
               authorName={userAccount.displayName}
               settings={settings}
               currentUid={userAccount.uid}
@@ -1275,6 +1493,8 @@ function FamilyPlatformApp() {
               enterprises={enterprises}
               events={events}
               documents={documents}
+              memberDocuments={memberDocuments}
+              kinshipAssertions={kinshipAssertions}
               posts={posts}
               settings={settings}
               currentUser={userAccount}
@@ -1299,11 +1519,13 @@ function FamilyPlatformApp() {
               settings={settings}
               currentUserAccount={userAccount}
               fileRequests={fileRequests}
-              membersCount={members.length}
+              members={members}
+              passwordRequests={passwordRequests}
             />
           )}
         </main>
       </div>
+      <OfflineIndicator />
     </div>
   );
 }

@@ -140,6 +140,78 @@ export function getLineageShortLabel(lineage?: LineageType, profileCategory?: Pr
   return 'Família Ne Nkanga';
 }
 
+export function getMemberSpouseIds(member: FamilyMember): string[] {
+  const set = new Set<string>();
+  if (member.spouseId) set.add(member.spouseId);
+  if (Array.isArray(member.spouseIds)) {
+    for (const id of member.spouseIds) {
+      if (id) set.add(id);
+    }
+  }
+  return Array.from(set);
+}
+
+export function getMemberSpouses(
+  member: FamilyMember,
+  allMembers: FamilyMember[]
+): { linkedSpouses: FamilyMember[]; externalSpouseNames: string[] } {
+  const byId = new Map(allMembers.map((m) => [m.id, m]));
+  const ids = getMemberSpouseIds(member);
+  const linkedSpouses: FamilyMember[] = [];
+  const linkedNamesLower = new Set<string>();
+  for (const id of ids) {
+    const sp = byId.get(id);
+    if (sp) {
+      linkedSpouses.push(sp);
+      linkedNamesLower.add(sp.fullName.trim().toLowerCase());
+    }
+  }
+  // Also include reverse spouses where someone else lists this member as spouseId/spouseIds
+  for (const candidate of allMembers) {
+    if (candidate.id === member.id) continue;
+    const candidateSpouseIds = getMemberSpouseIds(candidate);
+    if (candidateSpouseIds.includes(member.id) && !ids.includes(candidate.id)) {
+      linkedSpouses.push(candidate);
+      linkedNamesLower.add(candidate.fullName.trim().toLowerCase());
+    }
+  }
+
+  const externalSpouseNames = (member.spouseNames || []).filter(
+    (name) => name.trim() && !linkedNamesLower.has(name.trim().toLowerCase())
+  );
+
+  return { linkedSpouses, externalSpouseNames };
+}
+
+export const KINSHIP_DEGREE_PRESETS: Array<{ label: string; inverse: string }> = [
+  { label: 'Pai', inverse: 'Filho(a)' },
+  { label: 'Mãe', inverse: 'Filho(a)' },
+  { label: 'Filho(a)', inverse: 'Pai / Mãe' },
+  { label: 'Cônjuge (Esposo/Esposa)', inverse: 'Cônjuge (Esposo/Esposa)' },
+  { label: 'Irmão / Irmã', inverse: 'Irmão / Irmã' },
+  { label: 'Meio-Irmão / Meia-Irmã (mesmo Pai)', inverse: 'Meio-Irmão / Meia-Irmã (mesmo Pai)' },
+  { label: 'Meio-Irmão / Meia-Irmã (mesma Mãe)', inverse: 'Meio-Irmão / Meia-Irmã (mesma Mãe)' },
+  { label: 'Avô / Avó', inverse: 'Neto(a)' },
+  { label: 'Neto(a)', inverse: 'Avô / Avó' },
+  { label: 'Bisavô / Bisavó', inverse: 'Bisneto(a)' },
+  { label: 'Tio / Tia Materna', inverse: 'Sobrinho(a)' },
+  { label: 'Tio / Tia Paterna', inverse: 'Sobrinho(a)' },
+  { label: 'Sobrinho(a)', inverse: 'Tio / Tia' },
+  { label: 'Primo(a) 1º Grau', inverse: 'Primo(a) 1º Grau' },
+  { label: 'Sogro / Sogra', inverse: 'Genro / Nora' },
+  { label: 'Genro / Nora', inverse: 'Sogro / Sogra' },
+  { label: 'Cunhado / Cunhada', inverse: 'Cunhado / Cunhada' },
+  { label: 'Padrinho / Madrinha', inverse: 'Afilhado(a)' },
+  { label: 'Mais Velho / Guardião da Linhagem', inverse: 'Descendente / Protegido(a)' },
+];
+
+export function getInverseKinshipLabel(label: string): string {
+  const found = KINSHIP_DEGREE_PRESETS.find(
+    (item) => item.label.toLowerCase() === label.trim().toLowerCase()
+  );
+  return found ? found.inverse : 'Familiar Identificado';
+}
+
 // ----------------------------------------------------------------------
 // Kinship Relation & Degree of Kinship Engine (Graph BFS)
 // ----------------------------------------------------------------------
@@ -153,14 +225,18 @@ export interface KinshipRelationResult {
 
 type EdgeStep = 'F' | 'M' | 'C' | 'S';
 
-function describeEdgePath(steps: EdgeStep[], targetGender: 'M' | 'F'): {
+function describeEdgePath(
+  steps: EdgeStep[],
+  sourceMember: FamilyMember,
+  targetMember: FamilyMember
+): {
   relationLabel: string;
   degreeLabel: string;
   degreeOrder: number;
   isAffinity: boolean;
 } {
   const code = steps.join('');
-  const isMale = targetGender === 'M';
+  const isMale = targetMember.gender === 'M';
 
   // Direct Blood Line & Collaterals
   if (code === 'F') return { relationLabel: 'Pai', degreeLabel: '1º Grau (Linha Reta)', degreeOrder: 1, isAffinity: false };
@@ -171,7 +247,33 @@ function describeEdgePath(steps: EdgeStep[], targetGender: 'M' | 'F'): {
   if (code === 'FM' || code === 'MM') return { relationLabel: 'Avó', degreeLabel: '2º Grau (Linha Reta)', degreeOrder: 2, isAffinity: false };
   if (code === 'CC') return { relationLabel: isMale ? 'Neto' : 'Neta', degreeLabel: '2º Grau (Linha Reta)', degreeOrder: 2, isAffinity: false };
 
-  if (code === 'FC' || code === 'MC') return { relationLabel: isMale ? 'Irmão' : 'Irmã', degreeLabel: '2º Grau (Colateral)', degreeOrder: 2, isAffinity: false };
+  if (code === 'FC') {
+    const srcMother = sourceMember.motherId || sourceMember.motherName?.trim().toLowerCase();
+    const tgtMother = targetMember.motherId || targetMember.motherName?.trim().toLowerCase();
+    if (srcMother && tgtMother && srcMother !== tgtMother) {
+      return {
+        relationLabel: isMale ? 'Meio-Irmão (mesmo Pai)' : 'Meia-Irmã (mesmo Pai)',
+        degreeLabel: '2º Grau (Colateral · Mães diferentes)',
+        degreeOrder: 2,
+        isAffinity: false,
+      };
+    }
+    return { relationLabel: isMale ? 'Irmão' : 'Irmã', degreeLabel: '2º Grau (Colateral)', degreeOrder: 2, isAffinity: false };
+  }
+
+  if (code === 'MC') {
+    const srcFather = sourceMember.fatherId || sourceMember.fatherName?.trim().toLowerCase();
+    const tgtFather = targetMember.fatherId || targetMember.fatherName?.trim().toLowerCase();
+    if (srcFather && tgtFather && srcFather !== tgtFather) {
+      return {
+        relationLabel: isMale ? 'Meio-Irmão (mesma Mãe)' : 'Meia-Irmã (mesma Mãe)',
+        degreeLabel: '2º Grau (Colateral · Pais diferentes)',
+        degreeOrder: 2,
+        isAffinity: false,
+      };
+    }
+    return { relationLabel: isMale ? 'Irmão' : 'Irmã', degreeLabel: '2º Grau (Colateral)', degreeOrder: 2, isAffinity: false };
+  }
 
   if (
     code === 'FFF' || code === 'FFM' || code === 'FMF' || code === 'FMM' ||
@@ -279,12 +381,17 @@ export function getKinshipRelationsForMember(
   maxHops = 4
 ): KinshipRelationResult[] {
   const byId = new Map(members.map((m) => [m.id, m]));
-  if (!byId.has(sourceId)) return [];
+  const sourceMember = byId.get(sourceId);
+  if (!sourceMember) return [];
 
-  // Precompute bidirectional adjacency safely
+  // Precompute bidirectional adjacency safely (including multi-spouses)
   const adj = new Map<string, { targetId: string; step: EdgeStep }[]>();
+  const edgeKeys = new Set<string>();
   const addEdge = (from: string, to: string, step: EdgeStep) => {
     if (!from || !to || from === to || !byId.has(to)) return;
+    const key = `${from}:${to}:${step}`;
+    if (edgeKeys.has(key)) return;
+    edgeKeys.add(key);
     const list = adj.get(from) || [];
     list.push({ targetId: to, step });
     adj.set(from, list);
@@ -299,9 +406,9 @@ export function getKinshipRelationsForMember(
       addEdge(m.id, m.motherId, 'M');
       addEdge(m.motherId, m.id, 'C');
     }
-    if (m.spouseId) {
-      addEdge(m.id, m.spouseId, 'S');
-      addEdge(m.spouseId, m.id, 'S');
+    for (const spId of getMemberSpouseIds(m)) {
+      addEdge(m.id, spId, 'S');
+      addEdge(spId, m.id, 'S');
     }
   }
 
@@ -321,7 +428,7 @@ export function getKinshipRelationsForMember(
 
       const targetMember = byId.get(edge.targetId);
       if (targetMember) {
-        const desc = describeEdgePath(nextPath, targetMember.gender);
+        const desc = describeEdgePath(nextPath, sourceMember, targetMember);
         results.push({
           targetMember,
           ...desc,
@@ -348,4 +455,5 @@ export function computeKinshipRelation(
   const all = getKinshipRelationsForMember(sourceId, members, 5);
   return all.find((r) => r.targetMember.id === targetId) || null;
 }
+
 

@@ -11,19 +11,24 @@ import {
 } from 'firebase/firestore';
 import {
   Award,
+  BookOpen,
   CheckCircle2,
   Clock,
   Download,
+  ExternalLink,
   FileText,
   Lock,
   Plus,
   ShieldCheck,
   Trash2,
   Unlock,
+  Upload,
   XCircle,
 } from 'lucide-react';
-import { sanitizeField } from '../lib/antiDuplication';
+import { normalizeText, sanitizeField } from '../lib/antiDuplication';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { openOrDownloadFamilyMedia } from '../lib/mediaResolver';
+import { cloneFileToMemory, uploadFamilyDocument } from '../lib/mediaUpload';
 import {
   generateHistoryEventsPDF,
   generateMemberLineagePDF,
@@ -42,9 +47,15 @@ import {
   FamilyLoan,
   FamilyMember,
   FamilySettings,
+  FIELD_LIMITS,
   FileDownloadReason,
   FileDownloadRequest,
   FileDownloadScope,
+  KinshipAssertion,
+  MAX_IMAGE_UPLOAD_BYTES,
+  MemberDocumentCategory,
+  MemberDocumentScope,
+  MemberUploadedDocument,
   SocialPost,
   UserAccount,
 } from '../types/family';
@@ -57,6 +68,8 @@ interface DocumentsModuleProps {
   enterprises: FamilyEnterprise[];
   events: FamilyEvent[];
   documents: FamilyDocument[];
+  memberDocuments?: MemberUploadedDocument[];
+  kinshipAssertions?: KinshipAssertion[];
   posts: SocialPost[];
   settings: FamilySettings;
   currentUser: UserAccount;
@@ -74,6 +87,8 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
   enterprises,
   events,
   documents,
+  memberDocuments = [],
+  kinshipAssertions = [],
   posts,
   settings,
   currentUser,
@@ -90,6 +105,25 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
   const [issueDate, setIssueDate] = useState(new Date().toISOString().slice(0, 10));
   const [summary, setSummary] = useState('');
   const [saving, setSaving] = useState(false);
+
+  // Member/Personal Upload Form (Images or PDF up to 15 MB)
+  const [showMemberDocForm, setShowMemberDocForm] = useState(false);
+  const [mDocTitle, setMDocTitle] = useState('');
+  const [mDocCategory, setMDocCategory] = useState<MemberDocumentCategory>('Biografia');
+  const [mDocScope, setMDocScope] = useState<MemberDocumentScope>(
+    isCoreFamilyMember ? 'self' : 'self'
+  );
+  const [mDocTargetMemberId, setMDocTargetMemberId] = useState(
+    currentUser.linkedMemberId || members[0]?.id || ''
+  );
+  const [mDocDate, setMDocDate] = useState(new Date().toISOString().slice(0, 10));
+  const [mDocSummary, setMDocSummary] = useState('');
+  const [mDocFile, setMDocFile] = useState<File | null>(null);
+  const [uploadingMemberDoc, setUploadingMemberDoc] = useState(false);
+  const [mDocError, setMDocError] = useState<string | null>(null);
+  const [mDocFeedback, setMDocFeedback] = useState<string | null>(null);
+  const [mDocFilter, setMDocFilter] = useState<'all' | 'family' | 'member'>('all');
+  const [bioSearch, setBioSearch] = useState('');
 
   // Protected File Download Request Form
   const [showRequestForm, setShowRequestForm] = useState(false);
@@ -185,7 +219,7 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
     }
   };
 
-  const guardedDownload = (fn: () => void) => {
+  const guardedDownload = (fn: () => void | Promise<void>) => {
     if (!isCoreFamilyMember) return;
     if (!canDownloadProtectedFiles) {
       setShowRequestForm(true);
@@ -194,7 +228,7 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
       );
       return;
     }
-    fn();
+    void Promise.resolve(fn()).catch(() => undefined);
   };
 
   const handleCreateDocument = async (e: React.FormEvent) => {
@@ -245,19 +279,442 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
     }
   };
 
+  const handleUploadMemberDoc = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMDocError(null);
+    setMDocFeedback(null);
+
+    const cleanTitle = sanitizeField(mDocTitle, FIELD_LIMITS.title);
+    if (cleanTitle.length < 2) {
+      setMDocError('Indique um título com pelo menos 2 caracteres.');
+      return;
+    }
+    if (!mDocFile) {
+      setMDocError('Selecione um ficheiro de imagem ou PDF (até 15 MB).');
+      return;
+    }
+    if (!mDocDate || mDocDate.length < 4) {
+      setMDocError('Indique a data do documento.');
+      return;
+    }
+
+    const effectiveScope: MemberDocumentScope = isCoreFamilyMember ? mDocScope : 'self';
+    const linkedSelfMember = currentUser.linkedMemberId
+      ? members.find((m) => m.id === currentUser.linkedMemberId)
+      : undefined;
+    const chosenTarget =
+      effectiveScope === 'member'
+        ? members.find((m) => m.id === mDocTargetMemberId)
+        : effectiveScope === 'self'
+        ? linkedSelfMember
+        : undefined;
+
+    if (effectiveScope === 'member' && !chosenTarget) {
+      setMDocError('Selecione o membro a quem pertence este documento.');
+      return;
+    }
+
+    setUploadingMemberDoc(true);
+    try {
+      const uploaded = await uploadFamilyDocument(mDocFile, { isPublic: false });
+      const docId = `mdoc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const now = serverTimestamp();
+      const cleanSummary = sanitizeField(mDocSummary, FIELD_LIMITS.summary);
+
+      await setDoc(doc(db, 'memberDocuments', docId), {
+        familyId: FAMILY_ID,
+        title: cleanTitle,
+        category: mDocCategory,
+        fileType: uploaded.fileType,
+        mimeType: uploaded.mimeType,
+        fileUrl: uploaded.url,
+        fileSizeBytes: uploaded.sizeBytes,
+        scope: effectiveScope,
+        ...(chosenTarget
+          ? {
+              targetMemberId: chosenTarget.id,
+              targetMemberName: chosenTarget.fullName,
+            }
+          : effectiveScope === 'self'
+          ? { targetMemberName: currentUser.displayName }
+          : {}),
+        docDate: mDocDate.slice(0, 20),
+        ...(cleanSummary ? { summary: cleanSummary } : {}),
+        approvedForOfficialDoc: effectiveScope === 'family' && isElderOrAdmin,
+        uploadedByUid: currentUser.uid,
+        uploadedByName: sanitizeField(currentUser.displayName, 120),
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      setMDocTitle('');
+      setMDocSummary('');
+      setMDocFile(null);
+      setShowMemberDocForm(false);
+      setMDocFeedback(
+        effectiveScope === 'family'
+          ? 'Documento carregado e integrado no arquivo documental da família.'
+          : 'Documento carregado e associado ao histórico pessoal correspondente.'
+      );
+    } catch (error) {
+      setMDocError(
+        error instanceof Error
+          ? error.message
+          : 'Não foi possível carregar o documento. Tente novamente.'
+      );
+    } finally {
+      setUploadingMemberDoc(false);
+    }
+  };
+
+  const handleToggleMemberDocOfficial = async (d: MemberUploadedDocument) => {
+    if (!isElderOrAdmin) return;
+    try {
+      await updateDoc(doc(db, 'memberDocuments', d.id), {
+        approvedForOfficialDoc: !d.approvedForOfficialDoc,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `memberDocuments/${d.id}`);
+    }
+  };
+
+  const handleDeleteMemberDoc = async (d: MemberUploadedDocument) => {
+    if (!isElderOrAdmin && d.uploadedByUid !== currentUser.uid) return;
+    try {
+      await deleteDoc(doc(db, 'memberDocuments', d.id));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `memberDocuments/${d.id}`);
+    }
+  };
+
+  const handleOpenOrDownloadMemberDoc = async (
+    d: MemberUploadedDocument,
+    mode: 'open' | 'download'
+  ) => {
+    setMDocError(null);
+    try {
+      const ext = d.fileType === 'pdf' ? 'pdf' : 'jpg';
+      const safeName = `${d.title.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 50) || 'documento'}.${ext}`;
+      await openOrDownloadFamilyMedia(d.fileUrl, safeName, mode);
+    } catch (err) {
+      setMDocError(
+        err instanceof Error ? err.message : 'Não foi possível abrir o documento selecionado.'
+      );
+    }
+  };
+
   const chosenMember = members.find((m) => m.id === selectedMemberId) || members[0];
   const pendingRequests = fileRequests.filter((r) => r.status === 'pending');
 
+  const sortedMemberDocs = [...memberDocuments].sort((a, b) =>
+    a.docDate.localeCompare(b.docDate)
+  );
+  const filteredMemberDocs = sortedMemberDocs.filter((d) => {
+    if (mDocFilter === 'family') return d.scope === 'family';
+    if (mDocFilter === 'member') return d.scope === 'self' || d.scope === 'member';
+    return true;
+  });
+
+  const bioMembers = members
+    .filter(
+      (m) =>
+        Boolean(m.biography?.trim()) ||
+        Boolean(m.autobiography?.trim()) ||
+        (m.customFields && m.customFields.length > 0)
+    )
+    .filter((m) => {
+      const q = normalizeText(bioSearch);
+      if (!q) return true;
+      return (
+        normalizeText(m.fullName).includes(q) ||
+        normalizeText(m.biography || '').includes(q) ||
+        normalizeText(m.autobiography || '').includes(q)
+      );
+    });
+
+  const renderMemberDocUploadPanel = () => (
+    <form
+      onSubmit={handleUploadMemberDoc}
+      className="bg-white border border-[#DCE6F5] rounded-2xl p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4"
+    >
+      <div className="sm:col-span-2 lg:col-span-3 flex items-center justify-between border-b border-slate-100 pb-3">
+        <div>
+          <h3 className="text-sm font-bold text-[#0A2E6E]">
+            Carregar Documento Pessoal ou Familiar (Imagem ou PDF até 15 MB)
+          </h3>
+          <p className="text-xs text-slate-500 mt-0.5">
+            {isCoreFamilyMember
+              ? 'Documentos sobre si ou outro membro ficam no respetivo histórico; documentos da família ficam no arquivo geral.'
+              : 'Os documentos carregados ficam guardados no seu histórico pessoal da plataforma.'}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowMemberDocForm(false)}
+          className="text-xs font-semibold text-slate-500 hover:text-slate-800"
+        >
+          Fechar
+        </button>
+      </div>
+
+      {mDocError && (
+        <div className="sm:col-span-2 lg:col-span-3 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+          {mDocError}
+        </div>
+      )}
+
+      <div>
+        <label className="block text-xs font-semibold text-slate-700 mb-1">
+          Título do Documento *
+        </label>
+        <input
+          type="text"
+          value={mDocTitle}
+          onChange={(e) => setMDocTitle(e.target.value)}
+          maxLength={FIELD_LIMITS.title}
+          placeholder="Ex: Certidão de Nascimento / Autobiografia"
+          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+          required
+        />
+      </div>
+
+      <div>
+        <label className="block text-xs font-semibold text-slate-700 mb-1">
+          Categoria
+        </label>
+        <select
+          value={mDocCategory}
+          onChange={(e) => setMDocCategory(e.target.value as MemberDocumentCategory)}
+          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+        >
+          <option value="Biografia">Biografia</option>
+          <option value="Autobiografia">Autobiografia</option>
+          <option value="Certidao">Certidão</option>
+          <option value="Identificacao">Identificação</option>
+          <option value="Memoria">Memória</option>
+          <option value="Historia Familiar">História Familiar</option>
+          <option value="Comprovativo">Comprovativo</option>
+          <option value="Outro">Outro</option>
+        </select>
+      </div>
+
+      <div>
+        <label className="block text-xs font-semibold text-slate-700 mb-1">
+          Data do Documento *
+        </label>
+        <input
+          type="date"
+          value={mDocDate}
+          onChange={(e) => setMDocDate(e.target.value)}
+          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+          required
+        />
+      </div>
+
+      {isCoreFamilyMember && (
+        <>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              Destino / Histórico
+            </label>
+            <select
+              value={mDocScope}
+              onChange={(e) => setMDocScope(e.target.value as MemberDocumentScope)}
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="self">Sobre mim (Meu histórico pessoal)</option>
+              <option value="member">Sobre outro membro (incluindo sem conta / em memória)</option>
+              <option value="family">Sobre a Família Ne Nkanga (Arquivo Familiar)</option>
+            </select>
+          </div>
+
+          {mDocScope === 'member' && (
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Membro Destinatário *
+              </label>
+              <select
+                value={mDocTargetMemberId}
+                onChange={(e) => setMDocTargetMemberId(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                required
+              >
+                <option value="">Selecione um membro...</option>
+                {members.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.memberCode} — {m.fullName}
+                    {m.vitalStatus === 'deceased' ? ' (Em Memória)' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </>
+      )}
+
+      <div className="sm:col-span-2 lg:col-span-3">
+        <label className="block text-xs font-semibold text-slate-700 mb-1">
+          Ficheiro (Imagem JPG/PNG/WEBP/GIF ou PDF até 15 MB) *
+        </label>
+        <label className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl border border-dashed border-[#155EEF]/50 bg-[#F2F6FC] text-xs font-semibold text-[#0A2E6E] cursor-pointer hover:bg-blue-50">
+          <Upload className="w-4 h-4 text-[#155EEF]" />
+          <span>
+            {mDocFile
+              ? `${mDocFile.name} (${(mDocFile.size / (1024 * 1024)).toFixed(2)} MB)`
+              : 'Selecionar imagem ou documento PDF'}
+          </span>
+          <input
+            type="file"
+            accept="image/jpeg,image/png,image/webp,image/gif,application/pdf"
+            className="hidden"
+            onChange={async (e) => {
+              setMDocError(null);
+              const raw = e.target.files?.[0];
+              if (!raw) return;
+              if (raw.size > MAX_IMAGE_UPLOAD_BYTES) {
+                setMDocError('O ficheiro excede o limite máximo de 15 MB.');
+                e.target.value = '';
+                return;
+              }
+              try {
+                const buffered = await cloneFileToMemory(raw);
+                setMDocFile(buffered);
+              } catch {
+                setMDocError('Não foi possível ler os dados do ficheiro selecionado.');
+              } finally {
+                e.target.value = '';
+              }
+            }}
+          />
+        </label>
+      </div>
+
+      <div className="sm:col-span-2 lg:col-span-3">
+        <label className="block text-xs font-semibold text-slate-700 mb-1">
+          Descrição / Notas Biográficas (Opcional)
+        </label>
+        <textarea
+          rows={2}
+          value={mDocSummary}
+          onChange={(e) => setMDocSummary(e.target.value)}
+          maxLength={FIELD_LIMITS.summary}
+          placeholder="Contexto histórico, data exata ou observações..."
+          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+        />
+      </div>
+
+      <div className="sm:col-span-2 lg:col-span-3 flex justify-end gap-2">
+        <button
+          type="button"
+          onClick={() => setShowMemberDocForm(false)}
+          className="px-4 py-2 text-xs font-medium text-slate-600 rounded-lg hover:bg-slate-100"
+        >
+          Cancelar
+        </button>
+        <button
+          type="submit"
+          disabled={uploadingMemberDoc}
+          className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-bold bg-[#155EEF] text-white rounded-lg hover:bg-[#0A2E6E] disabled:opacity-60"
+        >
+          <Upload className="w-3.5 h-3.5" />
+          <span>{uploadingMemberDoc ? 'A carregar...' : 'Guardar Documento'}</span>
+        </button>
+      </div>
+    </form>
+  );
+
   if (!isCoreFamilyMember) {
     return (
-      <div className="bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center space-y-3">
-        <Lock className="w-10 h-10 text-[#0A2E6E] mx-auto" />
-        <h2 className="text-lg font-bold text-[#0A2E6E]">
-          Arquivo Protegido da Família Ne Nkanga
-        </h2>
-        <p className="text-sm text-slate-600 max-w-md mx-auto leading-relaxed">
-          Os documentos oficiais, atas e ficheiros em PDF estão reservados aos membros da linhagem familiar, Mais Velhos e Administração.
-        </p>
+      <div className="space-y-6">
+        <div className="bg-white border border-[#DCE6F5] rounded-2xl p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <Lock className="w-8 h-8 text-[#0A2E6E] shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h2 className="text-lg font-bold text-[#0A2E6E]">
+                Os Meus Documentos Pessoais & Arquivo Restrito
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-600 max-w-xl leading-relaxed">
+                Os ficheiros oficiais internos da família estão reservados aos membros da linhagem. Pode, no entanto, carregar e consultar os seus próprios documentos pessoais (imagens ou PDF até 15 MB).
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowMemberDocForm(!showMemberDocForm)}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] whitespace-nowrap shrink-0"
+          >
+            <Upload className="w-4 h-4" />
+            <span>Carregar Meu Documento</span>
+          </button>
+        </div>
+
+        {mDocFeedback && (
+          <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 font-semibold">
+            {mDocFeedback}
+          </div>
+        )}
+        {mDocError && (
+          <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
+            {mDocError}
+          </div>
+        )}
+
+        {showMemberDocForm && renderMemberDocUploadPanel()}
+
+        <div className="bg-white border border-[#DCE6F5] rounded-2xl divide-y divide-slate-100">
+          <div className="px-5 py-3.5 bg-[#F2F6FC] rounded-t-2xl border-b border-[#DCE6F5]">
+            <h3 className="text-sm font-bold text-[#0A2E6E]">
+              Os Meus Documentos Carregados ({sortedMemberDocs.length})
+            </h3>
+          </div>
+          {sortedMemberDocs.map((d) => (
+            <div key={d.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                  <span className="font-semibold text-[#155EEF]">{d.category}</span>
+                  <span>·</span>
+                  <span className="font-mono tabular-nums">{d.docDate}</span>
+                  <span>·</span>
+                  <span>{d.fileType === 'pdf' ? 'PDF' : 'Imagem'}</span>
+                </div>
+                <p className="font-bold text-sm text-slate-900">{d.title}</p>
+                {d.summary && <p className="text-xs text-slate-600">{d.summary}</p>}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleOpenOrDownloadMemberDoc(d, 'open')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DCE6F5] text-xs font-semibold text-[#0A2E6E] hover:bg-blue-50"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Abrir</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenOrDownloadMemberDoc(d, 'download')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E]"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Baixar</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteMemberDoc(d)}
+                  aria-label="Eliminar documento"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          ))}
+          {sortedMemberDocs.length === 0 && (
+            <div className="p-8 text-center text-xs text-slate-500">
+              Ainda não carregou nenhum documento pessoal.
+            </div>
+          )}
+        </div>
       </div>
     );
   }
@@ -273,17 +730,40 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
             Transferências de ficheiros protegidas: acesso livre para Administrador e Mais Velhos; membros solicitam liberação (ex: festas ou eventos).
           </p>
         </div>
-        {canManageDocs && (
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => setShowForm(!showForm)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] whitespace-nowrap shrink-0"
+            onClick={() => setShowMemberDocForm(!showMemberDocForm)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF] whitespace-nowrap"
           >
-            <Plus className="w-4 h-4" />
-            <span>Registar Ata / Documento</span>
+            <Upload className="w-4 h-4 text-[#F4B400]" />
+            <span>Carregar Documento (Imagem / PDF)</span>
           </button>
-        )}
+          {canManageDocs && (
+            <button
+              type="button"
+              onClick={() => setShowForm(!showForm)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Registar Ata / Documento</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {mDocFeedback && (
+        <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 font-semibold">
+          {mDocFeedback}
+        </div>
+      )}
+      {mDocError && !showMemberDocForm && (
+        <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
+          {mDocError}
+        </div>
+      )}
+
+      {showMemberDocForm && renderMemberDocUploadPanel()}
 
       {/* Protection & Release Status Banner */}
       <div
@@ -540,7 +1020,10 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
           type="button"
           onClick={() =>
             guardedDownload(() =>
-              generateOfficialElderDossierPDF(members, posts, events, documents, settings)
+              generateOfficialElderDossierPDF(members, posts, events, documents, settings, {
+                memberDocuments,
+                kinshipAssertions,
+              })
             )
           }
           className="inline-flex items-center gap-2 px-5 py-3 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs sm:text-sm font-extrabold hover:bg-[#E0A300] whitespace-nowrap shrink-0"
@@ -661,7 +1144,13 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
             <button
               type="button"
               onClick={() =>
-                guardedDownload(() => generateHistoryEventsPDF(events, documents, settings))
+                guardedDownload(() =>
+                  generateHistoryEventsPDF(events, documents, settings, {
+                    members,
+                    memberDocuments,
+                    kinshipAssertions,
+                  })
+                )
               }
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E]"
             >
@@ -681,7 +1170,7 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
               4. Ficha Individual & Linhagem Genealógica
             </h3>
             <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-              Certificado individual em PDF com dados biográficos, pais, cônjuge, filhos e netos.
+              Certificado individual em PDF com dados biográficos, pais, cônjuge(s), filhos, documentos e linha do tempo cronológica.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -703,7 +1192,12 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
               onClick={() =>
                 chosenMember &&
                 guardedDownload(() =>
-                  generateMemberLineagePDF(chosenMember, members, null, settings)
+                  generateMemberLineagePDF(chosenMember, members, null, settings, {
+                    events,
+                    posts,
+                    memberDocuments,
+                    kinshipAssertions,
+                  })
                 )
               }
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E] disabled:opacity-50 whitespace-nowrap"
@@ -883,6 +1377,206 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
             Nenhum documento ou ata arquivada ainda.
           </div>
         )}
+      </div>
+
+      {/* Uploaded Personal & Family Documents (Images & PDFs) */}
+      <div className="bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden">
+        <div className="px-5 py-3.5 bg-[#F2F6FC] border-b border-[#DCE6F5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-bold text-[#0A2E6E]">
+              Documentos Carregados por Membros & Família ({filteredMemberDocs.length})
+            </h3>
+            <p className="text-[11px] text-slate-500">
+              Ordenados cronologicamente do mais antigo para o mais novo.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {[
+              { id: 'all', label: `Todos (${sortedMemberDocs.length})` },
+              {
+                id: 'family',
+                label: `Da Família (${sortedMemberDocs.filter((d) => d.scope === 'family').length})`,
+              },
+              {
+                id: 'member',
+                label: `De Membros (${
+                  sortedMemberDocs.filter((d) => d.scope === 'self' || d.scope === 'member').length
+                })`,
+              },
+            ].map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setMDocFilter(item.id as typeof mDocFilter)}
+                className={`px-3 py-1 rounded-lg text-xs font-bold ${
+                  mDocFilter === item.id
+                    ? 'bg-[#155EEF] text-white'
+                    : 'bg-white text-slate-600 border border-[#DCE6F5]'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="divide-y divide-slate-100">
+          {filteredMemberDocs.map((d) => (
+            <div
+              key={d.id}
+              className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                  <span className="font-bold text-[#155EEF]">{d.category}</span>
+                  <span>·</span>
+                  <span className="font-mono tabular-nums">{d.docDate}</span>
+                  <span>·</span>
+                  <span className="uppercase text-[11px] font-semibold">
+                    {d.fileType === 'pdf' ? 'PDF' : 'Imagem'}
+                  </span>
+                  <span>·</span>
+                  <span className="text-[#0A2E6E] font-medium">
+                    {d.scope === 'family'
+                      ? 'Arquivo Familiar'
+                      : d.targetMemberName
+                      ? `Membro: ${d.targetMemberName}`
+                      : `Pessoal (${d.uploadedByName})`}
+                  </span>
+                  {d.approvedForOfficialDoc && (
+                    <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-semibold text-[10px]">
+                      No Doc. Oficial
+                    </span>
+                  )}
+                </div>
+                <h4 className="font-bold text-sm text-slate-900">{d.title}</h4>
+                {d.summary && (
+                  <p className="text-xs text-slate-600 leading-relaxed">{d.summary}</p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleOpenOrDownloadMemberDoc(d, 'open')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DCE6F5] text-xs font-semibold text-[#0A2E6E] hover:bg-blue-50"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Abrir</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenOrDownloadMemberDoc(d, 'download')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E]"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Baixar</span>
+                </button>
+                {isElderOrAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleMemberDocOfficial(d)}
+                    className="px-2.5 py-1.5 rounded-lg border border-[#DCE6F5] text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    {d.approvedForOfficialDoc ? 'Retirar Oficial' : 'Aprovar Oficial'}
+                  </button>
+                )}
+                {(isElderOrAdmin || d.uploadedByUid === currentUser.uid) && (
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteMemberDoc(d)}
+                    aria-label="Eliminar documento carregado"
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+          {filteredMemberDocs.length === 0 && (
+            <div className="p-8 text-center text-xs text-slate-500">
+              Nenhum documento pessoal ou familiar carregado neste filtro.
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Biographies, Autobiographies & Custom Biographical Fields Compilation */}
+      <div className="bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden">
+        <div className="px-5 py-4 bg-[#F2F6FC] border-b border-[#DCE6F5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <BookOpen className="w-4 h-4 text-[#155EEF]" />
+            <div>
+              <h3 className="text-sm font-bold text-[#0A2E6E]">
+                Biografias, Autobiografias & Registos Pessoais ({bioMembers.length})
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                Memórias pessoais e familiares integradas nos documentos e relatórios PDF.
+              </p>
+            </div>
+          </div>
+          <input
+            type="text"
+            value={bioSearch}
+            onChange={(e) => setBioSearch(e.target.value)}
+            placeholder="Pesquisar biografia ou membro..."
+            className="px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg sm:w-64"
+          />
+        </div>
+        <div className="divide-y divide-slate-100">
+          {bioMembers.map((m) => {
+            const memberKinCount = kinshipAssertions.filter(
+              (k) => k.fromMemberId === m.id || k.toMemberId === m.id
+            ).length;
+            return (
+              <div key={m.id} className="p-5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="font-bold text-sm text-[#0A2E6E]">
+                      {m.fullName}{' '}
+                      <span className="font-mono text-xs text-[#155EEF]">({m.memberCode})</span>
+                    </h4>
+                    <p className="text-[11px] text-slate-500">
+                      Nascimento: {m.birthDate} · Aldeia {m.originVillage} ·{' '}
+                      {m.provinceOrCity}, {m.country}
+                      {memberKinCount > 0 ? ` · ${memberKinCount} parentesco(s) identificados` : ''}
+                    </p>
+                  </div>
+                </div>
+                {m.biography && (
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 space-y-1">
+                    <p className="font-bold text-[#0A2E6E]">Biografia</p>
+                    <p className="leading-relaxed whitespace-pre-line">{m.biography}</p>
+                  </div>
+                )}
+                {m.autobiography && (
+                  <div className="p-3 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] text-xs text-slate-700 space-y-1">
+                    <p className="font-bold text-[#0A2E6E]">Autobiografia</p>
+                    <p className="leading-relaxed whitespace-pre-line">{m.autobiography}</p>
+                  </div>
+                )}
+                {m.customFields && m.customFields.length > 0 && (
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {m.customFields.map((cf) => (
+                      <span
+                        key={cf.id}
+                        className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[11px] text-slate-700"
+                      >
+                        <strong className="text-[#0A2E6E]">{cf.label}:</strong> {cf.value}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {bioMembers.length === 0 && (
+            <div className="p-8 text-center text-xs text-slate-500">
+              Nenhuma biografia ou autobiografia registada ainda. Edite qualquer ficha no separador Membros ou no Meu Perfil.
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
