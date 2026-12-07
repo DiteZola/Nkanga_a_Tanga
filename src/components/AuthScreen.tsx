@@ -1,15 +1,18 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   browserLocalPersistence,
   browserSessionPersistence,
   createUserWithEmailAndPassword,
+  getRedirectResult,
   sendEmailVerification,
   sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   updateProfile,
 } from 'firebase/auth';
+import firebaseConfig from '../../firebase-applet-config.json';
 import {
   AlertCircle,
   ArrowLeft,
@@ -189,6 +192,67 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [showGoogleRedirectFallback, setShowGoogleRedirectFallback] = useState(false);
+
+  const mapAuthErrorMessage = (err: unknown, context: 'google' | 'email_login' | 'email_register') => {
+    const code = (err as { code?: string })?.code || '';
+    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    const projectId = firebaseConfig.projectId || 'desconhecido';
+
+    if (code === 'auth/popup-closed-by-user') {
+      return 'A janela de entrada com Google foi fechada antes de concluir.';
+    }
+    if (code === 'auth/popup-blocked' || code === 'auth/cancelled-popup-request') {
+      setShowGoogleRedirectFallback(true);
+      return 'O navegador bloqueou a janela pop-up do Google. Permita pop-ups para este site ou clique em "Entrar com Google (Mesma Janela)" abaixo.';
+    }
+    if (code === 'auth/unauthorized-domain') {
+      return `O domínio atual (${host}) não está autorizado no Firebase do projeto "${projectId}". Adicione este domínio em Authentication → Settings → Authorized domains no Firebase Console.`;
+    }
+    if (code === 'auth/operation-not-allowed') {
+      if (context === 'google') {
+        return `O login com Google não está ativado no projeto Firebase "${projectId}". Verifique Authentication → Sign-in method no Firebase Console.`;
+      }
+      return `O método E-mail/Senha não está ativado no projeto Firebase "${projectId}". Ative E-mail/Senha no Firebase Console (Authentication → Sign-in method) ou utilize "Entrar com Google" abaixo.`;
+    }
+    if (code === 'auth/account-exists-with-different-credential') {
+      return 'Já existe uma conta com este e-mail associada a outro método de acesso.';
+    }
+    if (code === 'auth/network-request-failed') {
+      return 'Sem ligação estável à internet para concluir a autenticação. Tente novamente.';
+    }
+    if (
+      code === 'auth/invalid-credential' ||
+      code === 'auth/wrong-password' ||
+      code === 'auth/user-not-found'
+    ) {
+      return 'Utilizador, e-mail ou palavra-passe inválidos. Verifique os dados.';
+    }
+    if (code === 'auth/email-already-in-use') {
+      return 'Este e-mail já possui conta registada. Utilize o separador Entrar.';
+    }
+    if (code === 'auth/weak-password') {
+      return 'A palavra-passe deve ter pelo menos 6 caracteres.';
+    }
+    if (err instanceof Error && !code && err.message) {
+      return err.message;
+    }
+    if (context === 'google') {
+      return `Não foi possível iniciar sessão com Google (${code || 'erro inesperado'}).`;
+    }
+    return `Falha na autenticação (${code || 'erro inesperado'}).`;
+  };
+
+  useEffect(() => {
+    let active = true;
+    void getRedirectResult(auth).catch((err: unknown) => {
+      if (!active) return;
+      setErrorMsg(mapAuthErrorMessage(err, 'google'));
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const recognizedClassification = useMemo(
     () => classifyFromRegistrationLink(originLink),
@@ -261,19 +325,29 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
     setLoading(true);
     try {
-      await setPersistence(
-        auth,
-        rememberMe ? browserLocalPersistence : browserSessionPersistence
-      );
+      // Call signInWithPopup immediately inside the click handler so browsers do not block the popup
       await signInWithPopup(auth, googleProvider);
-    } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/popup-closed-by-user') {
-        setErrorMsg('A janela de entrada com Google foi fechada antes de concluir.');
-      } else {
-        setErrorMsg('Não foi possível iniciar sessão com Google. Tente novamente.');
+      if (!rememberMe) {
+        await setPersistence(auth, browserSessionPersistence).catch(() => undefined);
       }
+    } catch (err: unknown) {
+      setErrorMsg(mapAuthErrorMessage(err, 'google'));
     } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleGoogleRedirectLogin = async () => {
+    setErrorMsg(null);
+    setInfoMsg(null);
+    if (mode === 'register' && fullName.trim().length >= 2) {
+      persistPendingProfileDraft(email || 'google-auth');
+    }
+    setLoading(true);
+    try {
+      await signInWithRedirect(auth, googleProvider);
+    } catch (err: unknown) {
+      setErrorMsg(mapAuthErrorMessage(err, 'google'));
       setLoading(false);
     }
   };
@@ -298,22 +372,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         const { email: resolvedEmail } = await resolveEmailForLogin(loginIdentifier);
         await signInWithEmailAndPassword(auth, resolvedEmail, password);
       } catch (err: unknown) {
-        const code = (err as { code?: string })?.code || '';
-        if (code === 'auth/operation-not-allowed') {
-          setErrorMsg(
-            'O acesso por E-mail/Senha ainda não está ativado no Firebase Console. Utilize "Entrar com Google" abaixo.'
-          );
-        } else if (
-          code === 'auth/invalid-credential' ||
-          code === 'auth/wrong-password' ||
-          code === 'auth/user-not-found'
-        ) {
-          setErrorMsg('Utilizador, e-mail ou palavra-passe inválidos. Verifique os dados.');
-        } else if (err instanceof Error && !code) {
-          setErrorMsg(err.message);
-        } else {
-          setErrorMsg('Falha na autenticação. Tente "Entrar com Google" ou verifique os dados.');
-        }
+        setErrorMsg(mapAuthErrorMessage(err, 'email_login'));
       } finally {
         setLoading(false);
       }
@@ -369,18 +428,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         'Conta criada! Enviámos um link de verificação para o seu e-mail antes da aprovação pela administração.'
       );
     } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/operation-not-allowed') {
-        setErrorMsg(
-          'O acesso por E-mail/Senha ainda não está ativado no Firebase Console. Utilize "Entrar com Google" abaixo para aceder com os seus dados preenchidos.'
-        );
-      } else if (code === 'auth/email-already-in-use') {
-        setErrorMsg('Este e-mail já possui conta registada. Utilize o separador Entrar.');
-      } else if (code === 'auth/weak-password') {
-        setErrorMsg('A palavra-passe deve ter pelo menos 6 caracteres.');
-      } else {
-        setErrorMsg('Falha no cadastro. Tente "Entrar com Google" ou verifique os dados.');
-      }
+      setErrorMsg(mapAuthErrorMessage(err, 'email_register'));
     } finally {
       setLoading(false);
     }
@@ -414,8 +462,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       <div className="w-full max-w-6xl bg-white rounded-2xl border border-[#DCE6F5] shadow-sm overflow-hidden grid grid-cols-1 lg:grid-cols-12 items-stretch">
         {/* Left Heritage Showcase */}
         <div className="lg:col-span-4 relative flex flex-col justify-between p-8 bg-gradient-to-b from-[#DCEEFF] via-white to-[#FFF8E6] overflow-hidden">
-          <img
+          <FamilyImage
             src={defaultTangaVistaImg}
+            fallbackSrc={defaultTangaVistaImg}
             alt="Paisagem da Aldeia Tanga na província do Zaire, Angola"
             referrerPolicy="no-referrer"
             className="absolute inset-0 w-full h-full object-cover opacity-20 pointer-events-none"
@@ -685,6 +734,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         </p>
                       </div>
 
+                      <datalist id="auth-family-suggestions">
+                        <option value="Ne Nkanga" />
+                        <option value="Nkanga" />
+                        <option value="Kanga" />
+                        <option value={familyName || 'Ne Nkanga'} />
+                      </datalist>
+                      <datalist id="auth-village-suggestions">
+                        <option value="Tanga" />
+                        <option value="Mbanza Kongo" />
+                        <option value="Soyo" />
+                        <option value="Nzeto" />
+                        <option value="Luanda" />
+                      </datalist>
+
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1">
                           Nome da Sua Família *
@@ -693,6 +756,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                           <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                           <input
                             type="text"
+                            list="auth-family-suggestions"
                             value={familyName}
                             onChange={(e) => setFamilyName(e.target.value)}
                             placeholder="Ex: Ne Nkanga"
@@ -711,6 +775,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                           <Home className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                           <input
                             type="text"
+                            list="auth-village-suggestions"
                             value={village}
                             onChange={(e) => setVillage(e.target.value)}
                             placeholder="Ex: Tanga"
@@ -742,6 +807,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                           </label>
                           <input
                             type="text"
+                            list="auth-family-suggestions"
                             value={fatherFamilyName}
                             onChange={(e) => setFatherFamilyName(e.target.value)}
                             placeholder="Ex: Ne Nkanga"
@@ -755,6 +821,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                           </label>
                           <input
                             type="text"
+                            list="auth-village-suggestions"
                             value={fatherVillage}
                             onChange={(e) => setFatherVillage(e.target.value)}
                             placeholder="Ex: Tanga"
@@ -785,6 +852,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                           </label>
                           <input
                             type="text"
+                            list="auth-family-suggestions"
                             value={motherFamilyName}
                             onChange={(e) => setMotherFamilyName(e.target.value)}
                             placeholder="Ex: Ne Nkanga"
@@ -798,6 +866,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                           </label>
                           <input
                             type="text"
+                            list="auth-village-suggestions"
                             value={motherVillage}
                             onChange={(e) => setMotherVillage(e.target.value)}
                             placeholder="Ex: Tanga"
@@ -1089,6 +1158,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     : 'Entrar com Google'}
                 </span>
               </button>
+
+              {showGoogleRedirectFallback && (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={handleGoogleRedirectLogin}
+                  className="mt-2.5 w-full py-2 px-4 rounded-lg border border-[#155EEF]/40 bg-[#F2F6FC] text-[#0A2E6E] text-xs font-bold hover:bg-[#DCEEFF] disabled:opacity-60 transition-colors"
+                >
+                  Entrar com Google (Mesma Janela)
+                </button>
+              )}
             </div>
           )}
         </div>

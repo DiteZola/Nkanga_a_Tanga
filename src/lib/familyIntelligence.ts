@@ -1,0 +1,512 @@
+import { normalizeText } from './antiDuplication';
+import { getMemberSpouses, inferLineageFromParents } from './lineage';
+import {
+  FamilyEvent,
+  FamilyMember,
+  FamilySettings,
+  KinshipAssertion,
+  LineageType,
+  MemberDirectoryEntry,
+  MemberUploadedDocument,
+  SocialPost,
+} from '../types/family';
+
+export interface MemberSuggestion {
+  memberId?: string;
+  uid?: string;
+  memberCode?: string;
+  fullName: string;
+  username?: string;
+  familyName: string;
+  originVillage: string;
+  gender: 'M' | 'F';
+  birthDate: string;
+  country: string;
+  provinceOrCity: string;
+  photoUrl?: string;
+  fatherName?: string;
+  motherName?: string;
+  generation: number;
+  lineageType: LineageType;
+  vitalStatus: 'alive' | 'deceased';
+}
+
+export interface GenerationGroup {
+  generation: number;
+  label: string;
+  members: FamilyMember[];
+}
+
+export interface GenerationStats {
+  generation: number;
+  label: string;
+  total: number;
+  alive: number;
+  deceased: number;
+  male: number;
+  female: number;
+  angola: number;
+  diaspora: number;
+  withPhotos: number;
+  withBio: number;
+}
+
+export interface UnlinkedParentMatch {
+  child: FamilyMember;
+  role: 'Pai' | 'Mãe';
+  typedName: string;
+  matchedParent: FamilyMember;
+}
+
+export interface UnlinkedSpouseMatch {
+  member: FamilyMember;
+  matchedSpouse: FamilyMember;
+  reason: 'name_match' | 'one_way_link';
+}
+
+export interface GenerationConflict {
+  child: FamilyMember;
+  parent: FamilyMember;
+  relation: 'Pai' | 'Mãe';
+  suggestedGeneration: number;
+}
+
+export interface LineageSuggestion {
+  member: FamilyMember;
+  currentLineage: LineageType;
+  suggestedLineage: LineageType;
+  reason: string;
+}
+
+export interface IncompleteProfileItem {
+  member: FamilyMember;
+  missing: string[];
+}
+
+export interface FamilyIntelligenceReport {
+  generationStats: GenerationStats[];
+  unlinkedParentMatches: UnlinkedParentMatch[];
+  unlinkedSpouseMatches: UnlinkedSpouseMatch[];
+  siblingGroups: { parentName: string; members: FamilyMember[] }[];
+  generationConflicts: GenerationConflict[];
+  lineageSuggestions: LineageSuggestion[];
+  incompleteProfiles: IncompleteProfileItem[];
+  summary: {
+    totalMembers: number;
+    generationsCount: number;
+    linkedParentPairs: number;
+    explicitKinshipsCount: number;
+    detectedScenariosCount: number;
+    docsCount: number;
+    eventsCount: number;
+    postsCount: number;
+  };
+}
+
+export function getGenerationLabel(gen: number): string {
+  if (gen === 1) return '1ª Geração — Fundadores / Mais Velhos';
+  if (gen === 2) return '2ª Geração — Filhos da Família';
+  if (gen === 3) return '3ª Geração — Netos';
+  return `${gen}ª Geração — Descendentes`;
+}
+
+export function extractUniqueFamilyNames(
+  members: FamilyMember[],
+  directory: MemberDirectoryEntry[] = [],
+  settings?: FamilySettings
+): string[] {
+  const seen = new Map<string, string>();
+  const push = (raw?: string) => {
+    const clean = (raw || '').trim();
+    if (clean.length < 2) return;
+    const key = normalizeText(clean);
+    if (!seen.has(key)) seen.set(key, clean);
+  };
+
+  push(settings?.familyName || 'Ne Nkanga');
+  push('Ne Nkanga');
+  for (const m of members) {
+    push(m.familyName);
+    push(m.fatherFamilyName);
+    push(m.motherFamilyName);
+  }
+  for (const d of directory) {
+    push(d.familyName);
+  }
+  return Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
+}
+
+export function extractUniqueVillages(
+  members: FamilyMember[],
+  directory: MemberDirectoryEntry[] = [],
+  settings?: FamilySettings
+): string[] {
+  const seen = new Map<string, string>();
+  const push = (raw?: string) => {
+    const clean = (raw || '').trim();
+    if (clean.length < 2) return;
+    const key = normalizeText(clean);
+    if (!seen.has(key)) seen.set(key, clean);
+  };
+
+  push(settings?.village || 'Tanga');
+  push('Tanga');
+  for (const m of members) {
+    push(m.originVillage);
+    push(m.fatherVillage);
+    push(m.motherVillage);
+  }
+  for (const d of directory) {
+    push(d.village);
+  }
+  return Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
+}
+
+export function suggestMatchingMembers(
+  query: string,
+  members: FamilyMember[],
+  directory: MemberDirectoryEntry[] = [],
+  excludeMemberIds: string[] = []
+): MemberSuggestion[] {
+  const q = normalizeText(query);
+  const excluded = new Set(excludeMemberIds);
+  const results = new Map<string, MemberSuggestion>();
+
+  for (const m of members) {
+    if (excluded.has(m.id)) continue;
+    const matchText =
+      !q ||
+      m.normalizedName.includes(q) ||
+      normalizeText(m.memberCode).includes(q) ||
+      normalizeText(m.username || '').includes(q) ||
+      normalizeText(m.familyName || '').includes(q) ||
+      normalizeText(m.originVillage || '').includes(q);
+    if (!matchText) continue;
+
+    results.set(m.normalizedName, {
+      memberId: m.id,
+      ...(m.linkedUid ? { uid: m.linkedUid } : {}),
+      memberCode: m.memberCode,
+      fullName: m.fullName,
+      ...(m.username ? { username: m.username } : {}),
+      familyName: m.familyName || 'Ne Nkanga',
+      originVillage: m.originVillage || 'Tanga',
+      gender: m.gender,
+      birthDate: m.birthDate,
+      country: m.country,
+      provinceOrCity: m.provinceOrCity,
+      ...(m.photoUrl ? { photoUrl: m.photoUrl } : {}),
+      ...(m.fatherName ? { fatherName: m.fatherName } : {}),
+      ...(m.motherName ? { motherName: m.motherName } : {}),
+      generation: m.generation || 2,
+      lineageType: m.lineageType || 'familia_materna',
+      vitalStatus: m.vitalStatus,
+    });
+  }
+
+  for (const d of directory) {
+    const norm = normalizeText(d.displayName);
+    if (!norm || results.has(norm)) continue;
+    const matchText =
+      !q ||
+      norm.includes(q) ||
+      normalizeText(d.username || '').includes(q) ||
+      normalizeText(d.familyName || '').includes(q) ||
+      normalizeText(d.village || '').includes(q);
+    if (!matchText) continue;
+
+    results.set(norm, {
+      uid: d.uid,
+      fullName: d.displayName,
+      ...(d.username ? { username: d.username } : {}),
+      familyName: d.familyName || 'Ne Nkanga',
+      originVillage: d.village || 'Tanga',
+      gender: 'M',
+      birthDate: '',
+      country: d.country || 'Angola',
+      provinceOrCity: d.provinceOrCity || d.village || 'Tanga',
+      ...(d.photoUrl ? { photoUrl: d.photoUrl } : {}),
+      generation: d.lineageType === 'neto_geracao' ? 3 : 2,
+      lineageType: d.lineageType || 'familia_materna',
+      vitalStatus: 'alive',
+    });
+  }
+
+  return Array.from(results.values())
+    .sort((a, b) => {
+      if (q) {
+        const aStarts = normalizeText(a.fullName).startsWith(q) ? 0 : 1;
+        const bStarts = normalizeText(b.fullName).startsWith(q) ? 0 : 1;
+        if (aStarts !== bStarts) return aStarts - bStarts;
+      }
+      return a.fullName.localeCompare(b.fullName);
+    })
+    .slice(0, 10);
+}
+
+export function findExactMemberMatchByName(
+  name: string,
+  members: FamilyMember[],
+  preferredGender?: 'M' | 'F',
+  excludeId?: string
+): FamilyMember | undefined {
+  const norm = normalizeText(name);
+  if (norm.length < 3) return undefined;
+  const candidates = members.filter(
+    (m) => m.id !== excludeId && m.normalizedName === norm
+  );
+  if (candidates.length === 0) return undefined;
+  if (preferredGender) {
+    const gendered = candidates.find((m) => m.gender === preferredGender);
+    if (gendered) return gendered;
+  }
+  return candidates[0];
+}
+
+export function organizeMembersByGeneration(members: FamilyMember[]): GenerationGroup[] {
+  const map = new Map<number, FamilyMember[]>();
+  for (const m of members) {
+    const gen = m.generation || 1;
+    const arr = map.get(gen) || [];
+    arr.push(m);
+    map.set(gen, arr);
+  }
+
+  return Array.from(map.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([generation, list]) => ({
+      generation,
+      label: getGenerationLabel(generation),
+      members: [...list].sort((a, b) => {
+        const birthCmp = (a.birthDate || '9999').localeCompare(b.birthDate || '9999');
+        if (birthCmp !== 0) return birthCmp;
+        return a.fullName.localeCompare(b.fullName);
+      }),
+    }));
+}
+
+export function analyzeFamilyIntelligence(
+  members: FamilyMember[],
+  kinships: KinshipAssertion[] = [],
+  events: FamilyEvent[] = [],
+  posts: SocialPost[] = [],
+  memberDocuments: MemberUploadedDocument[] = [],
+  settings?: FamilySettings
+): FamilyIntelligenceReport {
+  const groups = organizeMembersByGeneration(members);
+  const memberById = new Map(members.map((m) => [m.id, m]));
+
+  const generationStats: GenerationStats[] = groups.map((g) => ({
+    generation: g.generation,
+    label: g.label,
+    total: g.members.length,
+    alive: g.members.filter((m) => m.vitalStatus !== 'deceased').length,
+    deceased: g.members.filter((m) => m.vitalStatus === 'deceased').length,
+    male: g.members.filter((m) => m.gender === 'M').length,
+    female: g.members.filter((m) => m.gender === 'F').length,
+    angola: g.members.filter((m) => m.residesInAngola).length,
+    diaspora: g.members.filter((m) => !m.residesInAngola).length,
+    withPhotos: g.members.filter((m) => Boolean(m.photoUrl)).length,
+    withBio: g.members.filter((m) => Boolean(m.biography || m.autobiography)).length,
+  }));
+
+  const unlinkedParentMatches: UnlinkedParentMatch[] = [];
+  const unlinkedSpouseMatches: UnlinkedSpouseMatch[] = [];
+  const seenSpousePairs = new Set<string>();
+  const generationConflicts: GenerationConflict[] = [];
+  const lineageSuggestions: LineageSuggestion[] = [];
+  const incompleteProfiles: IncompleteProfileItem[] = [];
+  let linkedParentPairs = 0;
+
+  for (const m of members) {
+    if (m.fatherId || m.motherId) linkedParentPairs += 1;
+
+    // 1. Detect unlinked father/mother text match
+    if (!m.fatherId && m.fatherName) {
+      const matchedFather = findExactMemberMatchByName(m.fatherName, members, 'M', m.id);
+      if (matchedFather) {
+        unlinkedParentMatches.push({
+          child: m,
+          role: 'Pai',
+          typedName: m.fatherName,
+          matchedParent: matchedFather,
+        });
+      }
+    }
+    if (!m.motherId && m.motherName) {
+      const matchedMother = findExactMemberMatchByName(m.motherName, members, 'F', m.id);
+      if (matchedMother) {
+        unlinkedParentMatches.push({
+          child: m,
+          role: 'Mãe',
+          typedName: m.motherName,
+          matchedParent: matchedMother,
+        });
+      }
+    }
+
+    // 2. Detect unlinked spouses by name or one-way spouseId
+    const directSpouseIds = new Set(getMemberSpouses(m, members).linkedSpouses.map((s) => s.id));
+    for (const sName of m.spouseNames || []) {
+      const matchedSpouse = findExactMemberMatchByName(sName, members, undefined, m.id);
+      if (matchedSpouse && !directSpouseIds.has(matchedSpouse.id)) {
+        const pairKey = [m.id, matchedSpouse.id].sort().join('__');
+        if (!seenSpousePairs.has(pairKey)) {
+          seenSpousePairs.add(pairKey);
+          unlinkedSpouseMatches.push({
+            member: m,
+            matchedSpouse,
+            reason: 'name_match',
+          });
+        }
+      }
+    }
+
+    for (const sid of m.spouseIds || (m.spouseId ? [m.spouseId] : [])) {
+      const partner = memberById.get(sid);
+      if (!partner) continue;
+      const partnerIds = new Set(
+        partner.spouseIds || (partner.spouseId ? [partner.spouseId] : [])
+      );
+      if (!partnerIds.has(m.id)) {
+        const pairKey = [m.id, partner.id].sort().join('__');
+        if (!seenSpousePairs.has(pairKey)) {
+          seenSpousePairs.add(pairKey);
+          unlinkedSpouseMatches.push({
+            member: m,
+            matchedSpouse: partner,
+            reason: 'one_way_link',
+          });
+        }
+      }
+    }
+
+    // 3. Generation order validation vs linked father/mother
+    if (m.fatherId) {
+      const father = memberById.get(m.fatherId);
+      if (father && m.generation <= father.generation) {
+        generationConflicts.push({
+          child: m,
+          parent: father,
+          relation: 'Pai',
+          suggestedGeneration: Math.min(12, father.generation + 1),
+        });
+      }
+    }
+    if (m.motherId) {
+      const mother = memberById.get(m.motherId);
+      if (mother && m.generation <= mother.generation) {
+        generationConflicts.push({
+          child: m,
+          parent: mother,
+          relation: 'Mãe',
+          suggestedGeneration: Math.min(12, mother.generation + 1),
+        });
+      }
+    }
+
+    // 4. Lineage consistency check when parents are linked
+    const fatherObj = m.fatherId ? memberById.get(m.fatherId) : undefined;
+    const motherObj = m.motherId ? memberById.get(m.motherId) : undefined;
+    if (fatherObj || motherObj) {
+      const hasMotherNkanga =
+        motherObj?.lineageType === 'familia_materna' ||
+        normalizeText(m.motherFamilyName || '').includes('nkanga');
+      const hasFatherNkanga =
+        fatherObj?.lineageType === 'familia_materna' ||
+        normalizeText(m.fatherFamilyName || '').includes('nkanga');
+      const expected = inferLineageFromParents({
+        fatherLineage: fatherObj?.lineageType,
+        motherLineage: motherObj?.lineageType,
+        hasFatherInFamily: hasFatherNkanga,
+        hasMotherInFamily: hasMotherNkanga,
+        fallback: m.lineageType || 'familia_materna',
+      }).lineageType;
+      const current = m.lineageType || 'familia_materna';
+      if (expected !== current) {
+        lineageSuggestions.push({
+          member: m,
+          currentLineage: current,
+          suggestedLineage: expected,
+          reason:
+            expected === 'familia_materna'
+              ? 'Mãe pertencente à linhagem Ne Nkanga (regra matrilinear)'
+              : expected === 'filho_paterno'
+              ? 'Pai pertencente à Família Ne Nkanga (Filho da Família)'
+              : 'Descendente por linha paterna de geração seguinte (Neto)',
+        });
+      }
+    }
+
+    // 5. Incomplete vital/historical records
+    const missing: string[] = [];
+    if (!m.photoUrl) missing.push('Foto de perfil');
+    if (!m.biography && !m.autobiography) missing.push('Biografia / Autobiografia');
+    if (m.vitalStatus === 'deceased' && !m.deathDate) missing.push('Data de falecimento');
+    if (!m.fatherId && !m.fatherName) missing.push('Filiação paterna');
+    if (!m.motherId && !m.motherName) missing.push('Filiação materna');
+    if (missing.length > 0) {
+      incompleteProfiles.push({ member: m, missing });
+    }
+  }
+
+  // Sibling clusters detected by shared fatherId or motherId
+  const siblingGroupMap = new Map<string, { parentName: string; memberIds: Set<string> }>();
+  for (const m of members) {
+    if (m.fatherId && memberById.has(m.fatherId)) {
+      const p = memberById.get(m.fatherId)!;
+      const key = `F_${p.id}`;
+      const entry = siblingGroupMap.get(key) || {
+        parentName: `Descendentes de ${p.fullName}`,
+        memberIds: new Set<string>(),
+      };
+      entry.memberIds.add(m.id);
+      siblingGroupMap.set(key, entry);
+    }
+    if (m.motherId && memberById.has(m.motherId)) {
+      const p = memberById.get(m.motherId)!;
+      const key = `M_${p.id}`;
+      const entry = siblingGroupMap.get(key) || {
+        parentName: `Descendentes de ${p.fullName}`,
+        memberIds: new Set<string>(),
+      };
+      entry.memberIds.add(m.id);
+      siblingGroupMap.set(key, entry);
+    }
+  }
+
+  const siblingGroups = Array.from(siblingGroupMap.values())
+    .filter((g) => g.memberIds.size >= 2)
+    .map((g) => ({
+      parentName: g.parentName,
+      members: Array.from(g.memberIds)
+        .map((id) => memberById.get(id)!)
+        .sort((a, b) => a.birthDate.localeCompare(b.birthDate)),
+    }));
+
+  const detectedScenariosCount =
+    unlinkedParentMatches.length +
+    unlinkedSpouseMatches.length +
+    generationConflicts.length +
+    lineageSuggestions.length;
+
+  return {
+    generationStats,
+    unlinkedParentMatches,
+    unlinkedSpouseMatches,
+    siblingGroups,
+    generationConflicts,
+    lineageSuggestions,
+    incompleteProfiles,
+    summary: {
+      totalMembers: members.length,
+      generationsCount: groups.length,
+      linkedParentPairs,
+      explicitKinshipsCount: kinships.length,
+      detectedScenariosCount,
+      docsCount: memberDocuments.length,
+      eventsCount: events.length,
+      postsCount: posts.length,
+    },
+  };
+}

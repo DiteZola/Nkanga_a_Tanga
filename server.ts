@@ -295,24 +295,10 @@ async function startServer() {
     });
   });
 
-  if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use('/docs', (req, res, next) => {
-      if (!req.originalUrl.startsWith('/docs/')) {
-        res.redirect(302, '/docs/');
-        return;
-      }
-      vite.middlewares(req, res, next);
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    const docsDir = path.resolve(process.cwd(), 'docs');
-    const docsStaticDir = fs.existsSync(docsDir) ? docsDir : distDir;
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const docsDir = path.resolve(process.cwd(), 'docs');
 
+  const mountDocsStaticRoutes = (staticDir: string) => {
     app.use('/docs', (req, res, next) => {
       if (!req.originalUrl.startsWith('/docs/')) {
         res.redirect(302, '/docs/');
@@ -320,13 +306,50 @@ async function startServer() {
       }
       next();
     });
-    app.use('/docs', express.static(docsStaticDir));
-    app.get('/docs/*', (_req, res) => {
-      res.sendFile(path.resolve(docsStaticDir, 'index.html'));
+    app.use(
+      '/docs',
+      express.static(staticDir, {
+        index: 'index.html',
+      })
+    );
+    app.get('/docs/*', (req, res) => {
+      // Do not mask missing asset/module files with index.html
+      if (/\.[a-zA-Z0-9]{1,8}$/.test(req.path)) {
+        res.status(404).end();
+        return;
+      }
+      res.sendFile(path.resolve(staticDir, 'index.html'));
     });
+  };
+
+  if (process.env.NODE_ENV !== 'production') {
+    if (fs.existsSync(docsDir) && fs.existsSync(path.resolve(docsDir, 'index.html'))) {
+      mountDocsStaticRoutes(docsDir);
+    }
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    if (!fs.existsSync(docsDir) || !fs.existsSync(path.resolve(docsDir, 'index.html'))) {
+      app.use('/docs', (req, res, next) => {
+        if (!req.originalUrl.startsWith('/docs/')) {
+          res.redirect(302, '/docs/');
+          return;
+        }
+        vite.middlewares(req, res, next);
+      });
+    }
+    app.use(vite.middlewares);
+  } else {
+    const docsStaticDir = fs.existsSync(docsDir) ? docsDir : distDir;
+    mountDocsStaticRoutes(docsStaticDir);
 
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (/\.[a-zA-Z0-9]{1,8}$/.test(req.path)) {
+        res.status(404).end();
+        return;
+      }
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }

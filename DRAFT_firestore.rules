@@ -292,13 +292,15 @@ service cloud.firestore {
 
     function isValidPublicEvent(data) {
       return data.keys().hasAll(['familyId', 'title', 'eventType', 'date', 'location', 'summary', 'approvedForPublic', 'approvedByUid', 'publishedAt']) &&
-        data.keys().hasOnly(['familyId', 'sourceEventId', 'title', 'eventType', 'date', 'location', 'summary', 'approvedForPublic', 'approvedByUid', 'publishedAt']) &&
+        data.keys().hasOnly(['familyId', 'sourceEventId', 'title', 'eventType', 'date', 'plannedTime', 'location', 'eventStatus', 'summary', 'approvedForPublic', 'approvedByUid', 'publishedAt']) &&
         data.familyId == 'ne-nkanga' &&
         isOptionalString(data, 'sourceEventId', 128) &&
         data.title is string && data.title.size() >= 3 && data.title.size() <= 160 &&
         data.eventType in ['Historia', 'Assembleia', 'Casamento', 'Nascimento', 'Homenagem', 'Encontro Diaspora'] &&
         data.date is string && data.date.size() >= 4 && data.date.size() <= 20 &&
+        isOptionalString(data, 'plannedTime', 20) &&
         data.location is string && data.location.size() >= 2 && data.location.size() <= 120 &&
+        (!('eventStatus' in data) || data.eventStatus in ['planned', 'completed', 'cancelled']) &&
         data.summary is string && data.summary.size() >= 5 && data.summary.size() <= 600 &&
         data.approvedForPublic is bool &&
         data.approvedByUid is string && data.approvedByUid.size() >= 1 && data.approvedByUid.size() <= 128 &&
@@ -638,16 +640,18 @@ service cloud.firestore {
         'isHistorical', 'summary', 'createdBy', 'createdAt', 'updatedAt'
       ]) &&
       data.keys().hasOnly([
-        'familyId', 'title', 'eventType', 'date', 'location',
-        'isHistorical', 'approvedForPublic', 'approvedForOfficialDoc', 'summary',
+        'familyId', 'title', 'eventType', 'date', 'plannedTime', 'location',
+        'isHistorical', 'eventStatus', 'approvedForPublic', 'approvedForOfficialDoc', 'summary',
         'imageUrls', 'attendeesCount', 'createdBy', 'createdAt', 'updatedAt'
       ]) &&
       data.familyId == 'ne-nkanga' &&
       data.title is string && data.title.size() >= 3 && data.title.size() <= 160 &&
       data.eventType in ['Historia', 'Assembleia', 'Casamento', 'Nascimento', 'Homenagem', 'Encontro Diaspora'] &&
       data.date is string && data.date.size() >= 4 && data.date.size() <= 20 &&
+      isOptionalString(data, 'plannedTime', 20) &&
       data.location is string && data.location.size() >= 2 && data.location.size() <= 120 &&
       data.isHistorical is bool &&
+      (!('eventStatus' in data) || data.eventStatus in ['planned', 'completed', 'cancelled']) &&
       isOptionalBool(data, 'approvedForPublic') &&
       isOptionalBool(data, 'approvedForOfficialDoc') &&
       data.summary is string && data.summary.size() >= 5 && data.summary.size() <= 1200 &&
@@ -1191,6 +1195,9 @@ service cloud.firestore {
             'linkedUid' in existing() &&
             existing().linkedUid == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
+              'username', 'familyName', 'fatherFamilyName', 'motherFamilyName',
+              'fatherId', 'motherId', 'fatherName', 'motherName',
+              'fatherVillage', 'motherVillage', 'spouseId', 'spouseIds', 'spouseNames',
               'biography', 'autobiography', 'customFields', 'occupation',
               'residesInAngola', 'country', 'provinceOrCity', 'photoUrl', 'updatedAt'
             ])
@@ -1376,7 +1383,7 @@ service cloud.firestore {
           (
             existing().createdBy == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'eventType', 'date', 'location', 'isHistorical', 'summary', 'imageUrls', 'attendeesCount', 'updatedAt'
+              'title', 'eventType', 'date', 'plannedTime', 'location', 'isHistorical', 'eventStatus', 'summary', 'imageUrls', 'attendeesCount', 'updatedAt'
             ])
           ) ||
           (

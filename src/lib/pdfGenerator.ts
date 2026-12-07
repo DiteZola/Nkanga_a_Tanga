@@ -17,9 +17,81 @@ import {
 } from '../types/family';
 import { normalizeText } from './antiDuplication';
 import { defaultEmblemImg, resolveBundledAssetPath } from './defaultAssets';
-import { getLineageShortLabel, getMemberSpouses } from './lineage';
+import { organizeMembersByGeneration } from './familyIntelligence';
+import { getKinshipRelationsForMember, getLineageShortLabel, getMemberSpouses } from './lineage';
 import { calculateLoanMetrics, formatInterestRateLabel } from './loanInterest';
 import { isFsMediaUrl, resolveFamilyMediaUrl } from './mediaResolver';
+
+interface LoadedPdfImage {
+  dataUrl: string;
+  width: number;
+  height: number;
+}
+
+async function preloadMemberAvatarMap(
+  members: FamilyMember[]
+): Promise<Map<string, LoadedPdfImage | null>> {
+  const result = new Map<string, LoadedPdfImage | null>();
+  const urlPromiseCache = new Map<string, Promise<LoadedPdfImage | null>>();
+  const uniqueMembers = Array.from(new Map(members.map((m) => [m.id, m])).values());
+
+  await Promise.all(
+    uniqueMembers.map(async (m) => {
+      if (!m.photoUrl) {
+        result.set(m.id, null);
+        return;
+      }
+      let pending = urlPromiseCache.get(m.photoUrl);
+      if (!pending) {
+        pending = fetchImageAsJpegDataUrl(m.photoUrl, 128).catch(() => null);
+        urlPromiseCache.set(m.photoUrl, pending);
+      }
+      result.set(m.id, await pending);
+    })
+  );
+  return result;
+}
+
+function drawPdfAvatarCell(
+  doc: jsPDF,
+  loaded: LoadedPdfImage | null | undefined,
+  fullName: string,
+  cellX: number,
+  cellY: number,
+  cellW: number,
+  cellH: number,
+  size = 9.5
+) {
+  const imgX = cellX + (cellW - size) / 2;
+  const imgY = cellY + (cellH - size) / 2;
+
+  if (loaded) {
+    doc.addImage(loaded.dataUrl, 'JPEG', imgX, imgY, size, size);
+    doc.setDrawColor(203, 213, 225);
+    doc.setLineWidth(0.3);
+    doc.rect(imgX, imgY, size, size, 'S');
+    return;
+  }
+
+  const initials = (fullName || 'NN')
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0] || '')
+    .join('')
+    .toUpperCase();
+
+  doc.setFillColor(220, 238, 255);
+  doc.setDrawColor(...ROYAL_BLUE);
+  doc.setLineWidth(0.3);
+  doc.circle(imgX + size / 2, imgY + size / 2, size / 2, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(Math.max(6, size * 0.68));
+  doc.setTextColor(...DEEP_NAVY);
+  doc.text(initials || 'NN', imgX + size / 2, imgY + size / 2 + 1, {
+    align: 'center',
+  });
+}
 
 const ROYAL_BLUE: [number, number, number] = [21, 94, 239];
 const DEEP_NAVY: [number, number, number] = [10, 46, 110];
@@ -147,10 +219,13 @@ export async function generateMembersPDF(
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
   const startY = await addDocumentHeader(
     doc,
-    'Registo Oficial de Membros Familiares',
+    'Registo Oficial de Membros por Geração',
     `Filtro aplicado: ${filterLabel} · Total de membros listados: ${members.length}`,
     settings
   );
+
+  const avatarMap = await preloadMemberAvatarMap(members);
+  const generationGroups = organizeMembersByGeneration(members);
 
   const angolaCount = members.filter((m) => m.residesInAngola).length;
   const diasporaCount = members.length - angolaCount;
@@ -159,7 +234,7 @@ export async function generateMembersPDF(
   // Summary Boxes
   const boxW = 86;
   const stats = [
-    { label: 'Total de Membros', val: String(members.length) },
+    { label: 'Total de Membros & Gerações', val: `${members.length} membros · ${generationGroups.length} gerações` },
     { label: 'Residentes em Angola', val: String(angolaCount) },
     { label: 'Na Diáspora (Fora de Angola)', val: `${diasporaCount} · Ativos: ${aliveCount}` },
   ];
@@ -179,51 +254,83 @@ export async function generateMembersPDF(
     doc.text(s.val, x + 4, startY + 12.5);
   });
 
-  const sorted = [...members].sort(
-    (a, b) => a.generation - b.generation || a.fullName.localeCompare(b.fullName)
-  );
+  let y = startY + 22;
 
-  autoTable(doc, {
-    startY: startY + 22,
-    head: [
-      [
-        'Código',
-        'Nome Completo',
-        'Geração',
-        'Linhagem / Perfil',
-        'Ramo Familiar',
-        'Nascimento',
-        'Residência',
-        'País / Cidade',
-        'Estado',
+  for (const group of generationGroups) {
+    y = ensurePageSpace(doc, y, 28);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.5);
+    doc.setTextColor(...DEEP_NAVY);
+    doc.text(`${group.label} (${group.members.length} membros)`, 14, y);
+    y += 3.5;
+
+    autoTable(doc, {
+      startY: y,
+      head: [
+        [
+          'Código',
+          'Foto',
+          'Nome Completo',
+          'Linhagem / Perfil',
+          'Ramo Familiar',
+          'Nascimento',
+          'Residência',
+          'País / Cidade',
+          'Estado',
+        ],
       ],
-    ],
-    body: sorted.map((m) => [
-      m.memberCode,
-      m.fullName,
-      `${m.generation}ª Ger.`,
-      getLineageShortLabel(m.lineageType),
-      m.branchName,
-      m.birthDate,
-      m.residesInAngola ? 'Angola' : 'Diáspora',
-      `${m.country} · ${m.provinceOrCity}`,
-      m.vitalStatus === 'alive' ? 'Vivo' : 'Em Memória',
-    ]),
-    styles: {
-      fontSize: 8.5,
-      cellPadding: 3,
-      textColor: TEXT_DARK,
-    },
-    headStyles: {
-      fillColor: ROYAL_BLUE,
-      textColor: [255, 255, 255],
-      fontStyle: 'bold',
-    },
-    alternateRowStyles: {
-      fillColor: LIGHT_SLATE,
-    },
-    margin: { left: 14, right: 14, bottom: 20 },
-  });
+      body: group.members.map((m) => [
+        m.memberCode,
+        '',
+        m.username ? `${m.fullName}\n(@${m.username})` : m.fullName,
+        getLineageShortLabel(m.lineageType),
+        m.branchName,
+        m.birthDate || '—',
+        m.residesInAngola ? 'Angola' : 'Diáspora',
+        `${m.country} · ${m.provinceOrCity}`,
+        m.vitalStatus === 'alive' ? 'Vivo' : 'Em Memória',
+      ]),
+      styles: {
+        fontSize: 8.2,
+        cellPadding: 2.5,
+        valign: 'middle',
+        minCellHeight: 12,
+        textColor: TEXT_DARK,
+      },
+      columnStyles: {
+        0: { cellWidth: 23, fontStyle: 'bold' },
+        1: { cellWidth: 14, halign: 'center' },
+        2: { cellWidth: 52 },
+      },
+      headStyles: {
+        fillColor: ROYAL_BLUE,
+        textColor: [255, 255, 255],
+        fontStyle: 'bold',
+      },
+      alternateRowStyles: {
+        fillColor: LIGHT_SLATE,
+      },
+      margin: { left: 14, right: 14, bottom: 20 },
+      didDrawCell: (data) => {
+        if (data.section === 'body' && data.column.index === 1) {
+          const rowMember = group.members[data.row.index];
+          if (rowMember) {
+            drawPdfAvatarCell(
+              doc,
+              avatarMap.get(rowMember.id),
+              rowMember.fullName,
+              data.cell.x,
+              data.cell.y,
+              data.cell.width,
+              data.cell.height,
+              9.5
+            );
+          }
+        }
+      },
+    });
+    y = getLastTableY(doc, y);
+  }
 
   addFooters(doc, settings);
   doc.save(`Familia_Ne_Nkanga_Membros_${new Date().toISOString().slice(0, 10)}.pdf`);
@@ -290,8 +397,15 @@ export async function generateMemberLineagePDF(
   );
 
   const byId = new Map(allMembers.map((m) => [m.id, m]));
-  const father = member.fatherId ? byId.get(member.fatherId) : undefined;
-  const mother = member.motherId ? byId.get(member.motherId) : undefined;
+  const byNormName = new Map(allMembers.map((m) => [m.normalizedName || normalizeText(m.fullName), m]));
+  const findMember = (id?: string, name?: string): FamilyMember | undefined => {
+    if (id && byId.has(id)) return byId.get(id);
+    if (name) return byNormName.get(normalizeText(name));
+    return undefined;
+  };
+
+  const father = findMember(member.fatherId, member.fatherName);
+  const mother = findMember(member.motherId, member.motherName);
   const { linkedSpouses, externalSpouseNames } = getMemberSpouses(member, allMembers);
   const children = allMembers.filter(
     (m) => m.fatherId === member.id || m.motherId === member.id
@@ -300,47 +414,83 @@ export async function generateMemberLineagePDF(
   const grandchildren = allMembers.filter(
     (m) => (m.fatherId && childIds.has(m.fatherId)) || (m.motherId && childIds.has(m.motherId))
   );
+  const siblings = allMembers.filter(
+    (m) =>
+      m.id !== member.id &&
+      ((member.fatherId && m.fatherId === member.fatherId) ||
+        (member.motherId && m.motherId === member.motherId))
+  );
 
-  // Member card block
+  const computedRelations = getKinshipRelationsForMember(member.id, allMembers, 4);
+  const memberKinships = (options.kinshipAssertions || []).filter(
+    (k) => k.fromMemberId === member.id || k.toMemberId === member.id
+  );
+
+  const avatarCandidates: FamilyMember[] = [
+    member,
+    ...(father ? [father] : []),
+    ...(mother ? [mother] : []),
+    ...linkedSpouses,
+    ...children,
+    ...grandchildren,
+    ...siblings,
+    ...computedRelations.map((r) => r.targetMember),
+    ...memberKinships
+      .map((k) => {
+        const isSource = k.fromMemberId === member.id;
+        return findMember(
+          isSource ? k.toMemberId : k.fromMemberId,
+          isSource ? k.toMemberName : k.fromMemberName
+        );
+      })
+      .filter((m): m is FamilyMember => Boolean(m)),
+  ];
+  const avatarMap = await preloadMemberAvatarMap(avatarCandidates);
+  const memberPhoto = avatarMap.get(member.id);
+
+  // Member card block with Profile Photo immediately before Name
   doc.setFillColor(...LIGHT_SLATE);
   doc.setDrawColor(203, 213, 225);
-  doc.roundedRect(14, y, 182, 48, 2.5, 2.5, 'FD');
+  doc.roundedRect(14, y, 182, 50, 2.5, 2.5, 'FD');
 
+  drawPdfAvatarCell(doc, memberPhoto, member.fullName, 18, y + 10, 26, 26, 25);
+
+  const textX = 48;
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(13);
   doc.setTextColor(...ROYAL_BLUE);
-  doc.text(member.fullName, 20, y + 10);
+  doc.text(member.fullName, textX, y + 10.5);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9.5);
+  doc.setFontSize(9.2);
   doc.setTextColor(...TEXT_DARK);
   doc.text(
     `Família: ${member.familyName || settings.familyName} · Linhagem: ${getLineageShortLabel(member.lineageType)} · Ramo: ${member.branchName}`,
-    20,
-    y + 17.5
+    textX,
+    y + 18
   );
   doc.text(
-    `Nascimento: ${member.birthDate}${member.vitalStatus === 'deceased' && member.deathDate ? ` · Falecimento: ${member.deathDate}` : ''} · Género: ${member.gender === 'M' ? 'Masculino' : 'Feminino'}`,
-    20,
-    y + 23.5
+    `Nascimento: ${member.birthDate || '—'}${member.vitalStatus === 'deceased' && member.deathDate ? ` · Falecimento: ${member.deathDate}` : ''} · Género: ${member.gender === 'M' ? 'Masculino' : 'Feminino'}`,
+    textX,
+    y + 24
   );
   doc.text(
     `Localização Atual: ${member.provinceOrCity}, ${member.country} (${member.residesInAngola ? 'Angola' : 'Diáspora'})`,
-    20,
-    y + 29.5
+    textX,
+    y + 30
   );
   doc.text(
     `Aldeia de Origem: ${member.originVillage} · Profissão: ${member.occupation || 'Não indicada'}`,
-    20,
-    y + 35.5
+    textX,
+    y + 36
   );
   doc.text(
     `Estado: ${member.vitalStatus === 'alive' ? 'Vivo' : 'Falecido (Em Memória)'}${member.username ? ` · Utilizador: @${member.username}` : ''}`,
-    20,
-    y + 41.5
+    textX,
+    y + 42
   );
 
-  y += 55;
+  y += 57;
 
   if (contact) {
     autoTable(doc, {
@@ -359,59 +509,107 @@ export async function generateMemberLineagePDF(
     y = getLastTableY(doc, y);
   }
 
-  const spousesSummary = [
-    ...linkedSpouses.map((sp) => `${sp.fullName} (${sp.memberCode}) — ${sp.provinceOrCity}, ${sp.country}`),
-    ...externalSpouseNames.map((name) => `${name} (Registo externo)`),
+  interface LineageLinkRow {
+    role: string;
+    targetMember?: FamilyMember;
+    displayName: string;
+    location: string;
+  }
+
+  const parentSpouseRows: LineageLinkRow[] = [
+    {
+      role: 'Pai',
+      targetMember: father,
+      displayName: [
+        father ? `${father.fullName} (${father.memberCode})` : member.fatherName || 'Não associado',
+        member.fatherFamilyName ? `Família ${member.fatherFamilyName}` : null,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      location: father
+        ? `${father.provinceOrCity}, ${father.country}`
+        : member.fatherVillage
+        ? `Aldeia ${member.fatherVillage}`
+        : '—',
+    },
+    {
+      role: 'Mãe',
+      targetMember: mother,
+      displayName: [
+        mother ? `${mother.fullName} (${mother.memberCode})` : member.motherName || 'Não associada',
+        member.motherFamilyName ? `Família ${member.motherFamilyName}` : null,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      location: mother
+        ? `${mother.provinceOrCity}, ${mother.country}`
+        : member.motherVillage
+        ? `Aldeia ${member.motherVillage}`
+        : '—',
+    },
   ];
+
+  for (const sp of linkedSpouses) {
+    parentSpouseRows.push({
+      role: 'Cônjuge',
+      targetMember: sp,
+      displayName: `${sp.fullName} (${sp.memberCode})`,
+      location: `${sp.originVillage ? `Aldeia ${sp.originVillage} · ` : ''}${sp.provinceOrCity}, ${sp.country}`,
+    });
+  }
+  for (const extName of externalSpouseNames) {
+    parentSpouseRows.push({
+      role: 'Cônjuge',
+      displayName: `${extName} (Registo externo)`,
+      location: '—',
+    });
+  }
+  if (linkedSpouses.length === 0 && externalSpouseNames.length === 0) {
+    parentSpouseRows.push({
+      role: 'Cônjuge',
+      displayName: 'Não associado',
+      location: '—',
+    });
+  }
 
   autoTable(doc, {
     startY: y,
-    head: [['Vínculo Genealógico', 'Membro / Família Associada', 'Localização / Aldeia']],
-    body: [
-      [
-        'Pai',
-        [
-          father ? `${father.fullName} (${father.memberCode})` : member.fatherName || 'Não associado',
-          member.fatherFamilyName ? `Família ${member.fatherFamilyName}` : null,
-        ]
-          .filter(Boolean)
-          .join(' · '),
-        father
-          ? `${father.provinceOrCity}, ${father.country}`
-          : member.fatherVillage
-          ? `Aldeia ${member.fatherVillage}`
-          : '—',
-      ],
-      [
-        'Mãe',
-        [
-          mother ? `${mother.fullName} (${mother.memberCode})` : member.motherName || 'Não associada',
-          member.motherFamilyName ? `Família ${member.motherFamilyName}` : null,
-        ]
-          .filter(Boolean)
-          .join(' · '),
-        mother
-          ? `${mother.provinceOrCity}, ${mother.country}`
-          : member.motherVillage
-          ? `Aldeia ${member.motherVillage}`
-          : '—',
-      ],
-      [
-        spousesSummary.length > 1 ? 'Cônjuges' : 'Cônjuge',
-        spousesSummary.length > 0 ? spousesSummary.join('\n') : 'Não associado',
-        linkedSpouses.length > 0
-          ? linkedSpouses.map((s) => s.originVillage || s.provinceOrCity).join(', ')
-          : '—',
-      ],
-    ],
-    styles: { fontSize: 9, cellPadding: 3 },
+    head: [['Vínculo Genealógico', 'Foto', 'Membro / Família Associada', 'Localização / Aldeia']],
+    body: parentSpouseRows.map((row) => [
+      row.role,
+      '',
+      row.displayName,
+      row.location,
+    ]),
+    styles: { fontSize: 8.8, cellPadding: 2.6, valign: 'middle', minCellHeight: 12 },
+    columnStyles: {
+      0: { cellWidth: 28, fontStyle: 'bold' },
+      1: { cellWidth: 14, halign: 'center' },
+    },
     headStyles: { fillColor: ROYAL_BLUE, textColor: [255, 255, 255] },
     margin: { left: 14, right: 14, bottom: 20 },
+    didDrawCell: (data) => {
+      if (data.section === 'body' && data.column.index === 1) {
+        const row = parentSpouseRows[data.row.index];
+        if (row?.targetMember || (row && row.displayName !== 'Não associado' && row.displayName !== 'Não associada')) {
+          drawPdfAvatarCell(
+            doc,
+            row.targetMember ? avatarMap.get(row.targetMember.id) : null,
+            row.targetMember?.fullName || row.displayName,
+            data.cell.x,
+            data.cell.y,
+            data.cell.width,
+            data.cell.height,
+            9.5
+          );
+        }
+      }
+    },
   });
 
   y = getLastTableY(doc, y);
 
-  if (children.length > 0 || grandchildren.length > 0) {
+  if (siblings.length > 0 || children.length > 0 || grandchildren.length > 0) {
     const getCoParentSuffix = (child: FamilyMember): string => {
       if (child.fatherId === member.id) {
         const mName = child.motherId ? byId.get(child.motherId)?.fullName : child.motherName;
@@ -424,29 +622,84 @@ export async function generateMemberLineagePDF(
       return '';
     };
 
+    const sortedSiblings = [...siblings].sort((a, b) => compareDateAsc(a.birthDate, b.birthDate));
     const sortedChildren = [...children].sort((a, b) => compareDateAsc(a.birthDate, b.birthDate));
     const sortedGrandchildren = [...grandchildren].sort((a, b) => compareDateAsc(a.birthDate, b.birthDate));
-    const rows = [
-      ...sortedChildren.map((c) => [
-        'Filho(a)',
-        `${c.fullName} (${c.memberCode})${getCoParentSuffix(c)}`,
-        `${c.generation}ª Ger. (${c.birthDate})`,
-        `${c.provinceOrCity}, ${c.country}`,
-      ]),
-      ...sortedGrandchildren.map((g) => [
-        'Neto(a)',
-        `${g.fullName} (${g.memberCode})`,
-        `${g.generation}ª Ger. (${g.birthDate})`,
-        `${g.provinceOrCity}, ${g.country}`,
-      ]),
+
+    const relativeRows: Array<{
+      role: string;
+      target: FamilyMember;
+      label: string;
+      genBirth: string;
+      res: string;
+    }> = [
+      ...sortedSiblings.map((s) => {
+        const sameFather = Boolean(member.fatherId && s.fatherId === member.fatherId);
+        const sameMother = Boolean(member.motherId && s.motherId === member.motherId);
+        const siblingLabel =
+          sameFather && sameMother
+            ? s.gender === 'F'
+              ? 'Irmã'
+              : 'Irmão'
+            : sameFather
+            ? s.gender === 'F'
+              ? 'Meia-Irmã (mesmo Pai)'
+              : 'Meio-Irmão (mesmo Pai)'
+            : s.gender === 'F'
+            ? 'Meia-Irmã (mesma Mãe)'
+            : 'Meio-Irmão (mesma Mãe)';
+        return {
+          role: siblingLabel,
+          target: s,
+          label: `${s.fullName} (${s.memberCode})`,
+          genBirth: `${s.generation}ª Ger. (${s.birthDate || '—'})`,
+          res: `${s.provinceOrCity}, ${s.country}`,
+        };
+      }),
+      ...sortedChildren.map((c) => ({
+        role: c.gender === 'F' ? 'Filha' : 'Filho',
+        target: c,
+        label: `${c.fullName} (${c.memberCode})${getCoParentSuffix(c)}`,
+        genBirth: `${c.generation}ª Ger. (${c.birthDate || '—'})`,
+        res: `${c.provinceOrCity}, ${c.country}`,
+      })),
+      ...sortedGrandchildren.map((g) => ({
+        role: g.gender === 'F' ? 'Neta' : 'Neto',
+        target: g,
+        label: `${g.fullName} (${g.memberCode})`,
+        genBirth: `${g.generation}ª Ger. (${g.birthDate || '—'})`,
+        res: `${g.provinceOrCity}, ${g.country}`,
+      })),
     ];
+
     autoTable(doc, {
       startY: y,
-      head: [['Parentesco', 'Descendente & Filiação', 'Geração / Nasc.', 'Residência']],
-      body: rows,
-      styles: { fontSize: 8.5, cellPadding: 2.8 },
+      head: [['Parentesco', 'Foto', 'Irmão / Descendente & Filiação', 'Geração / Nasc.', 'Residência']],
+      body: relativeRows.map((r) => [r.role, '', r.label, r.genBirth, r.res]),
+      styles: { fontSize: 8.4, cellPadding: 2.6, valign: 'middle', minCellHeight: 12 },
+      columnStyles: {
+        0: { cellWidth: 32, fontStyle: 'bold' },
+        1: { cellWidth: 14, halign: 'center' },
+      },
       headStyles: { fillColor: GOLD_ACCENT, textColor: [15, 23, 42] },
       margin: { left: 14, right: 14, bottom: 20 },
+      didDrawCell: (data) => {
+        if (data.section === 'body' && data.column.index === 1) {
+          const row = relativeRows[data.row.index];
+          if (row) {
+            drawPdfAvatarCell(
+              doc,
+              avatarMap.get(row.target.id),
+              row.target.fullName,
+              data.cell.x,
+              data.cell.y,
+              data.cell.width,
+              data.cell.height,
+              9.5
+            );
+          }
+        }
+      },
     });
     y = getLastTableY(doc, y);
   }
@@ -495,26 +748,77 @@ export async function generateMemberLineagePDF(
     y = getLastTableY(doc, y);
   }
 
-  // Persisted Kinship Assertions
-  const memberKinships = (options.kinshipAssertions || []).filter(
-    (k) => k.fromMemberId === member.id || k.toMemberId === member.id
-  );
-  if (memberKinships.length > 0) {
+  // Merged Computed + Persisted Kinship Assertions with Profile Photos
+  interface KinshipRow {
+    targetMember?: FamilyMember;
+    displayName: string;
+    relationLabel: string;
+    detail: string;
+    sourceLabel: string;
+  }
+  const combinedKinships: KinshipRow[] = [];
+  const seenKinshipTargetIds = new Set<string>();
+
+  for (const k of memberKinships) {
+    const isSource = k.fromMemberId === member.id;
+    const otherId = isSource ? k.toMemberId : k.fromMemberId;
+    const otherName = isSource ? k.toMemberName : k.fromMemberName;
+    const otherMember = findMember(otherId, otherName);
+    if (otherMember) seenKinshipTargetIds.add(otherMember.id);
+    combinedKinships.push({
+      targetMember: otherMember,
+      displayName: otherMember ? `${otherMember.fullName} (${otherMember.memberCode})` : otherName,
+      relationLabel: isSource ? k.relationLabel : k.reverseRelationLabel || k.relationLabel,
+      detail: k.notes || 'Vínculo familiar registado',
+      sourceLabel: k.createdByName,
+    });
+  }
+
+  for (const rel of computedRelations) {
+    if (seenKinshipTargetIds.has(rel.targetMember.id)) continue;
+    combinedKinships.push({
+      targetMember: rel.targetMember,
+      displayName: `${rel.targetMember.fullName} (${rel.targetMember.memberCode})`,
+      relationLabel: `${rel.relationLabel} · ${rel.degreeLabel}`,
+      detail: `${rel.targetMember.generation}ª Geração · ${rel.targetMember.originVillage}`,
+      sourceLabel: 'Árvore Genealógica',
+    });
+  }
+
+  if (combinedKinships.length > 0) {
     autoTable(doc, {
       startY: y,
-      head: [['Familiar Relacionado', 'Grau de Parentesco Registado', 'Observações', 'Registado Por']],
-      body: memberKinships.map((k) => {
-        const isSource = k.fromMemberId === member.id;
-        return [
-          isSource ? k.toMemberName : k.fromMemberName,
-          isSource ? k.relationLabel : k.reverseRelationLabel || k.relationLabel,
-          k.notes || '—',
-          k.createdByName,
-        ];
-      }),
-      styles: { fontSize: 8.5, cellPadding: 2.6 },
+      head: [['Foto', 'Familiar Relacionado', 'Grau de Parentesco', 'Detalhe / Observação', 'Origem']],
+      body: combinedKinships.map((row) => [
+        '',
+        row.displayName,
+        row.relationLabel,
+        row.detail,
+        row.sourceLabel,
+      ]),
+      styles: { fontSize: 8.3, cellPadding: 2.5, valign: 'middle', minCellHeight: 12 },
+      columnStyles: {
+        0: { cellWidth: 14, halign: 'center' },
+      },
       headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
       margin: { left: 14, right: 14, bottom: 20 },
+      didDrawCell: (data) => {
+        if (data.section === 'body' && data.column.index === 0) {
+          const row = combinedKinships[data.row.index];
+          if (row) {
+            drawPdfAvatarCell(
+              doc,
+              row.targetMember ? avatarMap.get(row.targetMember.id) : null,
+              row.targetMember?.fullName || row.displayName,
+              data.cell.x,
+              data.cell.y,
+              data.cell.width,
+              data.cell.height,
+              9.5
+            );
+          }
+        }
+      },
     });
     y = getLastTableY(doc, y);
   }
@@ -849,6 +1153,19 @@ export async function generateHistoryEventsPDF(
     settings
   );
 
+  const allMembers = options.members || [];
+  const byId = new Map(allMembers.map((m) => [m.id, m]));
+  const byNormName = new Map(
+    allMembers.map((m) => [m.normalizedName || normalizeText(m.fullName), m])
+  );
+  const findMember = (id?: string, name?: string) => {
+    if (id && byId.has(id)) return byId.get(id);
+    if (name) return byNormName.get(normalizeText(name));
+    return undefined;
+  };
+  const avatarMap = await preloadMemberAvatarMap(allMembers);
+  const generationGroups = organizeMembersByGeneration(allMembers);
+
   const sortedEvents = [...events].sort((a, b) => compareDateAsc(a.date, b.date));
 
   autoTable(doc, {
@@ -867,6 +1184,51 @@ export async function generateHistoryEventsPDF(
     margin: { left: 14, right: 14, bottom: 20 },
   });
   y = getLastTableY(doc, y);
+
+  if (generationGroups.length > 0) {
+    for (const group of generationGroups) {
+      y = ensurePageSpace(doc, y, 26);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10);
+      doc.setTextColor(...DEEP_NAVY);
+      doc.text(`${group.label} (${group.members.length})`, 14, y);
+      y += 3.5;
+
+      autoTable(doc, {
+        startY: y,
+        head: [['Foto', 'Membro da Família', 'Linhagem', 'Nascimento', 'Residência']],
+        body: group.members.map((m) => [
+          '',
+          `${m.fullName} (${m.memberCode})`,
+          getLineageShortLabel(m.lineageType),
+          m.birthDate || '—',
+          `${m.provinceOrCity}, ${m.country}`,
+        ]),
+        styles: { fontSize: 8.2, cellPadding: 2.4, valign: 'middle', minCellHeight: 12 },
+        columnStyles: { 0: { cellWidth: 14, halign: 'center' } },
+        headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
+        margin: { left: 14, right: 14, bottom: 20 },
+        didDrawCell: (data) => {
+          if (data.section === 'body' && data.column.index === 0) {
+            const rowMember = group.members[data.row.index];
+            if (rowMember) {
+              drawPdfAvatarCell(
+                doc,
+                avatarMap.get(rowMember.id),
+                rowMember.fullName,
+                data.cell.x,
+                data.cell.y,
+                data.cell.width,
+                data.cell.height,
+                9.5
+              );
+            }
+          }
+        },
+      });
+      y = getLastTableY(doc, y);
+    }
+  }
 
   const sortedDocs = [...documents].sort((a, b) => compareDateAsc(a.issueDate, b.issueDate));
   if (sortedDocs.length > 0) {
@@ -908,21 +1270,22 @@ export async function generateHistoryEventsPDF(
     y = getLastTableY(doc, y);
   }
 
-  const bioMembers = [...(options.members || [])]
+  const bioMembers = [...allMembers]
     .filter(
       (m) =>
         Boolean(m.biography?.trim()) ||
         Boolean(m.autobiography?.trim()) ||
         (m.customFields && m.customFields.length > 0)
     )
-    .sort((a, b) => compareDateAsc(a.birthDate, b.birthDate));
+    .sort((a, b) => a.generation - b.generation || compareDateAsc(a.birthDate, b.birthDate));
 
   if (bioMembers.length > 0) {
     autoTable(doc, {
       startY: y,
-      head: [['Membro (Nasc.)', 'Biografia / Autobiografia', 'Campos Extra']],
+      head: [['Foto', 'Membro (Geração / Nasc.)', 'Biografia / Autobiografia', 'Campos Extra']],
       body: bioMembers.map((m) => [
-        `${m.fullName}\n(${m.birthDate})`,
+        '',
+        `${m.fullName}\n(${m.generation}ª Ger. · ${m.birthDate || '—'})`,
         [
           m.biography?.trim() ? `Biografia: ${m.biography.trim()}` : null,
           m.autobiography?.trim() ? `Autobiografia: ${m.autobiography.trim()}` : null,
@@ -931,10 +1294,30 @@ export async function generateHistoryEventsPDF(
           .join('\n'),
         (m.customFields || []).map((cf) => `${cf.label}: ${cf.value}`).join(' · ') || '—',
       ]),
-      styles: { fontSize: 8, cellPadding: 2.5 },
-      columnStyles: { 1: { cellWidth: 92 } },
+      styles: { fontSize: 8, cellPadding: 2.5, valign: 'middle', minCellHeight: 12 },
+      columnStyles: {
+        0: { cellWidth: 14, halign: 'center' },
+        2: { cellWidth: 80 },
+      },
       headStyles: { fillColor: GOLD_ACCENT, textColor: [15, 23, 42] },
       margin: { left: 14, right: 14, bottom: 20 },
+      didDrawCell: (data) => {
+        if (data.section === 'body' && data.column.index === 0) {
+          const rowMember = bioMembers[data.row.index];
+          if (rowMember) {
+            drawPdfAvatarCell(
+              doc,
+              avatarMap.get(rowMember.id),
+              rowMember.fullName,
+              data.cell.x,
+              data.cell.y,
+              data.cell.width,
+              data.cell.height,
+              9.5
+            );
+          }
+        }
+      },
     });
     y = getLastTableY(doc, y);
   }
@@ -942,16 +1325,36 @@ export async function generateHistoryEventsPDF(
   if (options.kinshipAssertions && options.kinshipAssertions.length > 0) {
     autoTable(doc, {
       startY: y,
-      head: [['Membro', 'Grau de Parentesco', 'Familiar Identificado', 'Observações']],
+      head: [['Foto', 'Membro', 'Grau de Parentesco', 'Familiar Identificado', 'Observações']],
       body: options.kinshipAssertions.map((k) => [
+        '',
         k.fromMemberName,
         k.relationLabel,
         k.toMemberName,
         k.notes || '—',
       ]),
-      styles: { fontSize: 8.2, cellPadding: 2.5 },
+      styles: { fontSize: 8.2, cellPadding: 2.5, valign: 'middle', minCellHeight: 12 },
+      columnStyles: { 0: { cellWidth: 14, halign: 'center' } },
       headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
       margin: { left: 14, right: 14, bottom: 20 },
+      didDrawCell: (data) => {
+        if (data.section === 'body' && data.column.index === 0) {
+          const k = options.kinshipAssertions?.[data.row.index];
+          if (k) {
+            const m = findMember(k.fromMemberId, k.fromMemberName);
+            drawPdfAvatarCell(
+              doc,
+              m ? avatarMap.get(m.id) : null,
+              k.fromMemberName,
+              data.cell.x,
+              data.cell.y,
+              data.cell.width,
+              data.cell.height,
+              9.5
+            );
+          }
+        }
+      },
     });
   }
 
@@ -976,9 +1379,22 @@ export async function generateOfficialElderDossierPDF(
   let y = await addDocumentHeader(
     doc,
     'Documento Oficial da Família Ne Nkanga',
-    'Registos cronológicos e biográficos aprovados pelo Administrador e pelos Mais Velhos',
+    'Registos cronológicos, biográficos e genealógicos por geração aprovados pelos Mais Velhos',
     settings
   );
+
+  const byId = new Map(members.map((m) => [m.id, m]));
+  const byNormName = new Map(
+    members.map((m) => [m.normalizedName || normalizeText(m.fullName), m])
+  );
+  const findMember = (id?: string, name?: string) => {
+    if (id && byId.has(id)) return byId.get(id);
+    if (name) return byNormName.get(normalizeText(name));
+    return undefined;
+  };
+
+  const avatarMap = await preloadMemberAvatarMap(members);
+  const generationGroups = organizeMembersByGeneration(members);
 
   const sortedMembers = [...members].sort(
     (a, b) => a.generation - b.generation || compareDateAsc(a.birthDate, b.birthDate)
@@ -998,22 +1414,52 @@ export async function generateOfficialElderDossierPDF(
     .filter((d) => d.approvedForOfficialDoc === true || d.scope === 'family')
     .sort((a, b) => compareDateAsc(a.docDate, b.docDate));
 
-  autoTable(doc, {
-    startY: y,
-    head: [['Código', 'Membro Registado', 'Geração', 'Residência', 'Ramo']],
-    body: sortedMembers.map((m) => [
-      m.memberCode,
-      m.fullName,
-      `${m.generation}ª Ger.`,
-      `${m.provinceOrCity}, ${m.country}`,
-      m.branchName,
-    ]),
-    styles: { fontSize: 8.5, cellPadding: 2.6 },
-    headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
-    margin: { left: 14, right: 14, bottom: 20 },
-  });
+  for (const group of generationGroups) {
+    y = ensurePageSpace(doc, y, 26);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.setTextColor(...DEEP_NAVY);
+    doc.text(`${group.label} (${group.members.length} membros)`, 14, y);
+    y += 3.5;
 
-  y = getLastTableY(doc, y);
+    autoTable(doc, {
+      startY: y,
+      head: [['Código', 'Foto', 'Membro Registado', 'Linhagem', 'Residência', 'Ramo']],
+      body: group.members.map((m) => [
+        m.memberCode,
+        '',
+        m.fullName,
+        getLineageShortLabel(m.lineageType),
+        `${m.provinceOrCity}, ${m.country}`,
+        m.branchName,
+      ]),
+      styles: { fontSize: 8.3, cellPadding: 2.5, valign: 'middle', minCellHeight: 12 },
+      columnStyles: {
+        0: { cellWidth: 22, fontStyle: 'bold' },
+        1: { cellWidth: 14, halign: 'center' },
+      },
+      headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
+      margin: { left: 14, right: 14, bottom: 20 },
+      didDrawCell: (data) => {
+        if (data.section === 'body' && data.column.index === 1) {
+          const rowMember = group.members[data.row.index];
+          if (rowMember) {
+            drawPdfAvatarCell(
+              doc,
+              avatarMap.get(rowMember.id),
+              rowMember.fullName,
+              data.cell.x,
+              data.cell.y,
+              data.cell.width,
+              data.cell.height,
+              9.5
+            );
+          }
+        }
+      },
+    });
+    y = getLastTableY(doc, y);
+  }
 
   if (approvedEvents.length > 0) {
     autoTable(doc, {
@@ -1037,8 +1483,9 @@ export async function generateOfficialElderDossierPDF(
   if (bioMembers.length > 0) {
     autoTable(doc, {
       startY: y,
-      head: [['Membro', 'Biografia / Autobiografia', 'Campos Personalizados']],
+      head: [['Foto', 'Membro', 'Biografia / Autobiografia', 'Campos Personalizados']],
       body: bioMembers.map((m) => [
+        '',
         `${m.fullName} (${m.memberCode})`,
         [
           m.biography?.trim() ? `Bio: ${m.biography.trim()}` : null,
@@ -1048,10 +1495,30 @@ export async function generateOfficialElderDossierPDF(
           .join('\n'),
         (m.customFields || []).map((cf) => `${cf.label}: ${cf.value}`).join(' · ') || '—',
       ]),
-      styles: { fontSize: 8, cellPadding: 2.4 },
-      columnStyles: { 1: { cellWidth: 88 } },
+      styles: { fontSize: 8, cellPadding: 2.4, valign: 'middle', minCellHeight: 12 },
+      columnStyles: {
+        0: { cellWidth: 14, halign: 'center' },
+        2: { cellWidth: 78 },
+      },
       headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
       margin: { left: 14, right: 14, bottom: 20 },
+      didDrawCell: (data) => {
+        if (data.section === 'body' && data.column.index === 0) {
+          const rowMember = bioMembers[data.row.index];
+          if (rowMember) {
+            drawPdfAvatarCell(
+              doc,
+              avatarMap.get(rowMember.id),
+              rowMember.fullName,
+              data.cell.x,
+              data.cell.y,
+              data.cell.width,
+              data.cell.height,
+              9.5
+            );
+          }
+        }
+      },
     });
     y = getLastTableY(doc, y);
   }
@@ -1111,16 +1578,36 @@ export async function generateOfficialElderDossierPDF(
   if (options.kinshipAssertions && options.kinshipAssertions.length > 0) {
     autoTable(doc, {
       startY: y,
-      head: [['Membro', 'Relação de Parentesco', 'Familiar Identificado', 'Notas']],
+      head: [['Foto', 'Membro', 'Relação de Parentesco', 'Familiar Identificado', 'Notas']],
       body: options.kinshipAssertions.map((k) => [
+        '',
         k.fromMemberName,
         k.relationLabel,
         k.toMemberName,
         k.notes || '—',
       ]),
-      styles: { fontSize: 8.2, cellPadding: 2.5 },
+      styles: { fontSize: 8.2, cellPadding: 2.5, valign: 'middle', minCellHeight: 12 },
+      columnStyles: { 0: { cellWidth: 14, halign: 'center' } },
       headStyles: { fillColor: GOLD_ACCENT, textColor: [15, 23, 42] },
       margin: { left: 14, right: 14, bottom: 20 },
+      didDrawCell: (data) => {
+        if (data.section === 'body' && data.column.index === 0) {
+          const k = options.kinshipAssertions?.[data.row.index];
+          if (k) {
+            const m = findMember(k.fromMemberId, k.fromMemberName);
+            drawPdfAvatarCell(
+              doc,
+              m ? avatarMap.get(m.id) : null,
+              k.fromMemberName,
+              data.cell.x,
+              data.cell.y,
+              data.cell.width,
+              data.cell.height,
+              9.5
+            );
+          }
+        }
+      },
     });
   }
 
@@ -1128,11 +1615,7 @@ export async function generateOfficialElderDossierPDF(
   doc.save(`Documento_Oficial_Familia_Ne_Nkanga_${new Date().toISOString().slice(0, 10)}.pdf`);
 }
 
-interface LoadedPdfImage {
-  dataUrl: string;
-  width: number;
-  height: number;
-}
+// LoadedPdfImage defined at top of module
 
 async function fetchImageAsJpegDataUrl(
   url: string,

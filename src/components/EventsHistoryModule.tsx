@@ -57,6 +57,7 @@ import {
   ContributionCategory,
   CurrencyCode,
   EventAttendance,
+  EventStatus,
   EventType,
   Expense,
   ExpenseCategory,
@@ -90,6 +91,8 @@ interface EventsHistoryModuleProps {
   canDownloadProtectedFiles: boolean;
   isCoreFamilyMember?: boolean;
   onRequestFileAccess: () => void;
+  openPlanMode?: boolean;
+  onClearOpenPlanMode?: () => void;
 }
 
 const EVENT_RATES_TO_AOA: Record<CurrencyCode, number> = {
@@ -125,12 +128,16 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
   canDownloadProtectedFiles,
   isCoreFamilyMember = true,
   onRequestFileAccess,
+  openPlanMode = false,
+  onClearOpenPlanMode,
 }) => {
-  const [filter, setFilter] = useState<'all' | 'history' | 'upcoming'>('all');
+  const [filter, setFilter] = useState<'all' | 'planned' | 'history' | 'upcoming'>('all');
   const [showForm, setShowForm] = useState(false);
   const [title, setTitle] = useState('');
   const [eventType, setEventType] = useState<EventType>('Assembleia');
+  const [eventStatus, setEventStatus] = useState<EventStatus>('completed');
   const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [plannedTime, setPlannedTime] = useState('');
   const [location, setLocation] = useState('Aldeia Tanga, Zaire');
   const [isHistorical, setIsHistorical] = useState(false);
   const [summary, setSummary] = useState('');
@@ -143,11 +150,25 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
   const [editingEvent, setEditingEvent] = useState<FamilyEvent | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editType, setEditType] = useState<EventType>('Assembleia');
+  const [editStatus, setEditStatus] = useState<EventStatus>('completed');
   const [editDate, setEditDate] = useState('');
+  const [editPlannedTime, setEditPlannedTime] = useState('');
   const [editLocation, setEditLocation] = useState('');
   const [editHistorical, setEditHistorical] = useState(false);
   const [editSummary, setEditSummary] = useState('');
   const [editSaving, setEditSaving] = useState(false);
+
+  useEffect(() => {
+    if (!openPlanMode) return;
+    const tomorrowIso = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+    setShowForm(true);
+    setEventStatus('planned');
+    setIsHistorical(false);
+    setDate(tomorrowIso);
+    setPlannedTime('10:00');
+    setFilter('planned');
+    if (onClearOpenPlanMode) onClearOpenPlanMode();
+  }, [openPlanMode, onClearOpenPlanMode]);
 
   // Add photos state per event card
   const [uploadingPhotosEventId, setUploadingPhotosEventId] = useState<string | null>(null);
@@ -251,13 +272,20 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
   }, [contributions, expenses]);
 
   const filtered = useMemo(() => {
-    return [...events]
-      .filter((ev) => {
-        if (filter === 'history') return ev.isHistorical;
-        if (filter === 'upcoming') return !ev.isHistorical;
-        return true;
-      })
-      .sort((a, b) => b.date.localeCompare(a.date));
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const list = [...events].filter((ev) => {
+      const isPlanned =
+        ev.eventStatus === 'planned' ||
+        (!ev.isHistorical && ev.date >= todayIso && ev.eventStatus !== 'cancelled');
+      if (filter === 'planned') return isPlanned;
+      if (filter === 'history') return ev.isHistorical;
+      if (filter === 'upcoming') return !ev.isHistorical;
+      return true;
+    });
+    if (filter === 'planned') {
+      return list.sort((a, b) => a.date.localeCompare(b.date));
+    }
+    return list.sort((a, b) => b.date.localeCompare(a.date));
   }, [events, filter]);
 
   // Unified member catalog for quick attendance marking
@@ -415,12 +443,15 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
         }
       }
 
+      const cleanTime = plannedTime.trim().slice(0, 16);
       const now = serverTimestamp();
       await addDoc(collection(db, 'events'), {
         familyId: FAMILY_ID,
         title: sanitizeField(title, 160),
         eventType,
         date,
+        ...(cleanTime ? { plannedTime: cleanTime } : {}),
+        eventStatus,
         location: sanitizeField(location, 120),
         isHistorical,
         approvedForPublic: false,
@@ -435,6 +466,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
       setShowForm(false);
       setTitle('');
       setSummary('');
+      setPlannedTime('');
       setNewEventFiles([]);
       setNewEventPreviews([]);
     } catch (error) {
@@ -453,7 +485,9 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
     setEditingEvent(ev);
     setEditTitle(ev.title);
     setEditType(ev.eventType);
+    setEditStatus(ev.eventStatus || 'completed');
     setEditDate(ev.date);
+    setEditPlannedTime(ev.plannedTime || '');
     setEditLocation(ev.location);
     setEditHistorical(ev.isHistorical);
     setEditSummary(ev.summary);
@@ -464,10 +498,13 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
     if (!editingEvent) return;
     setEditSaving(true);
     try {
+      const cleanTime = editPlannedTime.trim().slice(0, 16);
       await updateDoc(doc(db, 'events', editingEvent.id), {
         title: sanitizeField(editTitle, 160),
         eventType: editType,
+        eventStatus: editStatus,
         date: editDate,
+        ...(cleanTime ? { plannedTime: cleanTime } : {}),
         location: sanitizeField(editLocation, 120),
         isHistorical: editHistorical,
         summary: sanitizeField(editSummary, 1200),
@@ -821,6 +858,8 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
           title: ev.title,
           eventType: ev.eventType,
           date: ev.date,
+          ...(ev.plannedTime ? { plannedTime: ev.plannedTime } : {}),
+          ...(ev.eventStatus ? { eventStatus: ev.eventStatus } : {}),
           location: ev.location,
           summary: ev.summary.slice(0, 580),
           approvedForPublic: true,
@@ -894,14 +933,36 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
             </button>
           )}
           {isCoreFamilyMember && (
-            <button
-              type="button"
-              onClick={() => setShowForm(!showForm)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] whitespace-nowrap"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Registar Acontecimento</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  const tomorrowIso = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+                  setShowForm(true);
+                  setEventStatus('planned');
+                  setIsHistorical(false);
+                  if (date <= new Date().toISOString().slice(0, 10)) {
+                    setDate(tomorrowIso);
+                  }
+                  if (!plannedTime) setPlannedTime('10:00');
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 whitespace-nowrap"
+              >
+                <Calendar className="w-4 h-4" />
+                <span>Planear Evento Futuro</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEventStatus('completed');
+                  setShowForm(!showForm);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Registar Acontecimento</span>
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -920,7 +981,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
       )}
 
       {/* Filter Segmented Control */}
-      <div className="flex items-center p-1 bg-white rounded-lg border border-[#DCE6F5] w-fit">
+      <div className="flex flex-wrap items-center p-1 bg-white rounded-lg border border-[#DCE6F5] w-fit">
         <button
           type="button"
           onClick={() => setFilter('all')}
@@ -929,6 +990,15 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
           }`}
         >
           Todos ({events.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setFilter('planned')}
+          className={`px-3.5 py-1.5 text-xs font-semibold rounded-md ${
+            filter === 'planned' ? 'bg-emerald-600 text-white' : 'text-slate-600'
+          }`}
+        >
+          Planeados / Futuros
         </button>
         <button
           type="button"
@@ -991,19 +1061,50 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
               <option value="Encontro Diaspora">Encontro na Diáspora</option>
             </select>
           </div>
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">
-              Data *
-            </label>
-            <input
-              type="date"
-              value={date}
-              onChange={(e) => setDate(e.target.value)}
-              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-              required
-            />
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Data *
+              </label>
+              <input
+                type="date"
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                required
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Hora (Opcional)
+              </label>
+              <input
+                type="time"
+                value={plannedTime}
+                onChange={(e) => setPlannedTime(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
           </div>
           <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              Estado do Evento
+            </label>
+            <select
+              value={eventStatus}
+              onChange={(e) => {
+                const st = e.target.value as EventStatus;
+                setEventStatus(st);
+                if (st === 'planned') setIsHistorical(false);
+              }}
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="planned">Evento Planeado (Futuro)</option>
+              <option value="completed">Realizado / Histórico</option>
+              <option value="cancelled">Cancelado</option>
+            </select>
+          </div>
+          <div className="sm:col-span-2">
             <label className="block text-xs font-semibold text-slate-700 mb-1">
               Local *
             </label>
@@ -1136,7 +1237,26 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                       {ev.isHistorical ? `História · ${ev.eventType}` : ev.eventType}
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums">{ev.date}</span>
+                    <span className="font-mono tabular-nums">
+                      {ev.date}
+                      {ev.plannedTime ? ` · ${ev.plannedTime}` : ''}
+                    </span>
+                    {ev.eventStatus === 'planned' && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 font-bold text-emerald-700">
+                          Evento Planeado
+                        </span>
+                      </>
+                    )}
+                    {ev.eventStatus === 'cancelled' && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="px-2 py-0.5 rounded bg-red-50 border border-red-200 font-bold text-red-700">
+                          Cancelado
+                        </span>
+                      </>
+                    )}
                     <span aria-hidden="true">·</span>
                     <span className="inline-flex items-center gap-1">
                       <MapPin className="w-3 h-3" />
@@ -1415,19 +1535,46 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                   <option value="Encontro Diaspora">Encontro na Diáspora</option>
                 </select>
               </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Data *
+                  </label>
+                  <input
+                    type="date"
+                    value={editDate}
+                    onChange={(e) => setEditDate(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Hora (Opcional)
+                  </label>
+                  <input
+                    type="time"
+                    value={editPlannedTime}
+                    onChange={(e) => setEditPlannedTime(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+              </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Data *
+                  Estado
                 </label>
-                <input
-                  type="date"
-                  value={editDate}
-                  onChange={(e) => setEditDate(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                  required
-                />
+                <select
+                  value={editStatus}
+                  onChange={(e) => setEditStatus(e.target.value as EventStatus)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="planned">Evento Planeado</option>
+                  <option value="completed">Realizado / Histórico</option>
+                  <option value="cancelled">Cancelado</option>
+                </select>
               </div>
-              <div className="sm:col-span-2">
+              <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Local *
                 </label>

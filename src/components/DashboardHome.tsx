@@ -53,6 +53,8 @@ import { defaultEmblemImg, defaultHeroImg } from '../lib/defaultAssets';
 import { FamilyImage } from './FamilyImage';
 import { formatAOA } from '../lib/pdfGenerator';
 
+import { getLineageShortLabel } from '../lib/lineage';
+
 interface DashboardHomeProps {
   settings: FamilySettings;
   members: FamilyMember[];
@@ -69,6 +71,7 @@ interface DashboardHomeProps {
   pendingFileRequestsCount?: number;
   onNavigate: (section: NavSection) => void;
   onOpenPost?: (postId: string) => void;
+  onPlanFutureEvent?: () => void;
 }
 
 const ROLE_DISPLAY: Record<UserRole, string> = {
@@ -119,6 +122,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
   pendingFileRequestsCount = 0,
   onNavigate,
   onOpenPost,
+  onPlanFutureEvent,
 }) => {
   const angolaCount = members.filter((m) => m.residesInAngola).length;
   const diasporaCount = members.length - angolaCount;
@@ -163,6 +167,95 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
     }
     return map;
   }, [directory, currentUser]);
+
+  // Alternating Member Showcase (Names + Profile Photos) for "Nossa Família"
+  const familyShowcaseMembers = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        key: string;
+        fullName: string;
+        username?: string;
+        photoUrl?: string;
+        familyName: string;
+        village: string;
+        generationLabel: string;
+        lineageLabel: string;
+      }
+    >();
+
+    for (const m of members) {
+      const norm = m.normalizedName || m.fullName.toLowerCase();
+      map.set(norm, {
+        key: `mem_${m.id}`,
+        fullName: m.fullName,
+        ...(m.username ? { username: m.username } : {}),
+        ...(m.photoUrl ? { photoUrl: m.photoUrl } : {}),
+        familyName: m.familyName || settings.familyName,
+        village: m.originVillage || settings.village,
+        generationLabel: `${m.generation}ª Geração`,
+        lineageLabel: getLineageShortLabel(m.lineageType),
+      });
+    }
+
+    for (const d of directory) {
+      const norm = d.displayName.trim().toLowerCase();
+      if (!norm) continue;
+      const existing = map.get(norm);
+      if (existing) {
+        if (!existing.photoUrl && d.photoUrl) existing.photoUrl = d.photoUrl;
+        if (!existing.username && d.username) existing.username = d.username;
+      } else {
+        map.set(norm, {
+          key: `dir_${d.uid}`,
+          fullName: d.displayName,
+          ...(d.username ? { username: d.username } : {}),
+          ...(d.photoUrl ? { photoUrl: d.photoUrl } : {}),
+          familyName: d.familyName || settings.familyName,
+          village: d.village || settings.village,
+          generationLabel: d.lineageType === 'neto_geracao' ? '3ª Geração' : 'Família',
+          lineageLabel: getLineageShortLabel(d.lineageType, d.profileCategory),
+        });
+      }
+    }
+
+    return Array.from(map.values()).sort((a, b) => {
+      const aHasPhoto = a.photoUrl ? 0 : 1;
+      const bHasPhoto = b.photoUrl ? 0 : 1;
+      if (aHasPhoto !== bHasPhoto) return aHasPhoto - bHasPhoto;
+      return a.fullName.localeCompare(b.fullName);
+    });
+  }, [members, directory, settings.familyName, settings.village]);
+
+  const [showcaseIdx, setShowcaseIdx] = useState(0);
+
+  useEffect(() => {
+    if (familyShowcaseMembers.length <= 1) {
+      setShowcaseIdx(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setShowcaseIdx((prev) => (prev + 1) % familyShowcaseMembers.length);
+    }, 3600);
+    return () => window.clearInterval(timer);
+  }, [familyShowcaseMembers.length]);
+
+  const activeShowcaseMember =
+    familyShowcaseMembers.length > 0
+      ? familyShowcaseMembers[showcaseIdx % familyShowcaseMembers.length]
+      : null;
+
+  // Upcoming & Planned Future Events for "Nossos Eventos"
+  const plannedFutureEvents = useMemo(() => {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    return [...events]
+      .filter(
+        (ev) =>
+          ev.eventStatus === 'planned' ||
+          (!ev.isHistorical && ev.date >= todayIso && ev.eventStatus !== 'cancelled')
+      )
+      .sort((a, b) => a.date.localeCompare(b.date));
+  }, [events]);
 
   // Check current user's reaction state on visible feed posts
   useEffect(() => {
@@ -512,75 +605,199 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
         </div>
       )}
 
-      {/* 4 Core Domain Navigation Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <button
-          type="button"
-          onClick={() => onNavigate(isCoreFamilyMember ? 'membros' : 'familia')}
-          className="text-left bg-white border border-[#DCE6F5] hover:border-[#155EEF]/50 rounded-xl p-5 transition-colors group"
-        >
-          <div className="w-10 h-10 rounded-lg bg-[#DCEEFF] text-[#0A2E6E] flex items-center justify-center mb-3">
-            <Users className="w-5 h-5" />
-          </div>
-          <h3 className="font-bold text-[#0A2E6E] group-hover:text-[#155EEF] transition-colors">
-            Nossa Família
-          </h3>
-          <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-            {isCoreFamilyMember
-              ? 'Cadastro único anti-duplicidade, membros em Angola e no exterior, e árvore genealógica.'
-              : 'Conheça a história, os valores e as raízes da Família Ne Nkanga na Aldeia Tanga.'}
-          </p>
-        </button>
+      {/* 2 Focused Cards on Início: Nossa Família (Alternating Names & Photos) + Nossos Eventos (Planned Future Events) */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        {/* Card 1: Nossa Família with Smooth Alternating Showcase */}
+        <div className="bg-white border border-[#DCE6F5] rounded-2xl p-5 flex flex-col justify-between gap-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-lg bg-[#DCEEFF] text-[#0A2E6E] flex items-center justify-center shrink-0">
+                <Users className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-bold text-[#0A2E6E] text-base">Nossa Família</h3>
+                <p className="text-xs text-slate-500 tabular-nums">
+                  {familyShowcaseMembers.length}{' '}
+                  {familyShowcaseMembers.length === 1 ? 'familiar registado' : 'familiares registados'}
+                </p>
+              </div>
+            </div>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('redesocial')}
-          className="text-left bg-white border border-[#DCE6F5] hover:border-[#155EEF]/50 rounded-xl p-5 transition-colors group"
-        >
-          <div className="w-10 h-10 rounded-lg bg-[#FFF8E6] text-[#0A2E6E] flex items-center justify-center mb-3">
-            <MessageSquare className="w-5 h-5 text-[#F4B400]" />
+            {familyShowcaseMembers.length > 1 && (
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setShowcaseIdx(
+                      (prev) =>
+                        (prev - 1 + familyShowcaseMembers.length) %
+                        familyShowcaseMembers.length
+                    )
+                  }
+                  aria-label="Familiar anterior"
+                  className="p-1.5 rounded-lg border border-[#DCE6F5] text-[#0A2E6E] hover:bg-[#F2F6FC] transition-colors"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setShowcaseIdx((prev) => (prev + 1) % familyShowcaseMembers.length)
+                  }
+                  aria-label="Próximo familiar"
+                  className="p-1.5 rounded-lg border border-[#DCE6F5] text-[#0A2E6E] hover:bg-[#F2F6FC] transition-colors"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
           </div>
-          <h3 className="font-bold text-[#0A2E6E] group-hover:text-[#155EEF] transition-colors">
-            Rede Social & Conversas
-          </h3>
-          <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-            Publicações com fotos até 15 MB, reações, comentários e chat direto entre membros online.
-          </p>
-        </button>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('eventos')}
-          className="text-left bg-white border border-[#DCE6F5] hover:border-emerald-600/40 rounded-xl p-5 transition-colors group"
-        >
-          <div className="w-10 h-10 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center mb-3">
-            <Calendar className="w-5 h-5" />
-          </div>
-          <h3 className="font-bold text-[#0A2E6E] group-hover:text-emerald-700 transition-colors">
-            Nossos Eventos
-          </h3>
-          <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-            Acompanhe o histórico familiar, assembleias em Tanga e encontros da diáspora.
-          </p>
-        </button>
+          {activeShowcaseMember ? (
+            <div
+              key={activeShowcaseMember.key}
+              className="animate-family-swap p-3.5 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] flex items-center gap-3.5"
+            >
+              <div className="w-14 h-14 rounded-full bg-white border-2 border-[#F4B400] overflow-hidden flex items-center justify-center font-bold text-sm text-[#0A2E6E] shrink-0">
+                {activeShowcaseMember.photoUrl ? (
+                  <FamilyImage
+                    src={activeShowcaseMember.photoUrl}
+                    alt={activeShowcaseMember.fullName}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  activeShowcaseMember.fullName.slice(0, 2).toUpperCase()
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <p className="text-sm font-bold text-[#0A2E6E] truncate">
+                    {activeShowcaseMember.fullName}
+                  </p>
+                  {activeShowcaseMember.username && (
+                    <span className="text-[11px] font-mono text-[#155EEF]">
+                      @{activeShowcaseMember.username}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-600 truncate mt-0.5">
+                  Família {activeShowcaseMember.familyName} · Aldeia {activeShowcaseMember.village}
+                </p>
+                <p className="text-[11px] font-semibold text-[#155EEF] mt-0.5">
+                  {activeShowcaseMember.generationLabel} · {activeShowcaseMember.lineageLabel}
+                </p>
+              </div>
+            </div>
+          ) : (
+            <div className="p-4 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] text-xs text-slate-600">
+              {isCoreFamilyMember
+                ? 'Cadastre membros da família para os ver em destaque rotativo com foto e nome.'
+                : `Conheça as raízes e a comunidade da Família ${settings.familyName}.`}
+            </div>
+          )}
 
-        <button
-          type="button"
-          onClick={() => onNavigate(isCoreFamilyMember ? 'documentos' : 'comunicacoes')}
-          className="text-left bg-white border border-[#DCE6F5] hover:border-[#155EEF]/50 rounded-xl p-5 transition-colors group"
-        >
-          <div className="w-10 h-10 rounded-lg bg-indigo-50 text-[#155EEF] flex items-center justify-center mb-3">
-            <FileText className="w-5 h-5" />
+          <div className="flex items-center justify-between gap-2 pt-1">
+            {familyShowcaseMembers.length > 1 ? (
+              <span className="text-[11px] text-slate-500 tabular-nums">
+                {(showcaseIdx % familyShowcaseMembers.length) + 1} de {familyShowcaseMembers.length}
+              </span>
+            ) : (
+              <span />
+            )}
+            <button
+              type="button"
+              onClick={() => onNavigate(isCoreFamilyMember ? 'membros' : 'familia')}
+              className="inline-flex items-center gap-1.5 text-xs font-bold text-[#155EEF] hover:text-[#0A2E6E] transition-colors"
+            >
+              <span>{isCoreFamilyMember ? 'Abrir Membros & Árvore' : 'Ver Nossa Família'}</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
           </div>
-          <h3 className="font-bold text-[#0A2E6E] group-hover:text-[#155EEF] transition-colors">
-            {isCoreFamilyMember ? 'Nossos Documentos' : 'Comunicações'}
-          </h3>
-          <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-            {isCoreFamilyMember
-              ? 'Ficheiros protegidos da família com pedido de liberação para festas e relatórios PDF.'
-              : 'Leia os avisos e comunicados oficiais enviados pela liderança da família.'}
-          </p>
-        </button>
+        </div>
+
+        {/* Card 2: Nossos Eventos (Planned Future Events with Dates & Locations) */}
+        <div className="bg-white border border-[#DCE6F5] rounded-2xl p-5 flex flex-col justify-between gap-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+                <Calendar className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-bold text-[#0A2E6E] text-base">Nossos Eventos</h3>
+                <p className="text-xs text-slate-500 tabular-nums">
+                  {plannedFutureEvents.length === 0
+                    ? 'Agenda de eventos futuros'
+                    : `${plannedFutureEvents.length} ${
+                        plannedFutureEvents.length === 1
+                          ? 'evento planeado / futuro'
+                          : 'eventos planeados / futuros'
+                      }`}
+                </p>
+              </div>
+            </div>
+
+            {isCoreFamilyMember && (
+              <button
+                type="button"
+                onClick={() =>
+                  onPlanFutureEvent ? onPlanFutureEvent() : onNavigate('eventos')
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs font-bold hover:bg-[#E0A300] transition-colors shrink-0 whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Planear Evento</span>
+              </button>
+            )}
+          </div>
+
+          {plannedFutureEvents.length === 0 ? (
+            <div className="p-4 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] text-xs text-slate-600 leading-relaxed">
+              Ainda não há eventos futuros planeados. Clique em{' '}
+              <strong>Planear Evento</strong> para definir data, hora e local do próximo encontro familiar.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {plannedFutureEvents.slice(0, 3).map((ev) => (
+                <div
+                  key={ev.id}
+                  className="p-3 rounded-xl bg-emerald-50/50 border border-emerald-200/80 flex items-start justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-[#0A2E6E] truncate">{ev.title}</p>
+                    <p className="text-[11px] text-slate-600 flex items-center gap-1 truncate mt-0.5">
+                      <MapPin className="w-3 h-3 text-emerald-700 shrink-0" />
+                      <span className="truncate">{ev.location}</span>
+                    </p>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <span className="inline-block font-mono text-[11px] font-bold text-emerald-800 bg-white border border-emerald-200 px-2 py-0.5 rounded tabular-nums">
+                      {ev.date}
+                    </span>
+                    {ev.plannedTime && (
+                      <span className="block text-[10px] font-mono text-slate-500 mt-0.5 tabular-nums">
+                        {ev.plannedTime}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <span className="text-[11px] text-slate-500 tabular-nums">
+              {events.length} registos totais
+            </span>
+            <button
+              type="button"
+              onClick={() => onNavigate('eventos')}
+              className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 hover:text-[#0A2E6E] transition-colors"
+            >
+              <span>Ver Todos os Eventos</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* Live Family Feed Section (All Posts on Início) */}

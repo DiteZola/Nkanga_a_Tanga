@@ -70,6 +70,18 @@ import { FamilyImage } from './FamilyImage';
 import { openOrDownloadFamilyMedia } from '../lib/mediaResolver';
 import { cloneFileToMemory, uploadFamilyImage } from '../lib/mediaUpload';
 import { isValidUsername, normalizeUsernameInput } from '../lib/usernameIndex';
+import {
+  analyzeFamilyIntelligence,
+  extractUniqueFamilyNames,
+  extractUniqueVillages,
+  findExactMemberMatchByName,
+  GenerationConflict,
+  LineageSuggestion,
+  organizeMembersByGeneration,
+  suggestMatchingMembers,
+  UnlinkedParentMatch,
+  UnlinkedSpouseMatch,
+} from '../lib/familyIntelligence';
 import { generateMemberLineagePDF, generateMembersPDF } from '../lib/pdfGenerator';
 import {
   CustomFieldType,
@@ -259,6 +271,8 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const [editError, setEditError] = useState<string | null>(null);
 
   // Persisted Kinship Tagging State
+  const [kinSearchQuery, setKinSearchQuery] = useState('');
+  const [showKinSuggestions, setShowKinSuggestions] = useState(false);
   const [kinToMemberId, setKinToMemberId] = useState('');
   const [kinPresetLabel, setKinPresetLabel] = useState(KINSHIP_DEGREE_PRESETS[0].label);
   const [kinCustomLabel, setKinCustomLabel] = useState('');
@@ -266,6 +280,8 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const [savingKinship, setSavingKinship] = useState(false);
   const [kinError, setKinError] = useState<string | null>(null);
   const [kinSuccess, setKinSuccess] = useState<string | null>(null);
+  const [fixingScenarioKey, setFixingScenarioKey] = useState<string | null>(null);
+  const [scenarioFeedback, setScenarioFeedback] = useState<string | null>(null);
 
   // Isolated PII Contact fields
   const [documentType, setDocumentType] = useState<DocumentType>('BI');
@@ -396,10 +412,54 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     return members.filter((m) => m.normalizedName.includes(q)).slice(0, 6);
   }, [members, spouseNameInput]);
 
-  // Automatic Lineage Classification based on selected Mother/Father or manual link
+  const familyNameSuggestions = useMemo(
+    () => extractUniqueFamilyNames(members, directory, settings),
+    [members, directory, settings]
+  );
+
+  const villageSuggestions = useMemo(
+    () => extractUniqueVillages(members, directory, settings),
+    [members, directory, settings]
+  );
+
+  const generationGroups = useMemo(
+    () => organizeMembersByGeneration(members),
+    [members]
+  );
+
+  const intelligence = useMemo(
+    () =>
+      analyzeFamilyIntelligence(
+        members,
+        kinshipAssertions,
+        events,
+        posts,
+        memberDocuments,
+        settings
+      ),
+    [members, kinshipAssertions, events, posts, memberDocuments, settings]
+  );
+
+  const matchedFatherByName = useMemo(
+    () =>
+      fatherId
+        ? membersById.get(fatherId)
+        : findExactMemberMatchByName(fatherNameInput, members, 'M'),
+    [fatherId, fatherNameInput, members, membersById]
+  );
+
+  const matchedMotherByName = useMemo(
+    () =>
+      motherId
+        ? membersById.get(motherId)
+        : findExactMemberMatchByName(motherNameInput, members, 'F'),
+    [motherId, motherNameInput, members, membersById]
+  );
+
+  // Automatic Lineage Classification based on selected/matched Mother/Father or manual link
   const recognizedLineage = useMemo(() => {
-    const selectedFather = fatherId ? membersById.get(fatherId) : undefined;
-    const selectedMother = motherId ? membersById.get(motherId) : undefined;
+    const selectedFather = matchedFatherByName;
+    const selectedMother = matchedMotherByName;
     if (selectedFather || selectedMother) {
       return inferLineageFromParents({
         motherLineage: selectedMother?.lineageType,
@@ -410,7 +470,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       });
     }
     return LINEAGE_DEFINITIONS[manualLineageType];
-  }, [fatherId, motherId, membersById, manualLineageType]);
+  }, [matchedFatherByName, matchedMotherByName, manualLineageType]);
 
   // Kinship relations for currently viewed member
   const selectedMemberKinship = useMemo(() => {
@@ -690,6 +750,8 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       });
       void kinId;
       setKinToMemberId('');
+      setKinSearchQuery('');
+      setShowKinSuggestions(false);
       setKinCustomLabel('');
       setKinNotes('');
       setKinSuccess(
@@ -1189,6 +1251,40 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       const memberId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const nextIndex = members.length + 1;
       const memberCode = `NNK-${String(nextIndex).padStart(3, '0')}`;
+      const resolvedFather =
+        (fatherId ? membersById.get(fatherId) : undefined) ||
+        findExactMemberMatchByName(fatherNameInput, members, 'M');
+      const resolvedMother =
+        (motherId ? membersById.get(motherId) : undefined) ||
+        findExactMemberMatchByName(motherNameInput, members, 'F');
+      const effectiveFatherId = resolvedFather?.id || '';
+      const effectiveMotherId = resolvedMother?.id || '';
+
+      const effectiveFatherName =
+        sanitizeField(resolvedFather?.fullName || fatherNameInput, FIELD_LIMITS.fullName);
+      const effectiveMotherName =
+        sanitizeField(resolvedMother?.fullName || motherNameInput, FIELD_LIMITS.fullName);
+      const effectiveFatherFamily =
+        sanitizeField(
+          fatherFamilyName.trim() || resolvedFather?.familyName || '',
+          FIELD_LIMITS.familyName
+        );
+      const effectiveMotherFamily =
+        sanitizeField(
+          motherFamilyName.trim() || resolvedMother?.familyName || '',
+          FIELD_LIMITS.familyName
+        );
+      const effectiveFatherVillage =
+        sanitizeField(
+          fatherVillage.trim() || resolvedFather?.originVillage || '',
+          FIELD_LIMITS.originVillage
+        );
+      const effectiveMotherVillage =
+        sanitizeField(
+          motherVillage.trim() || resolvedMother?.originVillage || '',
+          FIELD_LIMITS.originVillage
+        );
+
       const cleanCountry =
         sanitizeField(residesInAngola ? 'Angola' : country, FIELD_LIMITS.country) || 'Angola';
       const cleanCity =
@@ -1199,8 +1295,6 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         sanitizeField(originVillage, FIELD_LIMITS.originVillage) || 'Tanga';
       const cleanFamilyName =
         sanitizeField(memberFamilyName, FIELD_LIMITS.familyName) || settings.familyName;
-      const cleanFatherFamily = sanitizeField(fatherFamilyName, FIELD_LIMITS.familyName);
-      const cleanMotherFamily = sanitizeField(motherFamilyName, FIELD_LIMITS.familyName);
 
       const resolvedAccessStatus: PlatformAccessStatus =
         vitalStatus === 'deceased' ? 'offline_no_phone' : platformAccessStatus;
@@ -1215,16 +1309,28 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       const now = serverTimestamp();
 
       const cleanCustom = sanitizeCustomFields(customFields);
-      const cleanSpouseIds = Array.from(new Set(spouseIds)).slice(0, 10);
+      const rawSpouseTexts = [
+        ...spouseNames.map((n) => sanitizeField(n, 140)).filter(Boolean),
+        ...(spouseNameInput.trim() ? [sanitizeField(spouseNameInput, 140)] : []),
+      ];
+      const autoMatchedSpouseIds: string[] = [];
+      const externalSpouseList: string[] = [];
+      for (const spText of rawSpouseTexts) {
+        const matched = findExactMemberMatchByName(spText, members);
+        if (matched) {
+          autoMatchedSpouseIds.push(matched.id);
+        } else {
+          externalSpouseList.push(spText);
+        }
+      }
+      const cleanSpouseIds = Array.from(
+        new Set([...spouseIds, ...autoMatchedSpouseIds])
+      ).slice(0, 10);
       const linkedSpNames = cleanSpouseIds
         .map((id) => membersById.get(id)?.fullName || '')
         .filter(Boolean);
       const cleanSpouseNames = Array.from(
-        new Set([
-          ...linkedSpNames,
-          ...spouseNames.map((n) => sanitizeField(n, 140)).filter(Boolean),
-          ...(spouseNameInput.trim() ? [sanitizeField(spouseNameInput, 140)] : []),
-        ])
+        new Set([...linkedSpNames, ...externalSpouseList])
       ).slice(0, 10);
 
       batch.set(doc(db, 'members', memberId), {
@@ -1234,8 +1340,8 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         normalizedName: normalizeText(cleanName),
         ...(cleanUsername ? { username: cleanUsername } : {}),
         familyName: cleanFamilyName,
-        ...(cleanFatherFamily ? { fatherFamilyName: cleanFatherFamily } : {}),
-        ...(cleanMotherFamily ? { motherFamilyName: cleanMotherFamily } : {}),
+        ...(effectiveFatherFamily ? { fatherFamilyName: effectiveFatherFamily } : {}),
+        ...(effectiveMotherFamily ? { motherFamilyName: effectiveMotherFamily } : {}),
         lineageType: recognizedLineage.lineageType,
         gender,
         birthDate: birthDate.trim(),
@@ -1249,23 +1355,15 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         platformAccessStatus: resolvedAccessStatus,
         generation: Number(generation),
         branchName: cleanBranch,
-        ...(fatherId ? { fatherId } : {}),
-        ...(motherId ? { motherId } : {}),
+        ...(effectiveFatherId ? { fatherId: effectiveFatherId } : {}),
+        ...(effectiveMotherId ? { motherId: effectiveMotherId } : {}),
         ...(cleanSpouseIds[0] ? { spouseId: cleanSpouseIds[0] } : {}),
         ...(cleanSpouseIds.length > 0 ? { spouseIds: cleanSpouseIds } : {}),
         ...(cleanSpouseNames.length > 0 ? { spouseNames: cleanSpouseNames } : {}),
-        ...(fatherNameInput.trim()
-          ? { fatherName: sanitizeField(fatherNameInput, FIELD_LIMITS.fullName) }
-          : {}),
-        ...(motherNameInput.trim()
-          ? { motherName: sanitizeField(motherNameInput, FIELD_LIMITS.fullName) }
-          : {}),
-        ...(fatherVillage.trim()
-          ? { fatherVillage: sanitizeField(fatherVillage, FIELD_LIMITS.originVillage) }
-          : {}),
-        ...(motherVillage.trim()
-          ? { motherVillage: sanitizeField(motherVillage, FIELD_LIMITS.originVillage) }
-          : {}),
+        ...(effectiveFatherName ? { fatherName: effectiveFatherName } : {}),
+        ...(effectiveMotherName ? { motherName: effectiveMotherName } : {}),
+        ...(effectiveFatherVillage ? { fatherVillage: effectiveFatherVillage } : {}),
+        ...(effectiveMotherVillage ? { motherVillage: effectiveMotherVillage } : {}),
         residesInAngola,
         country: cleanCountry,
         provinceOrCity: cleanCity,
@@ -1288,6 +1386,99 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         createdAt: now,
         updatedAt: now,
       });
+
+      const createdByNameClean =
+        sanitizeField(currentUser?.displayName || 'Membro Familiar', 120) || 'Membro Familiar';
+
+      if (resolvedFather) {
+        batch.set(doc(collection(db, 'kinshipAssertions')), {
+          familyId: FAMILY_ID,
+          fromMemberId: memberId,
+          fromMemberName: cleanName,
+          toMemberId: resolvedFather.id,
+          toMemberName: sanitizeField(resolvedFather.fullName, FIELD_LIMITS.fullName),
+          relationLabel: 'Pai',
+          reverseRelationLabel: 'Filho(a)',
+          notes: 'Ligação automática detetada no cadastro.',
+          createdByUid: currentUid,
+          createdByName: createdByNameClean,
+          createdAt: now,
+        });
+      }
+
+      if (resolvedMother) {
+        batch.set(doc(collection(db, 'kinshipAssertions')), {
+          familyId: FAMILY_ID,
+          fromMemberId: memberId,
+          fromMemberName: cleanName,
+          toMemberId: resolvedMother.id,
+          toMemberName: sanitizeField(resolvedMother.fullName, FIELD_LIMITS.fullName),
+          relationLabel: 'Mãe',
+          reverseRelationLabel: 'Filho(a)',
+          notes: 'Ligação automática detetada no cadastro.',
+          createdByUid: currentUid,
+          createdByName: createdByNameClean,
+          createdAt: now,
+        });
+      }
+
+      for (const spId of cleanSpouseIds) {
+        const spMember = membersById.get(spId);
+        if (!spMember) continue;
+        batch.set(doc(collection(db, 'kinshipAssertions')), {
+          familyId: FAMILY_ID,
+          fromMemberId: memberId,
+          fromMemberName: cleanName,
+          toMemberId: spMember.id,
+          toMemberName: sanitizeField(spMember.fullName, FIELD_LIMITS.fullName),
+          relationLabel: 'Cônjuge (Esposo/Esposa)',
+          reverseRelationLabel: 'Cônjuge (Esposo/Esposa)',
+          notes: 'Ligação conjugal automática detetada no cadastro.',
+          createdByUid: currentUid,
+          createdByName: createdByNameClean,
+          createdAt: now,
+        });
+        if (canManageAll || spMember.createdBy === currentUid) {
+          const partnerSpouseIds = Array.from(
+            new Set([...getMemberSpouseIds(spMember), memberId])
+          ).slice(0, 10);
+          const partnerSpouseNames = Array.from(
+            new Set([...(spMember.spouseNames || []), cleanName])
+          ).slice(0, 10);
+          batch.update(doc(db, 'members', spMember.id), {
+            spouseIds: partnerSpouseIds,
+            spouseNames: partnerSpouseNames,
+            ...(partnerSpouseIds[0] ? { spouseId: partnerSpouseIds[0] } : {}),
+            updatedAt: now,
+          });
+        }
+      }
+
+      // Automatically identify siblings sharing the same father or mother
+      if (effectiveFatherId || effectiveMotherId) {
+        const existingSiblings = members
+          .filter(
+            (m) =>
+              (effectiveFatherId && m.fatherId === effectiveFatherId) ||
+              (effectiveMotherId && m.motherId === effectiveMotherId)
+          )
+          .slice(0, 10);
+        for (const sib of existingSiblings) {
+          batch.set(doc(collection(db, 'kinshipAssertions')), {
+            familyId: FAMILY_ID,
+            fromMemberId: memberId,
+            fromMemberName: cleanName,
+            toMemberId: sib.id,
+            toMemberName: sanitizeField(sib.fullName, FIELD_LIMITS.fullName),
+            relationLabel: 'Irmão / Irmã',
+            reverseRelationLabel: 'Irmão / Irmã',
+            notes: 'Irmandade detetada automaticamente pelos pais em comum.',
+            createdByUid: currentUid,
+            createdByName: createdByNameClean,
+            createdAt: now,
+          });
+        }
+      }
 
       if (vitalStatus === 'deceased') {
         const memEventId = `evt_mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -1353,10 +1544,15 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
 
       await batch.commit();
 
+      const linkedSummaryParts: string[] = [];
+      if (resolvedFather) linkedSummaryParts.push(`Pai: ${resolvedFather.fullName}`);
+      if (resolvedMother) linkedSummaryParts.push(`Mãe: ${resolvedMother.fullName}`);
+      if (cleanSpouseIds.length > 0) linkedSummaryParts.push(`${cleanSpouseIds.length} cônjuge(s)`);
+
       setFormSuccess(
-        `Membro "${cleanName}" registado como ${recognizedLineage.label} sob o código único ${memberCode}${
-          vitalStatus === 'deceased' ? ' e preservado na História da Família.' : '.'
-        }`
+        `Membro "${cleanName}" registado como ${recognizedLineage.label} sob o código único ${memberCode}` +
+          (linkedSummaryParts.length > 0 ? ` (${linkedSummaryParts.join(', ')} ligados)` : '') +
+          (vitalStatus === 'deceased' ? ' e preservado na História da Família.' : '.')
       );
       setFullName('');
       setUsernameInput('');
@@ -1408,11 +1604,175 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     }
   };
 
+  const handleFixUnlinkedParent = async (match: UnlinkedParentMatch) => {
+    const key = `parent_${match.child.id}_${match.role}`;
+    setFixingScenarioKey(key);
+    setScenarioFeedback(null);
+    try {
+      const now = serverTimestamp();
+      const batch = writeBatch(db);
+      if (canManageAll || match.child.createdBy === currentUid || match.child.linkedUid === currentUid) {
+        batch.update(doc(db, 'members', match.child.id), {
+          ...(match.role === 'Pai'
+            ? {
+                fatherId: match.matchedParent.id,
+                fatherName: match.matchedParent.fullName,
+                ...(match.matchedParent.familyName ? { fatherFamilyName: match.matchedParent.familyName } : {}),
+                ...(match.matchedParent.originVillage ? { fatherVillage: match.matchedParent.originVillage } : {}),
+              }
+            : {
+                motherId: match.matchedParent.id,
+                motherName: match.matchedParent.fullName,
+                ...(match.matchedParent.familyName ? { motherFamilyName: match.matchedParent.familyName } : {}),
+                ...(match.matchedParent.originVillage ? { motherVillage: match.matchedParent.originVillage } : {}),
+              }),
+          updatedAt: now,
+        });
+      }
+      batch.set(doc(collection(db, 'kinshipAssertions')), {
+        familyId: FAMILY_ID,
+        fromMemberId: match.child.id,
+        fromMemberName: sanitizeField(match.child.fullName, FIELD_LIMITS.fullName),
+        toMemberId: match.matchedParent.id,
+        toMemberName: sanitizeField(match.matchedParent.fullName, FIELD_LIMITS.fullName),
+        relationLabel: match.role,
+        reverseRelationLabel: 'Filho(a)',
+        notes: 'Ligação corrigida pelo Motor de Inteligência Familiar.',
+        createdByUid: currentUid,
+        createdByName: sanitizeField(currentUser?.displayName || 'Membro Familiar', 120),
+        createdAt: now,
+      });
+      await batch.commit();
+      setScenarioFeedback(
+        `${match.matchedParent.fullName} ligado(a) como ${match.role} de ${match.child.fullName}.`
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `members/${match.child.id}`);
+    } finally {
+      setFixingScenarioKey(null);
+    }
+  };
+
+  const handleFixUnlinkedSpouse = async (match: UnlinkedSpouseMatch) => {
+    const key = `spouse_${match.member.id}_${match.matchedSpouse.id}`;
+    setFixingScenarioKey(key);
+    setScenarioFeedback(null);
+    try {
+      const now = serverTimestamp();
+      const batch = writeBatch(db);
+      if (canManageAll || match.member.createdBy === currentUid || match.member.linkedUid === currentUid) {
+        const nextIdsA = Array.from(
+          new Set([...getMemberSpouseIds(match.member), match.matchedSpouse.id])
+        ).slice(0, 10);
+        const nextNamesA = Array.from(
+          new Set([...(match.member.spouseNames || []), match.matchedSpouse.fullName])
+        ).slice(0, 10);
+        batch.update(doc(db, 'members', match.member.id), {
+          spouseIds: nextIdsA,
+          spouseNames: nextNamesA,
+          ...(nextIdsA[0] ? { spouseId: nextIdsA[0] } : {}),
+          updatedAt: now,
+        });
+      }
+      if (
+        canManageAll ||
+        match.matchedSpouse.createdBy === currentUid ||
+        match.matchedSpouse.linkedUid === currentUid
+      ) {
+        const nextIdsB = Array.from(
+          new Set([...getMemberSpouseIds(match.matchedSpouse), match.member.id])
+        ).slice(0, 10);
+        const nextNamesB = Array.from(
+          new Set([...(match.matchedSpouse.spouseNames || []), match.member.fullName])
+        ).slice(0, 10);
+        batch.update(doc(db, 'members', match.matchedSpouse.id), {
+          spouseIds: nextIdsB,
+          spouseNames: nextNamesB,
+          ...(nextIdsB[0] ? { spouseId: nextIdsB[0] } : {}),
+          updatedAt: now,
+        });
+      }
+      batch.set(doc(collection(db, 'kinshipAssertions')), {
+        familyId: FAMILY_ID,
+        fromMemberId: match.member.id,
+        fromMemberName: sanitizeField(match.member.fullName, FIELD_LIMITS.fullName),
+        toMemberId: match.matchedSpouse.id,
+        toMemberName: sanitizeField(match.matchedSpouse.fullName, FIELD_LIMITS.fullName),
+        relationLabel: 'Cônjuge (Esposo/Esposa)',
+        reverseRelationLabel: 'Cônjuge (Esposo/Esposa)',
+        notes: 'Vínculo conjugal sincronizado pelo Motor Familiar.',
+        createdByUid: currentUid,
+        createdByName: sanitizeField(currentUser?.displayName || 'Membro Familiar', 120),
+        createdAt: now,
+      });
+      await batch.commit();
+      setScenarioFeedback(
+        `União conjugal entre ${match.member.fullName} e ${match.matchedSpouse.fullName} sincronizada.`
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `members/${match.member.id}`);
+    } finally {
+      setFixingScenarioKey(null);
+    }
+  };
+
+  const handleFixGenerationConflict = async (conflict: GenerationConflict) => {
+    if (!canManageAll) return;
+    const key = `gen_${conflict.child.id}`;
+    setFixingScenarioKey(key);
+    setScenarioFeedback(null);
+    try {
+      await updateDoc(doc(db, 'members', conflict.child.id), {
+        generation: conflict.suggestedGeneration,
+        updatedAt: serverTimestamp(),
+      });
+      setScenarioFeedback(
+        `Geração de ${conflict.child.fullName} ajustada para ${conflict.suggestedGeneration}ª Geração.`
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `members/${conflict.child.id}`);
+    } finally {
+      setFixingScenarioKey(null);
+    }
+  };
+
+  const handleFixLineageSuggestion = async (item: LineageSuggestion) => {
+    if (!canManageAll && item.member.createdBy !== currentUid) return;
+    const key = `lin_${item.member.id}`;
+    setFixingScenarioKey(key);
+    setScenarioFeedback(null);
+    try {
+      await updateDoc(doc(db, 'members', item.member.id), {
+        lineageType: item.suggestedLineage,
+        updatedAt: serverTimestamp(),
+      });
+      setScenarioFeedback(
+        `Linhagem de ${item.member.fullName} atualizada para ${getLineageShortLabel(
+          item.suggestedLineage
+        )}.`
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `members/${item.member.id}`);
+    } finally {
+      setFixingScenarioKey(null);
+    }
+  };
+
   const angolaMembers = members.filter((m) => m.residesInAngola).length;
   const diasporaMembers = members.length - angolaMembers;
 
   return (
     <div className="space-y-6">
+      <datalist id="members-family-suggestions">
+        {familyNameSuggestions.map((fname) => (
+          <option key={fname} value={fname} />
+        ))}
+      </datalist>
+      <datalist id="members-village-suggestions">
+        {villageSuggestions.map((vname) => (
+          <option key={vname} value={vname} />
+        ))}
+      </datalist>
       {/* Header & Sub-Navigation */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
@@ -2087,25 +2447,62 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                     </p>
                   )}
 
-                  {/* Inline Kinship Tagging Form */}
+                  {/* Inline Kinship Tagging Form with Smart Member Suggestions */}
                   <div className="pt-3 border-t border-slate-100 space-y-2 text-xs">
                     <p className="font-bold text-[#0A2E6E]">Identificar & Gravar Parentesco</p>
                     {kinError && <p className="text-red-600 text-[11px]">{kinError}</p>}
-                    {kinSuccess && <p className="text-emerald-700 text-[11px] font-semibold">{kinSuccess}</p>}
-                    <select
-                      value={kinToMemberId}
-                      onChange={(e) => setKinToMemberId(e.target.value)}
-                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
-                    >
-                      <option value="">Selecionar outro membro...</option>
-                      {members
-                        .filter((m) => m.id !== identifiedMember.id)
-                        .map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.fullName} ({m.memberCode})
-                          </option>
-                        ))}
-                    </select>
+                    {kinSuccess && (
+                      <p className="text-emerald-700 text-[11px] font-semibold">{kinSuccess}</p>
+                    )}
+                    <div className="relative">
+                      <input
+                        type="text"
+                        value={kinSearchQuery}
+                        onFocus={() => setShowKinSuggestions(true)}
+                        onBlur={() => setTimeout(() => setShowKinSuggestions(false), 180)}
+                        onChange={(e) => {
+                          setKinSearchQuery(e.target.value);
+                          setKinToMemberId('');
+                          setShowKinSuggestions(true);
+                        }}
+                        placeholder="Escreva o início do nome do familiar..."
+                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
+                      />
+                      {kinToMemberId && (
+                        <span className="text-[10px] font-bold text-emerald-700 mt-0.5 block">
+                          Selecionado: {membersById.get(kinToMemberId)?.fullName} (
+                          {membersById.get(kinToMemberId)?.memberCode})
+                        </span>
+                      )}
+                      {showKinSuggestions && (
+                        <div className="absolute left-0 right-0 top-full mt-1 z-20 bg-white border border-slate-200 rounded-lg shadow-lg max-h-44 overflow-y-auto divide-y divide-slate-100">
+                          {suggestMatchingMembers(kinSearchQuery, members, directory, [
+                            identifiedMember.id,
+                          ])
+                            .filter((s) => Boolean(s.memberId))
+                            .map((s) => (
+                              <button
+                                key={s.memberId}
+                                type="button"
+                                onMouseDown={() => {
+                                  if (!s.memberId) return;
+                                  setKinToMemberId(s.memberId);
+                                  setKinSearchQuery(s.fullName);
+                                  setShowKinSuggestions(false);
+                                }}
+                                className="w-full text-left px-2.5 py-1.5 hover:bg-blue-50 flex items-center justify-between gap-2"
+                              >
+                                <span className="font-semibold text-[#0A2E6E] truncate">
+                                  {s.fullName}
+                                </span>
+                                <span className="text-[10px] text-slate-500 shrink-0">
+                                  {s.memberCode} · Fam. {s.familyName}
+                                </span>
+                              </button>
+                            ))}
+                        </div>
+                      )}
+                    </div>
                     <select
                       value={kinPresetLabel}
                       onChange={(e) => setKinPresetLabel(e.target.value)}
@@ -2517,6 +2914,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                 </label>
                 <input
                   type="text"
+                  list="members-family-suggestions"
                   value={memberFamilyName}
                   onChange={(e) => setMemberFamilyName(e.target.value)}
                   maxLength={FIELD_LIMITS.familyName}
@@ -2737,6 +3135,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   </label>
                   <input
                     type="text"
+                    list="members-village-suggestions"
                     value={originVillage}
                     onChange={(e) => setOriginVillage(e.target.value)}
                     maxLength={FIELD_LIMITS.originVillage}
@@ -2765,9 +3164,9 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       maxLength={FIELD_LIMITS.fullName}
                       className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                     />
-                    {fatherId && (
+                    {matchedFatherByName && (
                       <span className="text-[10px] font-bold text-emerald-700 mt-0.5 block">
-                        Ligado a membro registado ({membersById.get(fatherId)?.memberCode})
+                        Ligado automaticamente a {matchedFatherByName.fullName} ({matchedFatherByName.memberCode})
                       </span>
                     )}
                   </div>
@@ -2803,6 +3202,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                     </label>
                     <input
                       type="text"
+                      list="members-family-suggestions"
                       value={fatherFamilyName}
                       onChange={(e) => setFatherFamilyName(e.target.value)}
                       placeholder="Ex: Ne Nkanga"
@@ -2816,6 +3216,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                     </label>
                     <input
                       type="text"
+                      list="members-village-suggestions"
                       value={fatherVillage}
                       onChange={(e) => setFatherVillage(e.target.value)}
                       placeholder="Ex: Tanga"
@@ -2845,9 +3246,9 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       maxLength={FIELD_LIMITS.fullName}
                       className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                     />
-                    {motherId && (
+                    {matchedMotherByName && (
                       <span className="text-[10px] font-bold text-emerald-700 mt-0.5 block">
-                        Ligada a membro registado ({membersById.get(motherId)?.memberCode})
+                        Ligada automaticamente a {matchedMotherByName.fullName} ({matchedMotherByName.memberCode})
                       </span>
                     )}
                   </div>
@@ -2883,6 +3284,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                     </label>
                     <input
                       type="text"
+                      list="members-family-suggestions"
                       value={motherFamilyName}
                       onChange={(e) => setMotherFamilyName(e.target.value)}
                       placeholder="Ex: Ne Nkanga"
@@ -2896,6 +3298,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                     </label>
                     <input
                       type="text"
+                      list="members-village-suggestions"
                       value={motherVillage}
                       onChange={(e) => setMotherVillage(e.target.value)}
                       placeholder="Ex: Tanga"
@@ -3355,7 +3758,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         </div>
       )}
 
-      {/* GENEALOGICAL TREE VIEW */}
+      {/* GENEALOGICAL TREE VIEW + DETERMINISTIC FAMILY INTELLIGENCE ENGINE */}
       {subView === 'tree' && (
         <div className="space-y-6">
           <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -3363,10 +3766,10 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
               <GitBranch className="w-5 h-5 text-[#155EEF] shrink-0" />
               <div>
                 <h2 className="text-base font-bold text-[#0A2E6E]">
-                  Árvore Genealógica por Gerações & Grau de Parentesco
+                  Árvore Genealógica por Gerações & Análise Inteligente da Família
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Clique num membro para destacar as relações e ver os graus de parentesco calculados automaticamente.
+                  Membros organizados estritamente por geração. Clique num membro para destacar os graus de parentesco ou resolver cenários detetados.
                 </p>
               </div>
             </div>
@@ -3381,20 +3784,233 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
             )}
           </div>
 
-          {generations.map((gen) => {
-            const genMembers = members
-              .filter((m) => m.generation === gen)
-              .sort((a, b) => a.fullName.localeCompare(b.fullName));
-            if (genMembers.length === 0) return null;
+          {/* Motor de Inteligência & Análise Familiar */}
+          <div className="bg-white border border-[#DCE6F5] rounded-2xl p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-[#0A2E6E]">
+                  Motor de Inteligência & Análise Familiar
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Deteção automática de vínculos parentais por ligar, cônjuges recíprocos, conflitos de geração, irmandade e coerência de linhagem.
+                </p>
+              </div>
+              <span className="px-2.5 py-1 rounded-md bg-[#F2F6FC] border border-[#DCE6F5] text-xs font-bold text-[#0A2E6E] tabular-nums w-fit">
+                {intelligence.summary.detectedScenariosCount === 0
+                  ? 'Dados Consistentes'
+                  : `${intelligence.summary.detectedScenariosCount} cenário(s) para ação`}
+              </span>
+            </div>
 
-            const genLabel =
-              gen === 1
-                ? '1ª Geração — Tronco Fundador & Anciãos'
-                : gen === 2
-                ? '2ª Geração — Filhos'
-                : gen === 3
-                ? '3ª Geração — Netos'
-                : `${gen}ª Geração — Descendentes`;
+            {scenarioFeedback && (
+              <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-800 flex items-center justify-between gap-2">
+                <span>{scenarioFeedback}</span>
+                <button
+                  type="button"
+                  onClick={() => setScenarioFeedback(null)}
+                  className="text-emerald-700 hover:underline shrink-0"
+                >
+                  Fechar
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5]">
+                <span className="text-slate-500 block">Total Analisado</span>
+                <strong className="text-lg font-bold text-[#0A2E6E] tabular-nums">
+                  {intelligence.summary.totalMembers}
+                </strong>
+              </div>
+              <div className="p-3 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5]">
+                <span className="text-slate-500 block">Gerações Mapeadas</span>
+                <strong className="text-lg font-bold text-[#0A2E6E] tabular-nums">
+                  {intelligence.summary.generationsCount}
+                </strong>
+              </div>
+              <div className="p-3 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5]">
+                <span className="text-slate-500 block">Pares Parentais Ligados</span>
+                <strong className="text-lg font-bold text-[#0A2E6E] tabular-nums">
+                  {intelligence.summary.linkedParentPairs}
+                </strong>
+              </div>
+              <div className="p-3 rounded-xl bg-[#FFF8E6] border border-[#F4B400]/40">
+                <span className="text-slate-600 block">Grupos de Irmãos</span>
+                <strong className="text-lg font-bold text-[#0A2E6E] tabular-nums">
+                  {intelligence.siblingGroups.length}
+                </strong>
+              </div>
+            </div>
+
+            {/* Scenarios Lists */}
+            {(intelligence.unlinkedParentMatches.length > 0 ||
+              intelligence.unlinkedSpouseMatches.length > 0 ||
+              intelligence.generationConflicts.length > 0 ||
+              intelligence.lineageSuggestions.length > 0) && (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+                {intelligence.unlinkedParentMatches.slice(0, 6).map((match) => {
+                  const k = `parent_${match.child.id}_${match.role}`;
+                  return (
+                    <div
+                      key={k}
+                      className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-bold text-[#0A2E6E]">
+                          {match.role} por ligar: {match.child.fullName}
+                        </p>
+                        <p className="text-slate-600">
+                          Nome "{match.typedName}" corresponde a{' '}
+                          <strong>{match.matchedParent.fullName}</strong> (
+                          {match.matchedParent.memberCode})
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={fixingScenarioKey === k}
+                        onClick={() => void handleFixUnlinkedParent(match)}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#155EEF] text-white font-bold hover:bg-[#0A2E6E] shrink-0"
+                      >
+                        {fixingScenarioKey === k ? 'A ligar...' : 'Ligar agora'}
+                      </button>
+                    </div>
+                  );
+                })}
+
+                {intelligence.unlinkedSpouseMatches.slice(0, 6).map((match) => {
+                  const k = `spouse_${match.member.id}_${match.matchedSpouse.id}`;
+                  return (
+                    <div
+                      key={k}
+                      className="p-3 rounded-xl bg-blue-50/70 border border-[#DCE6F5] flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-bold text-[#0A2E6E]">
+                          Cônjuge sem vínculo recíproco
+                        </p>
+                        <p className="text-slate-600">
+                          {match.member.fullName} & {match.matchedSpouse.fullName}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={fixingScenarioKey === k}
+                        onClick={() => void handleFixUnlinkedSpouse(match)}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#0A2E6E] text-white font-bold hover:bg-[#155EEF] shrink-0"
+                      >
+                        {fixingScenarioKey === k ? 'A sincronizar...' : 'Sincronizar cônjuge'}
+                      </button>
+                    </div>
+                  );
+                })}
+
+                {intelligence.generationConflicts.slice(0, 4).map((conf) => {
+                  const k = `gen_${conf.child.id}`;
+                  return (
+                    <div
+                      key={k}
+                      className="p-3 rounded-xl bg-red-50/70 border border-red-200 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-bold text-red-900">
+                          Conflito de geração: {conf.child.fullName}
+                        </p>
+                        <p className="text-red-800">
+                          Está na {conf.child.generation}ª Ger., mas {conf.relation} ({conf.parent.fullName}) está na {conf.parent.generation}ª Ger.
+                        </p>
+                      </div>
+                      {canManageAll && (
+                        <button
+                          type="button"
+                          disabled={fixingScenarioKey === k}
+                          onClick={() => void handleFixGenerationConflict(conf)}
+                          className="px-2.5 py-1.5 rounded-lg bg-red-700 text-white font-bold hover:bg-red-800 shrink-0"
+                        >
+                          {fixingScenarioKey === k
+                            ? 'A ajustar...'
+                            : `Mover p/ ${conf.suggestedGeneration}ª Ger.`}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {intelligence.lineageSuggestions.slice(0, 4).map((lin) => {
+                  const k = `lin_${lin.member.id}`;
+                  return (
+                    <div
+                      key={k}
+                      className="p-3 rounded-xl bg-[#FFF8E6] border border-[#F4B400]/40 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-bold text-[#0A2E6E]">
+                          Sugestão de linhagem: {lin.member.fullName}
+                        </p>
+                        <p className="text-slate-600">{lin.reason}</p>
+                      </div>
+                      {(canManageAll || lin.member.createdBy === currentUid) && (
+                        <button
+                          type="button"
+                          disabled={fixingScenarioKey === k}
+                          onClick={() => void handleFixLineageSuggestion(lin)}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#F4B400] text-[#0A2E6E] font-bold hover:bg-[#E0A300] shrink-0"
+                        >
+                          Aplicar linhagem
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Generational Breakdown & Completeness Snapshot */}
+            {intelligence.generationStats.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-1 text-xs">
+                {intelligence.generationStats.map((gs) => (
+                  <div
+                    key={gs.generation}
+                    className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1"
+                  >
+                    <p className="font-bold text-[#0A2E6E]">{gs.label}</p>
+                    <p className="text-slate-600 tabular-nums">
+                      {gs.total} membros · {gs.alive} vivos · {gs.deceased} em memória ·{' '}
+                      {gs.withPhotos} com foto · {gs.withBio} c/ biografia
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {intelligence.siblingGroups.length > 0 && (
+              <div className="text-xs text-slate-600 pt-1">
+                <strong className="text-[#0A2E6E]">Irmandades reconhecidas:</strong>{' '}
+                {intelligence.siblingGroups
+                  .slice(0, 4)
+                  .map((sg) => `${sg.parentName} (${sg.members.length} irmãos)`)
+                  .join(' · ')}
+              </div>
+            )}
+            {intelligence.incompleteProfiles.length > 0 && (
+              <div className="text-[11px] text-slate-500">
+                Registos com dados por completar:{' '}
+                <strong className="text-slate-700 tabular-nums">
+                  {intelligence.incompleteProfiles.length}
+                </strong>{' '}
+                (ex.:{' '}
+                {intelligence.incompleteProfiles
+                  .slice(0, 3)
+                  .map((p) => `${p.member.fullName}: falta ${p.missing[0]}`)
+                  .join('; ')}
+                ).
+              </div>
+            )}
+          </div>
+
+          {generationGroups.map((group) => {
+            const gen = group.generation;
+            const genMembers = group.members;
+            const genLabel = group.label;
 
             const focusedKinshipMap = new Map(
               treeFocusId
@@ -3679,6 +4295,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       </label>
                       <input
                         type="text"
+                        list="members-family-suggestions"
                         value={editFamilyName}
                         onChange={(e) => setEditFamilyName(e.target.value)}
                         maxLength={FIELD_LIMITS.familyName}
@@ -3701,6 +4318,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       </label>
                       <input
                         type="text"
+                        list="members-family-suggestions"
                         value={editFatherFamilyName}
                         onChange={(e) => setEditFatherFamilyName(e.target.value)}
                         maxLength={FIELD_LIMITS.familyName}
@@ -3713,6 +4331,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       </label>
                       <input
                         type="text"
+                        list="members-village-suggestions"
                         value={editFatherVillage}
                         onChange={(e) => setEditFatherVillage(e.target.value)}
                         maxLength={FIELD_LIMITS.originVillage}
@@ -3735,6 +4354,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       </label>
                       <input
                         type="text"
+                        list="members-family-suggestions"
                         value={editMotherFamilyName}
                         onChange={(e) => setEditMotherFamilyName(e.target.value)}
                         maxLength={FIELD_LIMITS.familyName}
@@ -3747,6 +4367,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       </label>
                       <input
                         type="text"
+                        list="members-village-suggestions"
                         value={editMotherVillage}
                         onChange={(e) => setEditMotherVillage(e.target.value)}
                         maxLength={FIELD_LIMITS.originVillage}

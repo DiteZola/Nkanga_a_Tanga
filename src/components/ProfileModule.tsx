@@ -1,15 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   EmailAuthProvider,
+  GoogleAuthProvider,
+  linkWithCredential,
   reauthenticateWithCredential,
-  sendPasswordResetEmail,
+  reauthenticateWithPopup,
   updatePassword,
   verifyBeforeUpdateEmail,
 } from 'firebase/auth';
 import {
   addDoc,
   collection,
+  deleteDoc,
   doc,
+  getDoc,
   serverTimestamp,
   updateDoc,
   writeBatch,
@@ -21,6 +25,7 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  HeartHandshake,
   KeyRound,
   Lock,
   Mail,
@@ -30,13 +35,34 @@ import {
   Save,
   Send,
   ShieldCheck,
+  Sparkles,
   Trash2,
   User as UserIcon,
+  UserPlus,
   Users,
 } from 'lucide-react';
-import { sanitizeField } from '../lib/antiDuplication';
+import {
+  buildIdentitySignature,
+  normalizeText,
+  sanitizeField,
+} from '../lib/antiDuplication';
+import {
+  extractUniqueFamilyNames,
+  extractUniqueVillages,
+  findExactMemberMatchByName,
+  MemberSuggestion,
+  suggestMatchingMembers,
+} from '../lib/familyIntelligence';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { getLineageBadgeClasses, getLineageShortLabel } from '../lib/lineage';
+import {
+  getInverseKinshipLabel,
+  getKinshipRelationsForMember,
+  getLineageBadgeClasses,
+  getLineageShortLabel,
+  getMemberSpouseIds,
+  inferLineageFromParents,
+} from '../lib/lineage';
+import { ensureLinkedFamilyMemberForUser } from '../lib/memberProvisioning';
 import { cloneFileToMemory, uploadFamilyImage } from '../lib/mediaUpload';
 import {
   claimOrUpdateUsernameIndex,
@@ -52,19 +78,28 @@ import {
   FamilyMember,
   FamilySettings,
   FIELD_LIMITS,
+  KinshipAssertion,
+  LineageType,
   MAX_IMAGE_UPLOAD_BYTES,
+  MemberDirectoryEntry,
   PasswordSupportRequest,
+  PlatformAccessStatus,
   UserAccount,
   UserRole,
+  VitalStatus,
 } from '../types/family';
 
 interface ProfileModuleProps {
   currentUser: UserAccount;
   settings: FamilySettings;
   members?: FamilyMember[];
+  directory?: MemberDirectoryEntry[];
+  kinshipAssertions?: KinshipAssertion[];
   passwordRequests?: PasswordSupportRequest[];
   onProfileUpdated: (updated: UserAccount) => void;
 }
+
+type RelativeRelationType = 'Pai' | 'Mãe' | 'Filho(a)' | 'Cônjuge' | 'Irmão / Irmã';
 
 const ROLE_LABELS: Record<UserRole, string> = {
   super_admin: 'Administrador Geral',
@@ -78,15 +113,37 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
   currentUser,
   settings,
   members = [],
+  directory = [],
+  kinshipAssertions = [],
   passwordRequests = [],
   onProfileUpdated,
 }) => {
   const linkedMember = useMemo(
     () =>
-      currentUser.linkedMemberId
+      (currentUser.linkedMemberId
         ? members.find((m) => m.id === currentUser.linkedMemberId)
-        : undefined,
-    [members, currentUser.linkedMemberId]
+        : undefined) || members.find((m) => m.linkedUid === currentUser.uid),
+    [members, currentUser.linkedMemberId, currentUser.uid]
+  );
+
+  const isCoreFamily =
+    currentUser.role === 'super_admin' ||
+    currentUser.role === 'elder' ||
+    (currentUser.profileCategory !== 'amigo' &&
+      currentUser.profileCategory !== 'convidado');
+
+  const isPrivilegedManager =
+    currentUser.role === 'super_admin' ||
+    currentUser.role === 'elder' ||
+    currentUser.role === 'secretary';
+
+  const familySuggestions = useMemo(
+    () => extractUniqueFamilyNames(members, directory, settings),
+    [members, directory, settings]
+  );
+  const villageSuggestions = useMemo(
+    () => extractUniqueVillages(members, directory, settings),
+    [members, directory, settings]
   );
 
   const [username, setUsername] = useState(currentUser.username || '');
@@ -102,11 +159,17 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
     currentUser.fatherFamilyName || ''
   );
   const [fatherVillage, setFatherVillage] = useState(currentUser.fatherVillage || '');
+  const [fatherId, setFatherId] = useState(linkedMember?.fatherId || '');
+  const [showFatherSug, setShowFatherSug] = useState(false);
+
   const [motherName, setMotherName] = useState(currentUser.motherName || '');
   const [motherFamilyName, setMotherFamilyName] = useState(
     currentUser.motherFamilyName || ''
   );
   const [motherVillage, setMotherVillage] = useState(currentUser.motherVillage || '');
+  const [motherId, setMotherId] = useState(linkedMember?.motherId || '');
+  const [showMotherSug, setShowMotherSug] = useState(false);
+
   const [country, setCountry] = useState(currentUser.country || 'Angola');
   const [provinceOrCity, setProvinceOrCity] = useState(
     currentUser.provinceOrCity || 'Luanda'
@@ -121,6 +184,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
   );
 
   const [occupation, setOccupation] = useState(linkedMember?.occupation || '');
+  const [biography, setBiography] = useState(linkedMember?.biography || '');
   const [autobiography, setAutobiography] = useState(linkedMember?.autobiography || '');
   const [customFields, setCustomFields] = useState<CustomMemberField[]>(
     linkedMember?.customFields || []
@@ -132,9 +196,34 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
   useEffect(() => {
     if (!linkedMember) return;
     setOccupation(linkedMember.occupation || '');
+    setBiography(linkedMember.biography || '');
     setAutobiography(linkedMember.autobiography || '');
     setCustomFields(linkedMember.customFields || []);
-  }, [linkedMember?.id, linkedMember?.occupation, linkedMember?.autobiography, linkedMember?.customFields]);
+    if (linkedMember.fatherId) setFatherId(linkedMember.fatherId);
+    if (linkedMember.motherId) setMotherId(linkedMember.motherId);
+  }, [
+    linkedMember?.id,
+    linkedMember?.occupation,
+    linkedMember?.biography,
+    linkedMember?.autobiography,
+    linkedMember?.customFields,
+    linkedMember?.fatherId,
+    linkedMember?.motherId,
+  ]);
+
+  const fatherNameSuggestions = useMemo(() => {
+    const exclude = linkedMember ? [linkedMember.id] : [];
+    return suggestMatchingMembers(fatherName, members, directory, exclude).filter(
+      (s) => s.gender === 'M' || !s.memberId
+    );
+  }, [fatherName, members, directory, linkedMember]);
+
+  const motherNameSuggestions = useMemo(() => {
+    const exclude = linkedMember ? [linkedMember.id] : [];
+    return suggestMatchingMembers(motherName, members, directory, exclude).filter(
+      (s) => s.gender === 'F' || !s.memberId
+    );
+  }, [motherName, members, directory, linkedMember]);
 
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string | null>(
@@ -157,10 +246,46 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
   const [confirmNewPwd, setConfirmNewPwd] = useState('');
   const [showPwdFields, setShowPwdFields] = useState(false);
   const [updatingPwd, setUpdatingPwd] = useState(false);
-  const [sendingSelfReset, setSendingSelfReset] = useState(false);
 
   const [adminHelpReason, setAdminHelpReason] = useState('');
   const [sendingAdminHelp, setSendingAdminHelp] = useState(false);
+
+  // Add / Link Related Person Inside Profile State
+  const [relType, setRelType] = useState<RelativeRelationType>('Filho(a)');
+  const [relNameInput, setRelNameInput] = useState('');
+  const [showRelSuggestions, setShowRelSuggestions] = useState(false);
+  const [relMatchedMemberId, setRelMatchedMemberId] = useState<string>('');
+  const [relMatchedNote, setRelMatchedNote] = useState<string | null>(null);
+  const [relFamilyName, setRelFamilyName] = useState(
+    settings.familyName || 'Ne Nkanga'
+  );
+  const [relVillage, setRelVillage] = useState(settings.village || 'Tanga');
+  const [relGender, setRelGender] = useState<'M' | 'F'>('M');
+  const [relBirthDate, setRelBirthDate] = useState('');
+  const [relCountry, setRelCountry] = useState('Angola');
+  const [relCity, setRelCity] = useState('Luanda');
+  const [relVitalStatus, setRelVitalStatus] = useState<VitalStatus>('alive');
+  const [relNotes, setRelNotes] = useState('');
+  const [savingRelative, setSavingRelative] = useState(false);
+  const [relError, setRelError] = useState<string | null>(null);
+  const [relSuccess, setRelSuccess] = useState<string | null>(null);
+
+  const relSuggestions = useMemo(() => {
+    const exclude = linkedMember ? [linkedMember.id] : [];
+    return suggestMatchingMembers(relNameInput, members, directory, exclude);
+  }, [relNameInput, members, directory, linkedMember]);
+
+  const myComputedKinships = useMemo(() => {
+    if (!linkedMember) return [];
+    return getKinshipRelationsForMember(linkedMember.id, members, 3);
+  }, [linkedMember, members]);
+
+  const myPersistedKinships = useMemo(() => {
+    if (!linkedMember) return [];
+    return kinshipAssertions.filter(
+      (k) => k.fromMemberId === linkedMember.id || k.toMemberId === linkedMember.id
+    );
+  }, [linkedMember, kinshipAssertions]);
 
   const authUser = auth.currentUser;
   const hasPasswordProvider = Boolean(
@@ -194,7 +319,6 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
     setPhotoFile(bufferedFile);
     setPhotoPreview(URL.createObjectURL(bufferedFile));
 
-    // Also allow immediate photo save for convenience
     setUploadingPhotoOnly(true);
     try {
       const uploaded = await uploadFamilyImage(bufferedFile);
@@ -227,8 +351,9 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
       );
       await batch.commit();
 
-      if (currentUser.linkedMemberId) {
-        await updateDoc(doc(db, 'members', currentUser.linkedMemberId), {
+      const memberIdTarget = linkedMember?.id || currentUser.linkedMemberId;
+      if (memberIdTarget) {
+        await updateDoc(doc(db, 'members', memberIdTarget), {
           photoUrl: uploaded.url,
           updatedAt: serverTimestamp(),
         }).catch(() => undefined);
@@ -314,6 +439,18 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
       const cleanDocNum = sanitizeField(documentNumber, FIELD_LIMITS.documentNumber);
       const cleanBirth = birthDate.trim().slice(0, 16);
 
+      // Auto-resolve parent IDs by name when typed directly
+      const resolvedFatherId =
+        fatherId ||
+        (cleanFatherName
+          ? findExactMemberMatchByName(cleanFatherName, members, 'M', linkedMember?.id)?.id || ''
+          : '');
+      const resolvedMotherId =
+        motherId ||
+        (cleanMotherName
+          ? findExactMemberMatchByName(cleanMotherName, members, 'F', linkedMember?.id)?.id || ''
+          : '');
+
       const now = serverTimestamp();
       const userUpdate: Record<string, unknown> = {
         ...(finalUsername ? { username: finalUsername } : {}),
@@ -362,10 +499,37 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
       );
       await batch.commit();
 
-      if (currentUser.linkedMemberId) {
+      let effectiveMemberId = linkedMember?.id || currentUser.linkedMemberId || null;
+      if (!effectiveMemberId && isCoreFamily) {
+        effectiveMemberId = await ensureLinkedFamilyMemberForUser(
+          {
+            ...currentUser,
+            displayName: cleanName,
+            familyName: cleanFamily,
+            village: cleanVillage,
+            gender,
+            country: cleanCountry,
+            ...(cleanCity ? { provinceOrCity: cleanCity } : {}),
+            ...(cleanBirth ? { birthDate: cleanBirth } : {}),
+            ...(cleanFatherName ? { fatherName: cleanFatherName } : {}),
+            ...(cleanFatherFamily ? { fatherFamilyName: cleanFatherFamily } : {}),
+            ...(cleanMotherName ? { motherName: cleanMotherName } : {}),
+            ...(cleanMotherFamily ? { motherFamilyName: cleanMotherFamily } : {}),
+            ...(cleanFatherVillage ? { fatherVillage: cleanFatherVillage } : {}),
+            ...(cleanMotherVillage ? { motherVillage: cleanMotherVillage } : {}),
+            ...(finalUsername ? { username: finalUsername } : {}),
+            ...(nextPhotoUrl ? { photoUrl: nextPhotoUrl } : {}),
+          },
+          members,
+          settings
+        );
+      }
+
+      if (effectiveMemberId) {
         const residesInAngola = cleanCountry.toLowerCase() === 'angola';
         const cleanOccupation = sanitizeField(occupation, 120);
-        const cleanAutobio = sanitizeField(autobiography, FIELD_LIMITS.biography);
+        const cleanBio = sanitizeField(biography, FIELD_LIMITS.biography);
+        const cleanAutobio = sanitizeField(autobiography, FIELD_LIMITS.autobiography);
         const sanitizedCustomFields: CustomMemberField[] = customFields
           .map((cf, idx) => ({
             id: sanitizeField(cf.id || `cf_${idx + 1}`, 64) || `cf_${idx + 1}`,
@@ -382,41 +546,37 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
           })
           .slice(0, 25);
 
-        const canEditFullMemberDoc =
-          ['super_admin', 'elder', 'secretary'].includes(currentUser.role) ||
-          linkedMember?.createdBy === currentUser.uid;
-
         const memberUpdatePayload: Record<string, unknown> = {
           country: cleanCountry,
           ...(cleanCity ? { provinceOrCity: cleanCity } : {}),
           residesInAngola,
+          familyName: cleanFamily,
+          ...(finalUsername ? { username: finalUsername } : {}),
+          ...(resolvedFatherId ? { fatherId: resolvedFatherId } : {}),
+          ...(resolvedMotherId ? { motherId: resolvedMotherId } : {}),
+          ...(cleanFatherName ? { fatherName: cleanFatherName } : {}),
+          ...(cleanFatherFamily ? { fatherFamilyName: cleanFatherFamily } : {}),
+          ...(cleanMotherName ? { motherName: cleanMotherName } : {}),
+          ...(cleanMotherFamily ? { motherFamilyName: cleanMotherFamily } : {}),
+          ...(cleanFatherVillage ? { fatherVillage: cleanFatherVillage } : {}),
+          ...(cleanMotherVillage ? { motherVillage: cleanMotherVillage } : {}),
           ...(cleanOccupation ? { occupation: cleanOccupation } : {}),
+          ...(cleanBio ? { biography: cleanBio } : {}),
           ...(cleanAutobio ? { autobiography: cleanAutobio } : {}),
           customFields: sanitizedCustomFields,
           ...(nextPhotoUrl ? { photoUrl: nextPhotoUrl } : {}),
           updatedAt: serverTimestamp(),
-          ...(canEditFullMemberDoc
-            ? {
-                ...(finalUsername ? { username: finalUsername } : {}),
-                familyName: cleanFamily,
-                ...(cleanFatherName ? { fatherName: cleanFatherName } : {}),
-                ...(cleanFatherFamily ? { fatherFamilyName: cleanFatherFamily } : {}),
-                ...(cleanMotherName ? { motherName: cleanMotherName } : {}),
-                ...(cleanMotherFamily ? { motherFamilyName: cleanMotherFamily } : {}),
-                ...(cleanFatherVillage ? { fatherVillage: cleanFatherVillage } : {}),
-                ...(cleanMotherVillage ? { motherVillage: cleanMotherVillage } : {}),
-              }
-            : {}),
         };
 
         await updateDoc(
-          doc(db, 'members', currentUser.linkedMemberId),
+          doc(db, 'members', effectiveMemberId),
           memberUpdatePayload
         ).catch(() => undefined);
       }
 
       const updatedAccount: UserAccount = {
         ...currentUser,
+        ...(effectiveMemberId ? { linkedMemberId: effectiveMemberId } : {}),
         ...(finalUsername ? { username: finalUsername } : {}),
         displayName: cleanName,
         familyName: cleanFamily,
@@ -442,7 +602,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
       if (nextPhotoUrl) setPhotoPreview(nextPhotoUrl);
       if (finalUsername) setUsername(finalUsername);
       onProfileUpdated(updatedAccount);
-      setSuccess('Informações do perfil atualizadas com sucesso!');
+      setSuccess('Perfil, biografia e autobiografia atualizados com sucesso!');
     } catch (err) {
       if (err instanceof Error && !err.message.includes('Firestore')) {
         setError(err.message);
@@ -454,6 +614,301 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
     }
   };
 
+  // Handle adding / linking a related person right from Meu Perfil
+  const handleSelectRelativeSuggestion = (s: MemberSuggestion) => {
+    setRelNameInput(s.fullName);
+    setRelFamilyName(s.familyName || settings.familyName || 'Ne Nkanga');
+    setRelVillage(s.originVillage || 'Tanga');
+    setRelGender(
+      relType === 'Pai' ? 'M' : relType === 'Mãe' ? 'F' : s.gender
+    );
+    if (s.birthDate) setRelBirthDate(s.birthDate);
+    if (s.country) setRelCountry(s.country);
+    if (s.provinceOrCity) setRelCity(s.provinceOrCity);
+    setRelVitalStatus(s.vitalStatus || 'alive');
+    setRelMatchedMemberId(s.memberId || '');
+    setRelMatchedNote(
+      s.memberId
+        ? `Membro já cadastrado (${s.memberCode || 'Ficha existente'}) — todos os dados foram preenchidos automaticamente.`
+        : 'Utilizador registado na plataforma — dados preenchidos automaticamente.'
+    );
+    setShowRelSuggestions(false);
+  };
+
+  const handleSaveRelatedPerson = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRelError(null);
+    setRelSuccess(null);
+
+    const cleanRelName = sanitizeField(relNameInput, FIELD_LIMITS.fullName);
+    if (cleanRelName.length < 3) {
+      setRelError('Indique o nome completo do familiar (mínimo 3 caracteres).');
+      return;
+    }
+
+    setSavingRelative(true);
+    try {
+      // 1. Ensure current user has a linked FamilyMember document
+      let myMemberId = linkedMember?.id || currentUser.linkedMemberId || null;
+      if (!myMemberId) {
+        myMemberId = await ensureLinkedFamilyMemberForUser(currentUser, members, settings);
+      }
+      if (!myMemberId) {
+        setRelError('Não foi possível vincular a sua ficha familiar neste momento.');
+        setSavingRelative(false);
+        return;
+      }
+
+      const myMemberObj = members.find((m) => m.id === myMemberId);
+      const myGen = myMemberObj?.generation || 2;
+      const resolvedGender: 'M' | 'F' =
+        relType === 'Pai' ? 'M' : relType === 'Mãe' ? 'F' : relGender;
+
+      // 2. Try matching an existing member by ID or exact name
+      let targetMember = relMatchedMemberId
+        ? members.find((m) => m.id === relMatchedMemberId)
+        : undefined;
+      if (!targetMember) {
+        targetMember = findExactMemberMatchByName(
+          cleanRelName,
+          members,
+          relType === 'Pai' ? 'M' : relType === 'Mãe' ? 'F' : undefined,
+          myMemberId
+        );
+      }
+
+      const cleanRelFamily =
+        sanitizeField(relFamilyName, FIELD_LIMITS.familyName) || settings.familyName || 'Ne Nkanga';
+      const cleanRelVillage =
+        sanitizeField(relVillage, FIELD_LIMITS.originVillage) || settings.village || 'Tanga';
+      const cleanRelCountry = sanitizeField(relCountry, FIELD_LIMITS.country) || 'Angola';
+      const cleanRelCity = sanitizeField(relCity, FIELD_LIMITS.provinceOrCity) || cleanRelVillage;
+      const cleanRelBirth = relBirthDate.trim().slice(0, 16) || '1980-01-01';
+      const cleanNote = sanitizeField(relNotes, FIELD_LIMITS.notes);
+
+      // 3. If not found in loaded members, create a brand-new member (or link identitySignature if it already exists in Firestore)
+      let finalTargetId = targetMember?.id || '';
+      let finalTargetName = targetMember?.fullName || cleanRelName;
+      let createdNewMember = false;
+
+      if (!finalTargetId) {
+        const sig = await buildIdentitySignature(cleanRelName, cleanRelBirth);
+        const existingSigSnap = await getDoc(doc(db, 'memberIdentityIndex', sig));
+        if (existingSigSnap.exists()) {
+          finalTargetId = (existingSigSnap.data().memberId as string) || '';
+          finalTargetName = (existingSigSnap.data().fullName as string) || cleanRelName;
+        } else {
+          const newId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          const newCode = `NNK-${String(members.length + 1).padStart(3, '0')}`;
+          const targetGen =
+            relType === 'Pai' || relType === 'Mãe'
+              ? Math.max(1, myGen - 1)
+              : relType === 'Filho(a)'
+              ? Math.min(12, myGen + 1)
+              : myGen;
+
+          let targetLineage: LineageType = 'familia_materna';
+          if (relType === 'Cônjuge') {
+            targetLineage = 'conjuge';
+          } else if (relType === 'Filho(a)' && myMemberObj) {
+            targetLineage = inferLineageFromParents({
+              fatherLineage: myMemberObj.gender === 'M' ? myMemberObj.lineageType : undefined,
+              motherLineage: myMemberObj.gender === 'F' ? myMemberObj.lineageType : undefined,
+              hasFatherInFamily: myMemberObj.gender === 'M',
+              hasMotherInFamily: myMemberObj.gender === 'F',
+              fallback: myMemberObj.lineageType || 'familia_materna',
+            }).lineageType;
+          } else if (relType === 'Irmão / Irmã' && myMemberObj) {
+            targetLineage = myMemberObj.lineageType || 'familia_materna';
+          } else if (relType === 'Pai' || relType === 'Mãe') {
+            const hasNkanga = normalizeText(cleanRelFamily).includes('nkanga');
+            targetLineage = hasNkanga ? 'familia_materna' : 'conjuge';
+          }
+
+          const now = serverTimestamp();
+          const createBatch = writeBatch(db);
+          const childParentLinks: Record<string, unknown> = {};
+          if (relType === 'Filho(a)') {
+            if (currentUser.gender === 'F') {
+              childParentLinks.motherId = myMemberId;
+              childParentLinks.motherName = currentUser.displayName;
+              childParentLinks.motherFamilyName = currentUser.familyName || settings.familyName;
+              childParentLinks.motherVillage = currentUser.village || 'Tanga';
+            } else {
+              childParentLinks.fatherId = myMemberId;
+              childParentLinks.fatherName = currentUser.displayName;
+              childParentLinks.fatherFamilyName = currentUser.familyName || settings.familyName;
+              childParentLinks.fatherVillage = currentUser.village || 'Tanga';
+            }
+          } else if (relType === 'Irmão / Irmã' && myMemberObj) {
+            if (myMemberObj.fatherId) childParentLinks.fatherId = myMemberObj.fatherId;
+            if (myMemberObj.motherId) childParentLinks.motherId = myMemberObj.motherId;
+            if (myMemberObj.fatherName) childParentLinks.fatherName = myMemberObj.fatherName;
+            if (myMemberObj.motherName) childParentLinks.motherName = myMemberObj.motherName;
+          } else if (relType === 'Cônjuge') {
+            childParentLinks.spouseId = myMemberId;
+            childParentLinks.spouseIds = [myMemberId];
+            childParentLinks.spouseNames = [currentUser.displayName];
+          }
+
+          createBatch.set(doc(db, 'members', newId), {
+            familyId: FAMILY_ID,
+            memberCode: newCode,
+            fullName: cleanRelName,
+            normalizedName: normalizeText(cleanRelName),
+            familyName: cleanRelFamily,
+            lineageType: targetLineage,
+            gender: resolvedGender,
+            birthDate: cleanRelBirth,
+            vitalStatus: relVitalStatus,
+            platformAccessStatus:
+              relVitalStatus === 'deceased' ? 'offline_no_phone' : 'not_registered_yet',
+            generation: targetGen,
+            branchName: `Ramo Aldeia ${cleanRelVillage}`,
+            ...childParentLinks,
+            residesInAngola: cleanRelCountry.toLowerCase() === 'angola',
+            country: cleanRelCountry,
+            provinceOrCity: cleanRelCity,
+            originVillage: cleanRelVillage,
+            identitySignature: sig,
+            ...(relVitalStatus === 'deceased' ? { approvedForOfficialDoc: true } : {}),
+            createdBy: currentUser.uid,
+            createdAt: now,
+            updatedAt: now,
+          });
+
+          createBatch.set(doc(db, 'memberIdentityIndex', sig), {
+            familyId: FAMILY_ID,
+            indexType: 'signature',
+            memberId: newId,
+            fullName: cleanRelName,
+            country: cleanRelCountry,
+            provinceOrCity: cleanRelCity,
+            createdBy: currentUser.uid,
+            createdAt: now,
+          });
+
+          createBatch.set(doc(db, 'memberContacts', newId), {
+            familyId: FAMILY_ID,
+            memberId: newId,
+            ownerUid: currentUser.uid,
+            documentType: 'BI',
+            updatedAt: now,
+          });
+
+          await createBatch.commit();
+          finalTargetId = newId;
+          finalTargetName = cleanRelName;
+          createdNewMember = true;
+        }
+      }
+
+      // 4. Persist kinship assertion + update structural parent/spouse links
+      const relationPreset =
+        relType === 'Cônjuge' ? 'Cônjuge (Esposo/Esposa)' : relType;
+      const inversePreset = getInverseKinshipLabel(relationPreset);
+
+      const alreadyRecorded = kinshipAssertions.some(
+        (k) =>
+          ((k.fromMemberId === myMemberId && k.toMemberId === finalTargetId) ||
+            (k.fromMemberId === finalTargetId && k.toMemberId === myMemberId)) &&
+          k.relationLabel.toLowerCase() === relationPreset.toLowerCase()
+      );
+
+      if (!alreadyRecorded && finalTargetId) {
+        await addDoc(collection(db, 'kinshipAssertions'), {
+          familyId: FAMILY_ID,
+          fromMemberId: myMemberId,
+          fromMemberName: sanitizeField(currentUser.displayName, FIELD_LIMITS.fullName),
+          toMemberId: finalTargetId,
+          toMemberName: sanitizeField(finalTargetName, FIELD_LIMITS.fullName),
+          relationLabel: relationPreset,
+          reverseRelationLabel: inversePreset,
+          ...(cleanNote ? { notes: cleanNote } : {}),
+          createdByUid: currentUser.uid,
+          createdByName: sanitizeField(currentUser.displayName, 120),
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      // Update structural link on current user's FamilyMember record
+      if (myMemberObj && finalTargetId) {
+        if (relType === 'Pai') {
+          setFatherId(finalTargetId);
+          setFatherName(finalTargetName);
+          setFatherFamilyName(cleanRelFamily);
+          setFatherVillage(cleanRelVillage);
+          await updateDoc(doc(db, 'members', myMemberId), {
+            fatherId: finalTargetId,
+            fatherName: finalTargetName,
+            fatherFamilyName: cleanRelFamily,
+            fatherVillage: cleanRelVillage,
+            updatedAt: serverTimestamp(),
+          }).catch(() => undefined);
+        } else if (relType === 'Mãe') {
+          setMotherId(finalTargetId);
+          setMotherName(finalTargetName);
+          setMotherFamilyName(cleanRelFamily);
+          setMotherVillage(cleanRelVillage);
+          await updateDoc(doc(db, 'members', myMemberId), {
+            motherId: finalTargetId,
+            motherName: finalTargetName,
+            motherFamilyName: cleanRelFamily,
+            motherVillage: cleanRelVillage,
+            updatedAt: serverTimestamp(),
+          }).catch(() => undefined);
+        } else if (relType === 'Cônjuge') {
+          const existingSpouseIds = getMemberSpouseIds(myMemberObj);
+          const nextSpouseIds = Array.from(new Set([...existingSpouseIds, finalTargetId])).slice(0, 10);
+          const nextSpouseNames = Array.from(
+            new Set([...(myMemberObj.spouseNames || []), finalTargetName])
+          ).slice(0, 10);
+          await updateDoc(doc(db, 'members', myMemberId), {
+            spouseId: nextSpouseIds[0],
+            spouseIds: nextSpouseIds,
+            spouseNames: nextSpouseNames,
+            updatedAt: serverTimestamp(),
+          }).catch(() => undefined);
+        }
+      }
+
+      // If existing child was linked and user has permission to edit child's doc, link fatherId/motherId on the child too
+      if (!createdNewMember && targetMember && relType === 'Filho(a)') {
+        const canEditTarget =
+          isPrivilegedManager ||
+          targetMember.createdBy === currentUser.uid ||
+          targetMember.linkedUid === currentUser.uid;
+        if (canEditTarget) {
+          const patch =
+            currentUser.gender === 'F'
+              ? { motherId: myMemberId, motherName: currentUser.displayName, updatedAt: serverTimestamp() }
+              : { fatherId: myMemberId, fatherName: currentUser.displayName, updatedAt: serverTimestamp() };
+          await updateDoc(doc(db, 'members', targetMember.id), patch).catch(() => undefined);
+        }
+      }
+
+      setRelSuccess(
+        createdNewMember
+          ? `${finalTargetName} cadastrado(a) como ${relType} e ligado(a) à sua árvore e documentos PDF.`
+          : `${finalTargetName} ligado(a) como ${relType} e gravado(a) no histórico de parentesco.`
+      );
+      setRelNameInput('');
+      setRelMatchedMemberId('');
+      setRelMatchedNote(null);
+      setRelBirthDate('');
+      setRelNotes('');
+    } catch (err) {
+      if (err instanceof Error && !err.message.includes('Firestore')) {
+        setRelError(err.message);
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'members/relative');
+      }
+    } finally {
+      setSavingRelative(false);
+    }
+  };
+
+  // Direct password update inside Meu Perfil (supports Email/Password AND Google accounts without sending a link)
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setSecError(null);
@@ -463,7 +918,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
       setSecError('Sessão de autenticação indisponível. Inicie sessão novamente.');
       return;
     }
-    if (!currentPwd) {
+    if (hasPasswordProvider && !currentPwd) {
       setSecError('Introduza a sua palavra-passe atual para confirmar.');
       return;
     }
@@ -478,19 +933,27 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
 
     setUpdatingPwd(true);
     try {
-      const cred = EmailAuthProvider.credential(authUser.email, currentPwd);
-      await reauthenticateWithCredential(authUser, cred);
-      await updatePassword(authUser, newPwd);
+      if (hasPasswordProvider) {
+        const cred = EmailAuthProvider.credential(authUser.email, currentPwd);
+        await reauthenticateWithCredential(authUser, cred);
+        await updatePassword(authUser, newPwd);
+      } else {
+        await reauthenticateWithPopup(authUser, new GoogleAuthProvider());
+        const emailCred = EmailAuthProvider.credential(authUser.email, newPwd);
+        await linkWithCredential(authUser, emailCred);
+      }
       setCurrentPwd('');
       setNewPwd('');
       setConfirmNewPwd('');
-      setSecSuccess('Palavra-passe atualizada com sucesso!');
+      setSecSuccess('Palavra-passe atualizada diretamente no seu perfil com sucesso!');
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code || '';
       if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
         setSecError('A palavra-passe atual está incorreta.');
       } else if (code === 'auth/weak-password') {
         setSecError('Escolha uma palavra-passe mais forte (mínimo 6 caracteres).');
+      } else if (code === 'auth/popup-closed-by-user') {
+        setSecError('A confirmação Google foi cancelada antes de guardar a nova senha.');
       } else if (code === 'auth/requires-recent-login') {
         setSecError(
           'Por segurança, saia e volte a entrar na sua conta antes de alterar a palavra-passe.'
@@ -540,7 +1003,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
       setNewEmailInput('');
       setEmailConfirmPassword('');
       setSecSuccess(
-        `Link de confirmação enviado para ${cleanNewEmail}. Após confirmar na sua caixa de entrada, use "Sincronizar E-mail" ou volte a entrar.`
+        `Confirmação enviada para ${cleanNewEmail}. Após validar, clique em "Sincronizar E-mail".`
       );
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code || '';
@@ -584,33 +1047,13 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
     }
   };
 
-  const handleSendSelfResetLink = async () => {
-    setSecError(null);
-    setSecSuccess(null);
-    setSendingSelfReset(true);
-    try {
-      await sendPasswordResetEmail(auth, currentUser.email);
-      setSecSuccess(
-        `Enviámos um link oficial de redefinição de palavra-passe para ${currentUser.email}.`
-      );
-    } catch (err) {
-      setSecError(
-        err instanceof Error
-          ? err.message
-          : 'Não foi possível enviar o link de redefinição.'
-      );
-    } finally {
-      setSendingSelfReset(false);
-    }
-  };
-
   const handleRequestAdminPasswordHelp = async (e: React.FormEvent) => {
     e.preventDefault();
     setSecError(null);
     setSecSuccess(null);
     const cleanReason =
       sanitizeField(adminHelpReason, 400) ||
-      'Solicito apoio do Administrador Geral para redefinir a minha palavra-passe.';
+      'Solicito apoio do Administrador Geral para tratar da minha palavra-passe.';
 
     setSendingAdminHelp(true);
     try {
@@ -626,9 +1069,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         updatedAt: serverTimestamp(),
       });
       setAdminHelpReason('');
-      setSecSuccess(
-        'Pedido enviado ao Administrador Geral! Assim que for tratado, receberá o link de troca de senha no seu e-mail.'
-      );
+      setSecSuccess('Pedido enviado ao Administrador Geral!');
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'passwordSupportRequests');
     } finally {
@@ -638,10 +1079,21 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
 
   return (
     <div className="space-y-6 max-w-4xl">
+      <datalist id="profile-family-suggestions">
+        {familySuggestions.map((f) => (
+          <option key={f} value={f} />
+        ))}
+      </datalist>
+      <datalist id="profile-village-suggestions">
+        {villageSuggestions.map((v) => (
+          <option key={v} value={v} />
+        ))}
+      </datalist>
+
       <div>
         <h1 className="text-2xl font-bold text-[#0A2E6E]">Meu Perfil</h1>
         <p className="text-sm text-slate-600 mt-1">
-          Atualize a sua fotografia de perfil, contactos, residência e dados familiares na plataforma.
+          Atualize a sua fotografia de perfil, biografia, autobiografia, parentes relacionados e credenciais de acesso.
         </p>
       </div>
 
@@ -690,11 +1142,19 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
             )}
             <span
               className={`px-2.5 py-0.5 rounded text-xs font-bold ${getLineageBadgeClasses(
-                currentUser.lineageType
+                linkedMember?.lineageType || currentUser.lineageType
               )}`}
             >
-              {getLineageShortLabel(currentUser.lineageType, currentUser.profileCategory)}
+              {getLineageShortLabel(
+                linkedMember?.lineageType || currentUser.lineageType,
+                currentUser.profileCategory
+              )}
             </span>
+            {linkedMember && (
+              <span className="px-2 py-0.5 rounded bg-[#DCEEFF] text-[#0A2E6E] text-xs font-bold tabular-nums">
+                {linkedMember.memberCode} · {linkedMember.generation}ª Geração
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center justify-center sm:justify-start gap-4 text-xs text-slate-600">
@@ -737,7 +1197,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         </div>
       </div>
 
-      {/* Editable Information Form */}
+      {/* Editable Information, Biography & Autobiography Form */}
       <form
         onSubmit={handleSaveProfile}
         className="bg-white border border-[#DCE6F5] rounded-2xl p-6 space-y-5"
@@ -799,6 +1259,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
               </label>
               <input
                 type="text"
+                list="profile-family-suggestions"
                 value={familyName}
                 onChange={(e) => setFamilyName(e.target.value)}
                 maxLength={FIELD_LIMITS.familyName}
@@ -813,6 +1274,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
               </label>
               <input
                 type="text"
+                list="profile-village-suggestions"
                 value={village}
                 onChange={(e) => setVillage(e.target.value)}
                 maxLength={FIELD_LIMITS.originVillage}
@@ -854,20 +1316,50 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
 
         <div className="pt-3 border-t border-slate-100">
           <h3 className="text-sm font-bold text-[#0A2E6E] mb-3">
-            Filiação, Família & Aldeia dos Pais
+            Filiação, Família & Aldeia dos Pais (com sugestão automática)
           </h3>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div>
+            <div className="relative">
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 Nome do Pai
               </label>
               <input
                 type="text"
                 value={fatherName}
-                onChange={(e) => setFatherName(e.target.value)}
+                onFocus={() => setShowFatherSug(true)}
+                onBlur={() => setTimeout(() => setShowFatherSug(false), 180)}
+                onChange={(e) => {
+                  setFatherName(e.target.value);
+                  setFatherId('');
+                  setShowFatherSug(true);
+                }}
                 maxLength={FIELD_LIMITS.fullName}
+                placeholder="Escreva para sugerir..."
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
               />
+              {showFatherSug && fatherName.trim().length > 0 && fatherNameSuggestions.length > 0 && (
+                <div className="absolute left-0 right-0 top-full mt-1 z-20 bg-white border border-slate-200 rounded-lg shadow-lg max-h-40 overflow-y-auto">
+                  {fatherNameSuggestions.map((s) => (
+                    <button
+                      key={s.memberId || s.uid || s.fullName}
+                      type="button"
+                      onMouseDown={() => {
+                        setFatherName(s.fullName);
+                        setFatherFamilyName(s.familyName || settings.familyName);
+                        setFatherVillage(s.originVillage || 'Tanga');
+                        if (s.memberId) setFatherId(s.memberId);
+                        setShowFatherSug(false);
+                      }}
+                      className="w-full text-left px-3 py-2 text-xs hover:bg-blue-50 border-b last:border-b-0 border-slate-100"
+                    >
+                      <span className="font-semibold text-[#0A2E6E] block">{s.fullName}</span>
+                      <span className="text-[11px] text-slate-500">
+                        Fam. {s.familyName} · Aldeia {s.originVillage}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -875,6 +1367,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
               </label>
               <input
                 type="text"
+                list="profile-family-suggestions"
                 value={fatherFamilyName}
                 onChange={(e) => setFatherFamilyName(e.target.value)}
                 placeholder="Ex: Ne Nkanga"
@@ -888,23 +1381,55 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
               </label>
               <input
                 type="text"
+                list="profile-village-suggestions"
                 value={fatherVillage}
                 onChange={(e) => setFatherVillage(e.target.value)}
                 maxLength={FIELD_LIMITS.originVillage}
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
               />
             </div>
-            <div>
+
+            <div className="relative">
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 Nome da Mãe
               </label>
               <input
                 type="text"
                 value={motherName}
-                onChange={(e) => setMotherName(e.target.value)}
+                onFocus={() => setShowMotherSug(true)}
+                onBlur={() => setTimeout(() => setShowMotherSug(false), 180)}
+                onChange={(e) => {
+                  setMotherName(e.target.value);
+                  setMotherId('');
+                  setShowMotherSug(true);
+                }}
                 maxLength={FIELD_LIMITS.fullName}
+                placeholder="Escreva para sugerir..."
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
               />
+              {showMotherSug && motherName.trim().length > 0 && motherNameSuggestions.length > 0 && (
+                <div className="absolute left-0 right-0 top-full mt-1 z-20 bg-white border border-slate-200 rounded-lg shadow-lg max-h-40 overflow-y-auto">
+                  {motherNameSuggestions.map((s) => (
+                    <button
+                      key={s.memberId || s.uid || s.fullName}
+                      type="button"
+                      onMouseDown={() => {
+                        setMotherName(s.fullName);
+                        setMotherFamilyName(s.familyName || settings.familyName);
+                        setMotherVillage(s.originVillage || 'Tanga');
+                        if (s.memberId) setMotherId(s.memberId);
+                        setShowMotherSug(false);
+                      }}
+                      className="w-full text-left px-3 py-2 text-xs hover:bg-blue-50 border-b last:border-b-0 border-slate-100"
+                    >
+                      <span className="font-semibold text-[#0A2E6E] block">{s.fullName}</span>
+                      <span className="text-[11px] text-slate-500">
+                        Fam. {s.familyName} · Aldeia {s.originVillage}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -912,6 +1437,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
               </label>
               <input
                 type="text"
+                list="profile-family-suggestions"
                 value={motherFamilyName}
                 onChange={(e) => setMotherFamilyName(e.target.value)}
                 placeholder="Ex: Ne Nkanga"
@@ -925,6 +1451,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
               </label>
               <input
                 type="text"
+                list="profile-village-suggestions"
                 value={motherVillage}
                 onChange={(e) => setMotherVillage(e.target.value)}
                 maxLength={FIELD_LIMITS.originVillage}
@@ -1018,15 +1545,16 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
           </div>
         </div>
 
-        {currentUser.linkedMemberId && (
+        {/* Always visible Biography, Autobiography, Profession & Custom Fields for Core Family Members */}
+        {isCoreFamily && (
           <div className="pt-4 border-t border-slate-100 space-y-4">
             <div>
               <h3 className="text-sm font-bold text-[#0A2E6E] flex items-center gap-2">
                 <BookOpen className="w-4 h-4 text-[#155EEF]" />
-                <span>Minha Autobiografia, Profissão & Dados Adicionais</span>
+                <span>Biografia, Autobiografia, Profissão & Dados Adicionais</span>
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Estes dados ficam gravados no seu registo familiar e constam automaticamente nos ficheiros PDF da sua história pessoal e familiar.
+                Estes textos e campos personalizados ficam gravados na sua ficha familiar e entram nos documentos PDF individuais e da família.
               </p>
             </div>
 
@@ -1047,14 +1575,28 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Biografia Familiar (Nota Biográfica)
+                </label>
+                <textarea
+                  rows={3}
+                  value={biography}
+                  onChange={(e) => setBiography(e.target.value)}
+                  maxLength={FIELD_LIMITS.biography}
+                  placeholder="Resumo biográfico, função na família, feitos e legado reconhecido..."
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Minha Autobiografia (História de Vida)
                 </label>
                 <textarea
                   rows={4}
                   value={autobiography}
                   onChange={(e) => setAutobiography(e.target.value)}
-                  maxLength={FIELD_LIMITS.biography}
-                  placeholder="Escreva a sua trajetória, infância, memórias familiares, formação e legado para as próximas gerações..."
+                  maxLength={FIELD_LIMITS.autobiography}
+                  placeholder="Escreva na primeira pessoa a sua trajetória, infância, memórias familiares e mensagem às gerações..."
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                 />
               </div>
@@ -1063,9 +1605,9 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
             <div className="p-4 rounded-xl bg-[#FAFCFF] border border-[#DCE6F5] space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <h4 className="text-xs font-bold text-[#0A2E6E]">
-                  Campos Personalizados (para Autobiografia e Histórico em PDF)
+                  Campos Personalizados (para Biografia / Autobiografia e PDF)
                 </h4>
-                <span className="text-[11px] text-slate-500">
+                <span className="text-[11px] text-slate-500 tabular-nums">
                   {customFields.length}/25 campos
                 </span>
               </div>
@@ -1207,7 +1749,314 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         </div>
       </form>
 
-      {/* Account Security: Email, Password & Admin Assistance */}
+      {/* Register & Link Related Family Members Directly Inside Profile */}
+      {isCoreFamily && (
+        <div className="bg-white border border-[#DCE6F5] rounded-2xl p-6 space-y-5">
+          <div className="border-b border-slate-100 pb-3">
+            <h2 className="text-base font-bold text-[#0A2E6E] flex items-center gap-2">
+              <HeartHandshake className="w-4 h-4 text-[#155EEF]" />
+              <span>Cadastrar ou Ligar Pessoas Relacionadas (Pai, Mãe, Filhos, Cônjuges e Irmãos)</span>
+            </h2>
+            <p className="text-xs text-slate-500 mt-1">
+              Escreva o início do nome: se a pessoa já estiver cadastrada no sistema, clique na sugestão para preencher todos os dados e fazer a ligação automática nos documentos PDF.
+            </p>
+          </div>
+
+          {relError && (
+            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+              {relError}
+            </div>
+          )}
+          {relSuccess && (
+            <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-semibold flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{relSuccess}</span>
+            </div>
+          )}
+
+          <form
+            onSubmit={handleSaveRelatedPerson}
+            className="p-4 rounded-xl bg-[#FAFCFF] border border-[#DCE6F5] space-y-4"
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Grau de Parentesco *
+                </label>
+                <select
+                  value={relType}
+                  onChange={(e) => {
+                    const nextType = e.target.value as RelativeRelationType;
+                    setRelType(nextType);
+                    if (nextType === 'Pai') setRelGender('M');
+                    if (nextType === 'Mãe') setRelGender('F');
+                  }}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="Pai">Pai</option>
+                  <option value="Mãe">Mãe</option>
+                  <option value="Filho(a)">Filho(a)</option>
+                  <option value="Cônjuge">Cônjuge (Esposo / Esposa)</option>
+                  <option value="Irmão / Irmã">Irmão / Irmã</option>
+                </select>
+              </div>
+
+              <div className="relative">
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Nome Completo (com sugestão automática) *
+                </label>
+                <input
+                  type="text"
+                  value={relNameInput}
+                  onFocus={() => setShowRelSuggestions(true)}
+                  onBlur={() => setTimeout(() => setShowRelSuggestions(false), 180)}
+                  onChange={(e) => {
+                    setRelNameInput(e.target.value);
+                    setRelMatchedMemberId('');
+                    setRelMatchedNote(null);
+                    setShowRelSuggestions(true);
+                  }}
+                  placeholder="Escreva o início do nome..."
+                  maxLength={FIELD_LIMITS.fullName}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  required
+                />
+                {showRelSuggestions && relNameInput.trim().length > 0 && relSuggestions.length > 0 && (
+                  <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-[#155EEF]/40 rounded-xl shadow-lg max-h-52 overflow-y-auto divide-y divide-slate-100">
+                    <div className="px-3 py-1.5 bg-[#FFF8E6] text-[11px] font-bold text-[#0A2E6E] flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-[#F4B400]" />
+                      <span>Clique para preencher automaticamente os dados existentes:</span>
+                    </div>
+                    {relSuggestions.map((s) => (
+                      <button
+                        key={s.memberId || s.uid || s.fullName}
+                        type="button"
+                        onMouseDown={() => handleSelectRelativeSuggestion(s)}
+                        className="w-full text-left px-3 py-2 text-xs hover:bg-blue-50 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-bold text-[#0A2E6E] block truncate">
+                            {s.fullName}
+                          </span>
+                          <span className="text-[11px] text-slate-500">
+                            Fam. {s.familyName} · Aldeia {s.originVillage}
+                            {s.birthDate ? ` · ${s.birthDate}` : ''}
+                          </span>
+                        </div>
+                        <span className="text-[11px] font-semibold text-[#155EEF] whitespace-nowrap">
+                          {s.memberCode || 'Preencher'}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {relMatchedNote && (
+              <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-semibold flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                <span>{relMatchedNote}</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Família do Familiar
+                </label>
+                <input
+                  type="text"
+                  list="profile-family-suggestions"
+                  value={relFamilyName}
+                  onChange={(e) => setRelFamilyName(e.target.value)}
+                  maxLength={FIELD_LIMITS.familyName}
+                  className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Aldeia de Origem
+                </label>
+                <input
+                  type="text"
+                  list="profile-village-suggestions"
+                  value={relVillage}
+                  onChange={(e) => setRelVillage(e.target.value)}
+                  maxLength={FIELD_LIMITS.originVillage}
+                  className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Data de Nascimento
+                </label>
+                <input
+                  type="date"
+                  value={relBirthDate}
+                  onChange={(e) => setRelBirthDate(e.target.value)}
+                  className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Género
+                </label>
+                <select
+                  value={relGender}
+                  disabled={relType === 'Pai' || relType === 'Mãe'}
+                  onChange={(e) => setRelGender(e.target.value as 'M' | 'F')}
+                  className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg disabled:bg-slate-100"
+                >
+                  <option value="M">Masculino</option>
+                  <option value="F">Feminino</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Estado Vital
+                </label>
+                <select
+                  value={relVitalStatus}
+                  onChange={(e) => setRelVitalStatus(e.target.value as VitalStatus)}
+                  className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                >
+                  <option value="alive">Vivo(a)</option>
+                  <option value="deceased">Em Memória (Falecido)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  País / Cidade Atual
+                </label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input
+                    type="text"
+                    value={relCountry}
+                    onChange={(e) => setRelCountry(e.target.value)}
+                    placeholder="País"
+                    maxLength={FIELD_LIMITS.country}
+                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                  />
+                  <input
+                    type="text"
+                    value={relCity}
+                    onChange={(e) => setRelCity(e.target.value)}
+                    placeholder="Cidade"
+                    maxLength={FIELD_LIMITS.provinceOrCity}
+                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+              </div>
+              <div className="sm:col-span-3">
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Nota sobre o Parentesco (Opcional — consta no PDF)
+                </label>
+                <input
+                  type="text"
+                  value={relNotes}
+                  onChange={(e) => setRelNotes(e.target.value)}
+                  maxLength={FIELD_LIMITS.notes}
+                  placeholder="Ex: Irmão mais velho pelo lado materno / Casamento tradicional..."
+                  className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={savingRelative}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF] disabled:opacity-60"
+              >
+                <UserPlus className="w-3.5 h-3.5 text-[#F4B400]" />
+                <span>
+                  {savingRelative
+                    ? 'A ligar parentesco...'
+                    : relMatchedMemberId
+                    ? `Ligar ${relType} à Minha Ficha`
+                    : `Cadastrar & Ligar ${relType}`}
+                </span>
+              </button>
+            </div>
+          </form>
+
+          {(myComputedKinships.length > 0 || myPersistedKinships.length > 0) && (
+            <div className="space-y-2">
+              <h3 className="text-xs font-bold text-[#0A2E6E]">
+                Pessoas Relacionadas Ligadas à Minha Ficha ({myComputedKinships.length + myPersistedKinships.length})
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {myComputedKinships.map((rel) => (
+                  <div
+                    key={`comp_${rel.targetMember.id}`}
+                    className="p-2.5 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-full bg-white border border-[#DCE6F5] overflow-hidden flex items-center justify-center font-bold text-[11px] text-[#0A2E6E] shrink-0">
+                        {rel.targetMember.photoUrl ? (
+                          <FamilyImage
+                            src={rel.targetMember.photoUrl}
+                            alt={rel.targetMember.fullName}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          rel.targetMember.fullName.slice(0, 2).toUpperCase()
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="font-bold text-[#0A2E6E] truncate">
+                          {rel.targetMember.fullName}
+                        </p>
+                        <p className="text-[11px] text-slate-600 truncate">
+                          {rel.relationLabel} · {rel.targetMember.generation}ª Geração
+                        </p>
+                      </div>
+                    </div>
+                    <span className="px-2 py-0.5 rounded bg-white text-[#155EEF] font-bold text-[10px] whitespace-nowrap">
+                      {rel.degreeLabel}
+                    </span>
+                  </div>
+                ))}
+
+                {myPersistedKinships.map((k) => {
+                  const isFrom = k.fromMemberId === linkedMember?.id;
+                  const otherName = isFrom ? k.toMemberName : k.fromMemberName;
+                  const label = isFrom
+                    ? k.relationLabel
+                    : k.reverseRelationLabel || k.relationLabel;
+                  return (
+                    <div
+                      key={`kin_${k.id}`}
+                      className="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-bold text-[#0A2E6E] truncate">{otherName}</p>
+                        <p className="text-[11px] text-slate-700 truncate">
+                          {label}
+                          {k.notes ? ` · ${k.notes}` : ''}
+                        </p>
+                      </div>
+                      {(k.createdByUid === currentUser.uid || isPrivilegedManager) && (
+                        <button
+                          type="button"
+                          onClick={() => void deleteDoc(doc(db, 'kinshipAssertions', k.id))}
+                          aria-label="Remover ligação"
+                          className="text-slate-400 hover:text-red-600 shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Account Security: Direct Password Change, Email & Admin Assistance */}
       <div className="bg-white border border-[#DCE6F5] rounded-2xl p-6 space-y-5">
         <div className="border-b border-slate-100 pb-3">
           <h2 className="text-base font-bold text-[#0A2E6E] flex items-center gap-2">
@@ -1215,7 +2064,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
             <span>Segurança de Acesso: E-mail & Palavra-passe</span>
           </h2>
           <p className="text-xs text-slate-500 mt-1">
-            Altere o seu e-mail, troque a palavra-passe ou peça apoio ao Administrador Geral. Por segurança, as senhas são encriptadas e nunca são armazenadas ou mostradas em texto simples.
+            Altere a sua palavra-passe diretamente aqui no perfil ou atualize o seu e-mail de acesso.
           </p>
         </div>
 
@@ -1235,7 +2084,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         {authEmailDiffers && (
           <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
             <span className="text-amber-900">
-              Novo e-mail detetado na autenticação (<strong>{authUser?.email}</strong>). Sincronize o perfil após confirmar o link enviado.
+              Novo e-mail detetado na autenticação (<strong>{authUser?.email}</strong>). Sincronize o perfil após validar.
             </span>
             <button
               type="button"
@@ -1249,7 +2098,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Change Password Form */}
+          {/* Direct Change Password Form (No Link) */}
           <form
             onSubmit={handleChangePassword}
             className="p-4 rounded-xl bg-[#FAFCFF] border border-[#DCE6F5] space-y-3"
@@ -1257,7 +2106,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-bold text-[#0A2E6E] flex items-center gap-1.5">
                 <Lock className="w-3.5 h-3.5 text-[#155EEF]" />
-                <span>Alterar Palavra-passe</span>
+                <span>Alterar Palavra-passe Diretamente</span>
               </h3>
               <button
                 type="button"
@@ -1270,71 +2119,61 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
             </div>
 
             {hasPasswordProvider ? (
-              <>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Palavra-passe Atual
-                  </label>
-                  <input
-                    type={showPwdFields ? 'text' : 'password'}
-                    value={currentPwd}
-                    onChange={(e) => setCurrentPwd(e.target.value)}
-                    placeholder="Introduza a senha atual"
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                    required
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Nova Palavra-passe (mín. 6 caracteres)
-                  </label>
-                  <input
-                    type={showPwdFields ? 'text' : 'password'}
-                    value={newPwd}
-                    onChange={(e) => setNewPwd(e.target.value)}
-                    minLength={6}
-                    placeholder="Nova palavra-passe"
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                    required
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Confirmar Nova Palavra-passe
-                  </label>
-                  <input
-                    type={showPwdFields ? 'text' : 'password'}
-                    value={confirmNewPwd}
-                    onChange={(e) => setConfirmNewPwd(e.target.value)}
-                    minLength={6}
-                    placeholder="Repita a nova senha"
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                    required
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={updatingPwd}
-                  className="w-full py-2 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF] disabled:opacity-60"
-                >
-                  {updatingPwd ? 'A atualizar...' : 'Guardar Nova Palavra-passe'}
-                </button>
-              </>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Palavra-passe Atual *
+                </label>
+                <input
+                  type={showPwdFields ? 'text' : 'password'}
+                  value={currentPwd}
+                  onChange={(e) => setCurrentPwd(e.target.value)}
+                  placeholder="Introduza a senha atual"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  required
+                />
+              </div>
             ) : (
-              <p className="text-xs text-slate-600 leading-relaxed">
-                A sua conta utiliza início de sessão com Google ou e-mail externo. Pode definir ou redefinir uma palavra-passe enviando o link abaixo para o seu e-mail.
+              <p className="text-[11px] text-slate-600 leading-relaxed">
+                Conta associada ao Google: defina a sua nova palavra-passe abaixo para entrar também com nome de utilizador/e-mail e senha.
               </p>
             )}
 
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Nova Palavra-passe (mín. 6 caracteres) *
+              </label>
+              <input
+                type={showPwdFields ? 'text' : 'password'}
+                value={newPwd}
+                onChange={(e) => setNewPwd(e.target.value)}
+                minLength={6}
+                placeholder="Nova palavra-passe"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                required
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Confirmar Nova Palavra-passe *
+              </label>
+              <input
+                type={showPwdFields ? 'text' : 'password'}
+                value={confirmNewPwd}
+                onChange={(e) => setConfirmNewPwd(e.target.value)}
+                minLength={6}
+                placeholder="Repita a nova senha"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                required
+              />
+            </div>
+
             <button
-              type="button"
-              disabled={sendingSelfReset}
-              onClick={() => void handleSendSelfResetLink()}
-              className="w-full py-2 rounded-lg border border-[#DCE6F5] bg-white text-[#0A2E6E] text-xs font-semibold hover:bg-blue-50 disabled:opacity-60"
+              type="submit"
+              disabled={updatingPwd}
+              className="w-full py-2.5 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF] disabled:opacity-60"
             >
-              {sendingSelfReset
-                ? 'A enviar link...'
-                : 'Enviar Link de Troca de Senha para o Meu E-mail'}
+              {updatingPwd ? 'A guardar...' : 'Guardar Nova Palavra-passe'}
             </button>
           </form>
 
@@ -1383,7 +2222,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
               disabled={updatingEmail}
               className="w-full py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] disabled:opacity-60"
             >
-              {updatingEmail ? 'A enviar verificação...' : 'Enviar Confirmação para Novo E-mail'}
+              {updatingEmail ? 'A enviar verificação...' : 'Atualizar E-mail de Acesso'}
             </button>
           </form>
         </div>
@@ -1392,10 +2231,10 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         <div className="p-4 rounded-xl bg-[#FFF8E6] border border-[#F4B400]/40 space-y-3">
           <div>
             <h3 className="text-xs font-bold text-[#0A2E6E]">
-              Pedir Apoio ao Administrador Geral (Troca / Recuperação de Senha)
+              Pedir Apoio ao Administrador Geral (Recuperação / Troca de Senha)
             </h3>
             <p className="text-xs text-slate-600 mt-0.5">
-              Se tiver dificuldades em alterar a sua palavra-passe, peça ao Administrador Geral. Por motivos de segurança e encriptação, o Administrador não consegue ver a sua senha antiga, mas pode enviar um link oficial de redefinição diretamente para o seu e-mail.
+              Caso tenha esquecido a sua palavra-passe atual, solicite apoio ao Administrador Geral. Por segurança, as senhas ficam encriptadas e não são exibidas em texto simples.
             </p>
           </div>
           <form

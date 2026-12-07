@@ -409,12 +409,15 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
       if (
         nextStatus === 'active' &&
         chosenCategory === 'familia' &&
-        !linkedMemberId &&
-        target.birthDate
+        !linkedMemberId
       ) {
+        const effectiveBirthDate =
+          target.birthDate && target.birthDate.trim().length >= 4
+            ? target.birthDate.trim()
+            : '1980-01-01';
         const identitySignature = await buildIdentitySignature(
           target.displayName,
-          target.birthDate
+          effectiveBirthDate
         );
         const existingSigSnap = await getDoc(
           doc(db, 'memberIdentityIndex', identitySignature)
@@ -487,7 +490,7 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
                 : {}),
               lineageType: chosenLineage,
               gender: target.gender || 'M',
-              birthDate: target.birthDate,
+              birthDate: effectiveBirthDate,
               vitalStatus: 'alive',
               platformAccessStatus: 'active_user',
               linkedUid: target.uid,
@@ -658,8 +661,26 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
         await deleteDoc(doc(db, 'admins', target.uid)).catch(() => undefined);
       }
 
+      if (
+        target.status === 'active' &&
+        !target.linkedMemberId &&
+        (newRole === 'super_admin' || newRole === 'elder')
+      ) {
+        const linkedId = await import('../lib/memberProvisioning').then((mod) =>
+          mod.ensureLinkedFamilyMemberForUser(
+            { ...target, role: newRole },
+            members,
+            settings,
+            currentUserAccount.uid
+          )
+        );
+        if (linkedId) {
+          target.linkedMemberId = linkedId;
+        }
+      }
+
       setUsersList((prev) =>
-        prev.map((u) => (u.uid === target.uid ? { ...u, role: newRole } : u))
+        prev.map((u) => (u.uid === target.uid ? { ...u, role: newRole, ...(target.linkedMemberId ? { linkedMemberId: target.linkedMemberId } : {}) } : u))
       );
       await appendAuditLog(
         'CHANGE_ROLE',
@@ -1816,6 +1837,11 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
         </div>
 
         {/* Family Logo + Hero Photo Management (Super Admin & Elders Only) */}
+        {(heroImageUrl.startsWith('/api/media/') || logoImageUrl.startsWith('/api/media/')) && (
+          <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+            Uma fotografia antiga guardada em cache temporário pode não carregar neste servidor. Carregue novamente o Logótipo ou a Fotografia Principal abaixo (ou clique em Restaurar/Padrão) para guardar permanentemente na nuvem.
+          </div>
+        )}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {/* Custom Family Logo (used across UI & ALL PDFs) */}
           <div className="p-4 rounded-xl bg-[#FFF8E6] border border-[#F4B400]/50 flex flex-col sm:flex-row sm:items-center gap-4">

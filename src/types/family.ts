@@ -168,6 +168,8 @@ export interface PublicEvent {
   date: string;
   location: string;
   summary: string;
+  eventStatus?: EventStatus;
+  plannedTime?: string;
   approvedForPublic: boolean;
   approvedByUid: string;
   publishedAt?: unknown;
@@ -451,14 +453,18 @@ export type EventType =
   | 'Homenagem'
   | 'Encontro Diaspora';
 
+export type EventStatus = 'planned' | 'completed' | 'cancelled';
+
 export interface FamilyEvent {
   id: string;
   familyId: typeof FAMILY_ID;
   title: string;
   eventType: EventType;
   date: string;
+  plannedTime?: string;
   location: string;
   isHistorical: boolean;
+  eventStatus?: EventStatus;
   approvedForPublic?: boolean;
   approvedForOfficialDoc?: boolean;
   summary: string;

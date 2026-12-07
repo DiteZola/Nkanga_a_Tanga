@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
+  getRedirectResult,
   onAuthStateChanged,
   sendEmailVerification,
   signOut,
@@ -57,6 +58,7 @@ import {
   db,
 } from './lib/firebase';
 import { getLineageBadgeClasses, getLineageShortLabel } from './lib/lineage';
+import { ensureLinkedFamilyMemberForUser } from './lib/memberProvisioning';
 import { cloneFileToMemory, uploadFamilyImage } from './lib/mediaUpload';
 import { generateMembersPDF } from './lib/pdfGenerator';
 import {
@@ -188,6 +190,7 @@ function FamilyPlatformApp() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [jumpMemberId, setJumpMemberId] = useState<string | null>(null);
   const [jumpPostId, setJumpPostId] = useState<string | null>(null);
+  const [openPlanEventRequested, setOpenPlanEventRequested] = useState(false);
 
   // Public non-sensitive landing state
   const [settings, setSettings] = useState<FamilySettings>(DEFAULT_SETTINGS);
@@ -196,6 +199,8 @@ function FamilyPlatformApp() {
 
   // Internal family platform state
   const [members, setMembers] = useState<FamilyMember[]>([]);
+  const [membersLoaded, setMembersLoaded] = useState(false);
+  const autoLinkedUidRef = useRef<string | null>(null);
   const [directory, setDirectory] = useState<MemberDirectoryEntry[]>([]);
   const [posts, setPosts] = useState<SocialPost[]>([]);
   const [contributions, setContributions] = useState<Contribution[]>([]);
@@ -281,6 +286,7 @@ function FamilyPlatformApp() {
 
   // 2. Auth State, Registration Hydration & First-Admin Bootstrap vs Pending Approval
   useEffect(() => {
+    void getRedirectResult(auth).catch(() => undefined);
     const unsub = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
       setBootProfileError(null);
@@ -752,8 +758,12 @@ function FamilyPlatformApp() {
           setMembers(
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyMember, 'id'>) }))
           );
+          setMembersLoaded(true);
         },
-        (err) => console.warn('members snapshot warning:', err.message)
+        (err) => {
+          console.warn('members snapshot warning:', err.message);
+          setMembersLoaded(true);
+        }
       );
 
       unsubContribs = onSnapshot(
@@ -950,6 +960,26 @@ function FamilyPlatformApp() {
       if (unsubPending) unsubPending();
     };
   }, [authReady, activeUid, activeRole, isCoreFamilyMember]);
+
+  // 4b. Automatically ensure General Admin & active core family members exist in `members` with their lineage & generation
+  useEffect(() => {
+    if (!authReady || !activeUid || !userAccount || !isCoreFamilyMember || !membersLoaded) return;
+    if (userAccount.linkedMemberId) return;
+    if (autoLinkedUidRef.current === activeUid) return;
+    autoLinkedUidRef.current = activeUid;
+
+    void ensureLinkedFamilyMemberForUser(userAccount, members, settings, activeUid).then(
+      (memberId) => {
+        if (memberId) {
+          setUserAccount((prev) =>
+            prev && prev.uid === activeUid ? { ...prev, linkedMemberId: memberId } : prev
+          );
+        }
+      }
+    ).catch(() => {
+      autoLinkedUidRef.current = null;
+    });
+  }, [authReady, activeUid, userAccount, isCoreFamilyMember, membersLoaded, members, settings]);
 
   const handleRefreshAccountStatus = async () => {
     if (!firebaseUser) return;
@@ -1372,6 +1402,10 @@ function FamilyPlatformApp() {
               pendingApprovalsCount={pendingApprovalsCount}
               pendingFileRequestsCount={pendingFileRequestsCount}
               onNavigate={setActiveSection}
+              onPlanFutureEvent={() => {
+                setOpenPlanEventRequested(true);
+                setActiveSection('eventos');
+              }}
               onOpenPost={(postId) => {
                 setJumpPostId(postId);
                 setActiveSection('redesocial');
@@ -1384,6 +1418,8 @@ function FamilyPlatformApp() {
               currentUser={userAccount}
               settings={settings}
               members={members}
+              directory={directory}
+              kinshipAssertions={kinshipAssertions}
               passwordRequests={passwordRequests}
               onProfileUpdated={(updated) => {
                 cacheUserAccount(updated);
@@ -1481,6 +1517,8 @@ function FamilyPlatformApp() {
               canDownloadProtectedFiles={canDownloadProtectedFiles}
               isCoreFamilyMember={isCoreFamilyMember}
               onRequestFileAccess={() => setActiveSection('documentos')}
+              openPlanMode={openPlanEventRequested}
+              onClearOpenPlanMode={() => setOpenPlanEventRequested(false)}
             />
           )}
 

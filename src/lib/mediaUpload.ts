@@ -82,7 +82,7 @@ async function optimizeImageBlob(
   maxSide = 1920,
   quality = 0.86
 ): Promise<{ blob: Blob; mimeType: string }> {
-  if (mimeType === 'image/gif' && file.size <= 700 * 1024 && maxSide >= 1920) {
+  if (mimeType === 'image/gif' && file.size <= 550 * 1024 && maxSide >= 1920) {
     return { blob: file, mimeType };
   }
 
@@ -100,14 +100,16 @@ async function optimizeImageBlob(
     const ctx = canvas.getContext('2d');
     if (!ctx) return { blob: file, mimeType };
 
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, width, height);
-    ctx.drawImage(img, 0, 0, width, height);
-
     const outMime =
-      mimeType === 'image/png' && file.size <= 900 * 1024 && maxSide >= 1600
+      mimeType === 'image/png' && file.size <= 550 * 1024 && maxSide >= 1400
         ? 'image/png'
         : 'image/jpeg';
+
+    if (outMime === 'image/jpeg') {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, width, height);
+    }
+    ctx.drawImage(img, 0, 0, width, height);
 
     const blob = await new Promise<Blob | null>((resolve) =>
       canvas.toBlob((b) => resolve(b), outMime, quality)
@@ -122,7 +124,7 @@ async function optimizeImageBlob(
   }
 }
 
-async function uploadToFirestoreFallback(
+async function uploadImageToFirestore(
   file: File,
   mimeType: string,
   uid: string,
@@ -134,6 +136,7 @@ async function uploadToFirestoreFallback(
     { maxSide: 1120, quality: 0.72 },
     { maxSide: 900, quality: 0.62 },
     { maxSide: 720, quality: 0.54 },
+    { maxSide: 540, quality: 0.45 },
   ];
 
   let finalDataUrl = '';
@@ -215,68 +218,9 @@ export async function uploadFamilyImage(
     throw new Error('Precisa de iniciar sessão para enviar imagens.');
   }
 
-  const token = await currentUser.getIdToken();
-  const { blob, mimeType: preparedMime } = await optimizeImageBlob(file, mimeType);
-  const uploadFile = new File(
-    [blob],
-    (file.name || 'foto').replace(/\.[^.]+$/, '') +
-      (preparedMime === 'image/png' ? '.png' : '.jpg'),
-    { type: preparedMime }
-  );
-
-  // Attempt 1: Multipart Express upload
-  try {
-    const formData = new FormData();
-    formData.append('image', uploadFile);
-
-    const response = await fetch('/api/media/upload', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-      body: formData,
-    });
-
-    if (response.ok) {
-      const payload = (await response.json()) as { url?: string; sizeBytes?: number };
-      if (payload?.url) {
-        return { url: payload.url, sizeBytes: payload.sizeBytes || blob.size };
-      }
-    } else if (response.status === 413) {
-      throw new Error('A fotografia excede o limite de 15 MB.');
-    }
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('15 MB')) {
-      throw err;
-    }
-  }
-
-  // Attempt 2: JSON Base64 Express upload
-  try {
-    const dataUrl = await blobToDataUrl(blob, preparedMime);
-    const fallbackRes = await fetch('/api/media/upload-base64', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ dataUrl }),
-    });
-
-    if (fallbackRes.ok) {
-      const payload = (await fallbackRes.json()) as { url?: string; sizeBytes?: number };
-      if (payload?.url) {
-        return { url: payload.url, sizeBytes: payload.sizeBytes || blob.size };
-      }
-    }
-  } catch {
-    // Fall through cleanly to Firestore cloud asset fallback
-  }
-
-  // Attempt 3: Guaranteed Firestore Cloud Asset fallback (works even if Express upload route is offline)
-  return uploadToFirestoreFallback(file, mimeType, currentUser.uid, Boolean(options?.isPublic));
+  // Persist directly in Firestore mediaAssets (fsmedia://) so images work permanently across
+  // dev server, Shared App URL, offline cache, PDFs, and GitHub Pages (/docs).
+  return uploadImageToFirestore(file, mimeType, currentUser.uid, Boolean(options?.isPublic));
 }
 
 export async function uploadFamilyDocument(
@@ -319,9 +263,34 @@ export async function uploadFamilyDocument(
   if (!currentUser) {
     throw new Error('Precisa de iniciar sessão para enviar documentos.');
   }
+
+  const dataUrl = await blobToDataUrl(file, 'application/pdf');
+
+  // Primary for <= ~640 KB binary PDFs: persistent Firestore mediaAssets
+  if (dataUrl.length <= 890000) {
+    const mediaId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    await setDoc(doc(db, 'mediaAssets', mediaId), {
+      familyId: FAMILY_ID,
+      uploaderUid: currentUser.uid,
+      mimeType: 'application/pdf',
+      dataUrl,
+      sizeBytes: dataUrl.length,
+      isPublic: Boolean(options?.isPublic),
+      createdAt: serverTimestamp(),
+    });
+    const url = `fsmedia://${mediaId}`;
+    cacheResolvedMedia(url, dataUrl);
+    return {
+      url,
+      sizeBytes: file.size,
+      mimeType: 'application/pdf',
+      fileType: 'pdf',
+    };
+  }
+
   const token = await currentUser.getIdToken();
 
-  // Attempt 1: Multipart Express upload
+  // Express fallback for larger PDFs (> 640 KB)
   try {
     const formData = new FormData();
     formData.append('file', file);
@@ -350,9 +319,7 @@ export async function uploadFamilyDocument(
     if (err instanceof Error && err.message.includes('15 MB')) throw err;
   }
 
-  // Attempt 2: JSON Base64 Express upload
   try {
-    const dataUrl = await blobToDataUrl(file, 'application/pdf');
     const fallbackRes = await fetch('/api/media/upload-base64', {
       method: 'POST',
       credentials: 'same-origin',
@@ -373,32 +340,8 @@ export async function uploadFamilyDocument(
         };
       }
     }
-
-    // Attempt 3: Firestore cloud fallback for PDFs <= ~640 KB binary (<= 890k base64 chars)
-    if (dataUrl.length <= 890000) {
-      const mediaId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      await setDoc(doc(db, 'mediaAssets', mediaId), {
-        familyId: FAMILY_ID,
-        uploaderUid: currentUser.uid,
-        mimeType: 'application/pdf',
-        dataUrl,
-        sizeBytes: dataUrl.length,
-        isPublic: Boolean(options?.isPublic),
-        createdAt: serverTimestamp(),
-      });
-      const url = `fsmedia://${mediaId}`;
-      cacheResolvedMedia(url, dataUrl);
-      return {
-        url,
-        sizeBytes: file.size,
-        mimeType: 'application/pdf',
-        fileType: 'pdf',
-      };
-    }
-  } catch (err) {
-    if (err instanceof Error && err.message) {
-      // fall through to clear size/network message
-    }
+  } catch {
+    // Fall through to size error
   }
 
   throw new Error(

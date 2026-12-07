@@ -287,8 +287,19 @@ export const PublicHomePage: React.FC<PublicHomePageProps> = ({
                 >
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
                     <span className="font-semibold text-[#155EEF]">{ev.eventType}</span>
+                    {ev.eventStatus === 'planned' && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 font-bold text-emerald-700">
+                          Evento Planeado
+                        </span>
+                      </>
+                    )}
                     <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums">{ev.date}</span>
+                    <span className="font-mono tabular-nums">
+                      {ev.date}
+                      {ev.plannedTime ? ` · ${ev.plannedTime}` : ''}
+                    </span>
                     <span aria-hidden="true">·</span>
                     <span className="inline-flex items-center gap-1">
                       <MapPin className="w-3 h-3" />
