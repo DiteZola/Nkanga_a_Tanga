@@ -3,8 +3,20 @@ import { CheckCircle2, DownloadCloud, RefreshCw, WifiOff } from 'lucide-react';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { usePWAUpdate } from '../hooks/usePWAUpdate';
 
+function formatSyncTime(ts: number | null): string {
+  if (!ts) return '';
+  try {
+    return new Date(ts).toLocaleTimeString('pt-PT', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
 export const OfflineIndicator: React.FC = () => {
-  const { isOnline, syncState } = useOnlineStatus();
+  const { isOnline, syncState, lastSyncedAt, syncNow } = useOnlineStatus();
   const { needRefresh, offlineReady, updating, applyUpdate } = usePWAUpdate();
 
   const showNetworkBanner = !isOnline || syncState !== 'idle' || offlineReady;
@@ -12,6 +24,8 @@ export const OfflineIndicator: React.FC = () => {
   if (!showNetworkBanner && !needRefresh) {
     return null;
   }
+
+  const timeLabel = formatSyncTime(lastSyncedAt);
 
   return (
     <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm">
@@ -55,27 +69,46 @@ export const OfflineIndicator: React.FC = () => {
                 : 'rgba(52, 211, 153, 0.45)',
           }}
         >
-          <div className="flex items-center gap-2.5 text-xs font-medium text-white">
-            {!isOnline ? (
-              <>
-                <WifiOff className="h-4 w-4 shrink-0 text-amber-400" />
-                <span>Modo offline ativo — alterações serão sincronizadas ao voltar à internet.</span>
-              </>
-            ) : syncState === 'syncing' ? (
-              <>
-                <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-blue-300" />
-                <span>Ligação restabelecida — a sincronizar dados familiares...</span>
-              </>
-            ) : offlineReady && syncState === 'idle' ? (
-              <>
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-300" />
-                <span>Plataforma pronta para utilização offline.</span>
-              </>
-            ) : (
-              <>
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-300" />
-                <span>Dados sincronizados com a nuvem da família.</span>
-              </>
+          <div className="flex items-center justify-between gap-2.5 text-xs font-medium text-white">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {!isOnline ? (
+                <>
+                  <WifiOff className="h-4 w-4 shrink-0 text-amber-400" />
+                  <span>
+                    Modo offline ativo — dados guardados localmente
+                    {timeLabel ? ` (últ. sinc. ${timeLabel})` : ''}.
+                  </span>
+                </>
+              ) : syncState === 'syncing' ? (
+                <>
+                  <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-blue-300" />
+                  <span>Ligação restabelecida — a sincronizar dados...</span>
+                </>
+              ) : offlineReady && syncState === 'idle' ? (
+                <>
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-300" />
+                  <span>Plataforma pronta para utilização offline.</span>
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-300" />
+                  <span>
+                    Dados sincronizados com a nuvem
+                    {timeLabel ? ` às ${timeLabel}` : ''}.
+                  </span>
+                </>
+              )}
+            </div>
+
+            {isOnline && syncState !== 'syncing' && (
+              <button
+                type="button"
+                onClick={() => void syncNow()}
+                title="Forçar sincronização agora"
+                className="shrink-0 rounded-md bg-white/15 px-2 py-1 text-[11px] font-bold text-white hover:bg-white/25 transition-colors"
+              >
+                Sincronizar
+              </button>
             )}
           </div>
         </div>

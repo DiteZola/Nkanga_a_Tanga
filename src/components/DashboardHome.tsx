@@ -49,8 +49,9 @@ import {
 } from '../types/family';
 import { sanitizeField } from '../lib/antiDuplication';
 import { db } from '../lib/firebase';
-import { defaultEmblemImg, defaultHeroImg } from '../lib/defaultAssets';
+import { defaultEmblemImg } from '../lib/defaultAssets';
 import { FamilyImage } from './FamilyImage';
+import { HeroCarousel } from './HeroCarousel';
 import { formatAOA } from '../lib/pdfGenerator';
 
 import { getLineageShortLabel } from '../lib/lineage';
@@ -450,47 +451,36 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
 
       {/* Main Split: Hero Banner + Right Family Information Cards */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
-        {/* Left Hero Banner */}
-        <div className="xl:col-span-8 relative rounded-2xl overflow-hidden border border-[#DCE6F5] bg-[#0A2E6E] min-h-[280px] sm:min-h-[300px] flex items-center">
-          <FamilyImage
-            src={settings.heroImageUrl || defaultHeroImg}
-            fallbackSrc={defaultHeroImg}
-            alt={`Família ${settings.familyName} reunida na Aldeia ${settings.village}`}
-            referrerPolicy="no-referrer"
-            className="absolute inset-0 w-full h-full object-cover object-center"
-          />
-          <div className="absolute inset-0 bg-gradient-to-r from-[#0A2E6E]/95 via-[#0A2E6E]/75 to-[#155EEF]/20" />
-
-          <div className="relative z-10 p-6 sm:p-10 max-w-xl">
-            <h1 className="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-tight text-balance">
-              Família {settings.familyName}
-              <br />
-              Aldeia {settings.village}
-            </h1>
-            <p className="mt-3 text-sm sm:text-lg italic font-medium text-blue-100 leading-relaxed">
-              {settings.motto}
-            </p>
-            <div className="mt-6 flex flex-wrap items-center gap-3">
+        {/* Left Animated Hero Banner */}
+        <HeroCarousel settings={settings} variant="dashboard" className="xl:col-span-8">
+          <h1 className="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-tight text-balance">
+            Família {settings.familyName}
+            <br />
+            Aldeia {settings.village}
+          </h1>
+          <p className="mt-3 text-sm sm:text-lg italic font-medium text-blue-100 leading-relaxed">
+            {settings.motto}
+          </p>
+          <div className="mt-6 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => onNavigate('redesocial')}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-sm font-extrabold hover:bg-[#E0A300] transition-colors whitespace-nowrap"
+            >
+              <span>Abrir Rede Social</span>
+              <ArrowRight className="w-4 h-4" />
+            </button>
+            {isCoreFamilyMember && (
               <button
                 type="button"
-                onClick={() => onNavigate('redesocial')}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-sm font-extrabold hover:bg-[#E0A300] transition-colors whitespace-nowrap"
+                onClick={() => onNavigate('membros')}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-white/15 text-white border border-white/25 text-sm font-semibold hover:bg-white/25 transition-colors whitespace-nowrap"
               >
-                <span>Abrir Rede Social</span>
-                <ArrowRight className="w-4 h-4" />
+                <span>Membros & Árvore</span>
               </button>
-              {isCoreFamilyMember && (
-                <button
-                  type="button"
-                  onClick={() => onNavigate('membros')}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-white/15 text-white border border-white/25 text-sm font-semibold hover:bg-white/25 transition-colors whitespace-nowrap"
-                >
-                  <span>Membros & Árvore</span>
-                </button>
-              )}
-            </div>
+            )}
           </div>
-        </div>
+        </HeroCarousel>
 
         {/* Right Institutional Info & Mission */}
         <div className="xl:col-span-4 flex flex-col gap-5">

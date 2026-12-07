@@ -124,6 +124,12 @@ export interface MemberDirectoryEntry {
   updatedAt?: unknown;
 }
 
+export interface HeroPhotoSlide {
+  id: string;
+  imageUrl: string;
+  caption: string;
+}
+
 export interface FamilySettings {
   familyId: typeof FAMILY_ID;
   familyName: string;
@@ -134,6 +140,7 @@ export interface FamilySettings {
   mission: string;
   currency: CurrencyCode;
   heroImageUrl?: string;
+  heroGallery?: HeroPhotoSlide[];
   logoImageUrl?: string;
   defaultLoanInterestRate?: number;
   defaultLoanInterestPeriod?: LoanInterestPeriod;

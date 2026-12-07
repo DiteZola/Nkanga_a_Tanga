@@ -2,9 +2,64 @@ import { doc, getDoc, updateDoc } from 'firebase/firestore';
 import { db } from './firebase';
 
 const FSMEDIA_PREFIX = 'fsmedia://';
+const IDB_NAME = 'nkanga_offline_media_v1';
+const IDB_STORE = 'assets';
 
 const resolvedMediaCache = new Map<string, string>();
 const inFlightResolutions = new Map<string, Promise<string>>();
+
+function openMediaDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const database = req.result;
+        if (!database.objectStoreNames.contains(IDB_STORE)) {
+          database.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function readMediaFromIdb(key: string): Promise<string | null> {
+  const database = await openMediaDb();
+  if (!database) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = database.transaction(IDB_STORE, 'readonly');
+      const store = tx.objectStore(IDB_STORE);
+      const req = store.get(key);
+      req.onsuccess = () => {
+        resolve(typeof req.result === 'string' ? req.result : null);
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function writeMediaToIdb(key: string, dataUrl: string): Promise<void> {
+  const database = await openMediaDb();
+  if (!database) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = database.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      store.put(dataUrl, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
 
 export function isFsMediaUrl(url?: string | null): boolean {
   return Boolean(url && url.startsWith(FSMEDIA_PREFIX));
@@ -19,6 +74,7 @@ export function extractFsMediaId(url?: string | null): string | null {
 export function cacheResolvedMedia(url: string, dataUrl: string): void {
   if (url && dataUrl) {
     resolvedMediaCache.set(url, dataUrl);
+    void writeMediaToIdb(url, dataUrl);
   }
 }
 
@@ -43,11 +99,19 @@ export async function resolveFamilyMediaUrl(url?: string | null): Promise<string
 
   const promise = (async () => {
     try {
+      // Check persistent IndexedDB cache first for instant offline-first rendering
+      const idbHit = await readMediaFromIdb(url);
+      if (idbHit) {
+        resolvedMediaCache.set(url, idbHit);
+        return idbHit;
+      }
+
       const snap = await getDoc(doc(db, 'mediaAssets', mediaId));
       if (snap.exists()) {
         const data = snap.data() as { dataUrl?: string };
         if (data?.dataUrl) {
           resolvedMediaCache.set(url, data.dataUrl);
+          void writeMediaToIdb(url, data.dataUrl);
           return data.dataUrl;
         }
       }
@@ -61,6 +125,16 @@ export async function resolveFamilyMediaUrl(url?: string | null): Promise<string
 
   inFlightResolutions.set(mediaId, promise);
   return promise;
+}
+
+export async function prewarmFamilyMedia(
+  urls: Array<string | undefined | null>
+): Promise<void> {
+  const unique = Array.from(
+    new Set(urls.filter((u): u is string => Boolean(u && isFsMediaUrl(u))))
+  );
+  if (unique.length === 0) return;
+  await Promise.allSettled(unique.slice(0, 24).map((u) => resolveFamilyMediaUrl(u)));
 }
 
 export async function markFsMediaPublic(
@@ -135,4 +209,3 @@ export async function openOrDownloadFamilyMedia(
     setTimeout(() => URL.revokeObjectURL(objectUrlToRevoke!), 60000);
   }
 }
-

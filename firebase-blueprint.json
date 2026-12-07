@@ -128,6 +128,7 @@
         "mission": { "type": "string", "minLength": 5, "maxLength": 500 },
         "currency": { "type": "string", "enum": ["AOA", "EUR", "USD"] },
         "heroImageUrl": { "type": "string", "maxLength": 400 },
+        "heroGallery": { "type": "array" },
         "logoImageUrl": { "type": "string", "maxLength": 400 },
         "defaultLoanInterestRate": { "type": "number" },
         "defaultLoanInterestPeriod": { "type": "string", "enum": ["monthly", "annual"] },

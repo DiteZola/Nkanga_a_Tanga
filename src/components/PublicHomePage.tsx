@@ -9,8 +9,9 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { defaultEmblemImg, defaultHeroImg } from '../lib/defaultAssets';
+import { defaultEmblemImg } from '../lib/defaultAssets';
 import { FamilyImage } from './FamilyImage';
+import { HeroCarousel } from './HeroCarousel';
 import { PWAInstallButton } from './PWAInstallButton';
 import {
   FamilySettings,
@@ -148,15 +149,7 @@ export const PublicHomePage: React.FC<PublicHomePageProps> = ({
             </div>
 
             <div className="lg:col-span-6">
-              <div className="relative rounded-2xl overflow-hidden border-2 border-[#F4B400]/60 shadow-sm bg-white">
-                <FamilyImage
-                  src={settings.heroImageUrl || defaultHeroImg}
-                  fallbackSrc={defaultHeroImg}
-                  alt={`Família ${settings.familyName} — Aldeia ${settings.village}, ${settings.region}, ${settings.country}`}
-                  className="w-full h-[320px] sm:h-[380px] object-cover"
-                />
-                <div className="absolute inset-x-0 bottom-0 h-2 bg-gradient-to-r from-[#0A2E6E] via-[#F4B400] to-[#155EEF]" />
-              </div>
+              <HeroCarousel settings={settings} variant="public" />
             </div>
           </div>
         </section>

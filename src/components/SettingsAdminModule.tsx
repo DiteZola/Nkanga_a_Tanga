@@ -18,6 +18,8 @@ import {
 } from 'firebase/firestore';
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
   BarChart3,
   Camera,
   CheckCircle2,
@@ -27,6 +29,7 @@ import {
   MailCheck,
   MapPin,
   Phone,
+  Plus,
   RotateCcw,
   Save,
   Shield,
@@ -51,13 +54,14 @@ import {
   LINEAGE_DEFINITIONS,
 } from '../lib/lineage';
 import { FamilyImage } from './FamilyImage';
-import { cloneFileToMemory, uploadFamilyImage } from '../lib/mediaUpload';
+import { cloneFileListToMemory, cloneFileToMemory, uploadFamilyImage } from '../lib/mediaUpload';
 import {
   AccountStatus,
   FAMILY_ID,
   FamilyMember,
   FamilySettings,
   FileDownloadRequest,
+  HeroPhotoSlide,
   LineageType,
   LoanInterestPeriod,
   MAX_IMAGE_UPLOAD_BYTES,
@@ -131,6 +135,19 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
     settings.currency || 'AOA'
   );
   const [heroImageUrl, setHeroImageUrl] = useState(settings.heroImageUrl || '');
+  const [heroGallery, setHeroGallery] = useState<HeroPhotoSlide[]>(() =>
+    Array.isArray(settings.heroGallery) && settings.heroGallery.length > 0
+      ? settings.heroGallery
+      : settings.heroImageUrl
+      ? [
+          {
+            id: 'hero_legacy',
+            imageUrl: settings.heroImageUrl,
+            caption: `Família ${settings.familyName} — Aldeia ${settings.village}`,
+          },
+        ]
+      : []
+  );
   const [logoImageUrl, setLogoImageUrl] = useState(settings.logoImageUrl || '');
   const [defaultLoanInterestRate, setDefaultLoanInterestRate] = useState(
     String(settings.defaultLoanInterestRate ?? 0)
@@ -160,6 +177,19 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
     setMission(settings.mission);
     setCurrency(settings.currency || 'AOA');
     setHeroImageUrl(settings.heroImageUrl || '');
+    setHeroGallery(
+      Array.isArray(settings.heroGallery) && settings.heroGallery.length > 0
+        ? settings.heroGallery
+        : settings.heroImageUrl
+        ? [
+            {
+              id: 'hero_legacy',
+              imageUrl: settings.heroImageUrl,
+              caption: `Família ${settings.familyName} — Aldeia ${settings.village}`,
+            },
+          ]
+        : []
+    );
     setLogoImageUrl(settings.logoImageUrl || '');
     setDefaultLoanInterestRate(String(settings.defaultLoanInterestRate ?? 0));
     setDefaultLoanInterestPeriod(settings.defaultLoanInterestPeriod || 'monthly');
@@ -241,12 +271,29 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
     }
   };
 
+  const sanitizeHeroSlides = (slides: HeroPhotoSlide[]): HeroPhotoSlide[] =>
+    slides
+      .filter((s) => s && s.imageUrl && s.imageUrl.trim().length > 0)
+      .slice(0, 12)
+      .map((s, idx) => ({
+        id: sanitizeField(s.id || `slide_${Date.now()}_${idx}`, 64) || `slide_${idx}`,
+        imageUrl: s.imageUrl.trim().slice(0, 400),
+        caption: sanitizeField(s.caption || '', 160),
+      }));
+
   const buildSettingsPayload = (overrides?: {
     hero?: string | null;
+    gallery?: HeroPhotoSlide[];
     logo?: string | null;
   }) => {
+    const nextGallery =
+      overrides && 'gallery' in overrides
+        ? sanitizeHeroSlides(overrides.gallery || [])
+        : sanitizeHeroSlides(heroGallery);
     const nextHero =
-      overrides && 'hero' in overrides ? overrides.hero || '' : heroImageUrl.trim();
+      overrides && 'hero' in overrides
+        ? overrides.hero || ''
+        : nextGallery[0]?.imageUrl || heroImageUrl.trim();
     const nextLogo =
       overrides && 'logo' in overrides ? overrides.logo || '' : logoImageUrl.trim();
     const parsedRate = Math.min(100, Math.max(0, Number(defaultLoanInterestRate) || 0));
@@ -274,6 +321,7 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
       mission: sanitizeField(mission, 500),
       currency,
       ...(nextHero ? { heroImageUrl: nextHero } : {}),
+      ...(nextGallery.length > 0 ? { heroGallery: nextGallery } : {}),
       ...(nextLogo ? { logoImageUrl: nextLogo } : {}),
       ...interestPayload,
       updatedBy: currentUserAccount.uid,
@@ -281,23 +329,55 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
     };
   };
 
-  const handleHeroPhotoUpload = async (file: File) => {
-    if (!isElderOrAdmin) return;
-    if (file.size > MAX_IMAGE_UPLOAD_BYTES) {
-      setActionNotice('A fotografia principal excede o limite de 15 MB.');
+  const handleHeroPhotosUpload = async (files: File[]) => {
+    if (!isElderOrAdmin || files.length === 0) return;
+    if (heroGallery.length >= 12) {
+      setActionNotice('A galeria principal permite no máximo 12 fotografias rotativas.');
       return;
     }
+    const availableSlots = Math.max(0, 12 - heroGallery.length);
+    const selected = files.slice(0, availableSlots);
+    for (const f of selected) {
+      if (f.size > MAX_IMAGE_UPLOAD_BYTES) {
+        setActionNotice(`A fotografia "${f.name}" excede o limite de 15 MB.`);
+        return;
+      }
+    }
+
     setUploadingHero(true);
     setActionNotice(null);
     try {
-      const uploaded = await uploadFamilyImage(file, { isPublic: true });
+      const addedSlides: HeroPhotoSlide[] = [];
+      for (const f of selected) {
+        const uploaded = await uploadFamilyImage(f, { isPublic: true });
+        addedSlides.push({
+          id: `hero_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          imageUrl: uploaded.url,
+          caption: `Família ${familyName || settings.familyName} — Aldeia ${village || settings.village}`,
+        });
+      }
+      const nextGallery = [...heroGallery, ...addedSlides];
       await setDoc(
         doc(db, 'familySettings', 'main'),
-        buildSettingsPayload({ hero: uploaded.url })
+        buildSettingsPayload({
+          gallery: nextGallery,
+          hero: nextGallery[0]?.imageUrl || '',
+        })
       );
-      setHeroImageUrl(uploaded.url);
-      setActionNotice('Fotografia principal da Página Inicial atualizada com sucesso.');
-      await appendAuditLog('UPDATE_HERO_PHOTO', 'Fotografia principal da família atualizada.', 'main');
+      setHeroGallery(nextGallery);
+      setHeroImageUrl(nextGallery[0]?.imageUrl || '');
+      setActionNotice(
+        `${addedSlides.length} ${
+          addedSlides.length === 1
+            ? 'fotografia adicionada'
+            : 'fotografias adicionadas'
+        } à galeria principal animada. Pode personalizar a descrição no rodapé de cada foto.`
+      );
+      await appendAuditLog(
+        'UPDATE_HERO_PHOTO',
+        `${addedSlides.length} foto(s) adicionada(s) à galeria principal da família.`,
+        'main'
+      );
     } catch (error) {
       if (error instanceof Error && !error.message.includes('Firestore')) {
         setActionNotice(error.message);
@@ -309,17 +389,46 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
     }
   };
 
+  const handleSaveHeroGalleryOrderOrCaptions = async (nextGallery: HeroPhotoSlide[]) => {
+    if (!isElderOrAdmin) return;
+    setUploadingHero(true);
+    setActionNotice(null);
+    try {
+      const cleaned = sanitizeHeroSlides(nextGallery);
+      await setDoc(
+        doc(db, 'familySettings', 'main'),
+        buildSettingsPayload({
+          gallery: cleaned,
+          hero: cleaned[0]?.imageUrl || null,
+        })
+      );
+      setHeroGallery(cleaned);
+      setHeroImageUrl(cleaned[0]?.imageUrl || '');
+      setActionNotice('Galeria rotativa da área principal atualizada com sucesso.');
+      await appendAuditLog(
+        'UPDATE_HERO_PHOTO',
+        `Galeria principal atualizada (${cleaned.length} fotografia(s)).`,
+        'main'
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'familySettings/main');
+    } finally {
+      setUploadingHero(false);
+    }
+  };
+
   const handleResetHeroPhoto = async () => {
     if (!isElderOrAdmin) return;
     setUploadingHero(true);
     try {
       await setDoc(
         doc(db, 'familySettings', 'main'),
-        buildSettingsPayload({ hero: null })
+        buildSettingsPayload({ hero: null, gallery: [] })
       );
+      setHeroGallery([]);
       setHeroImageUrl('');
-      setActionNotice('Fotografia principal restaurada para a imagem padrão da família.');
-      await appendAuditLog('RESET_HERO_PHOTO', 'Fotografia principal restaurada para o padrão.', 'main');
+      setActionNotice('Galeria principal restaurada para a imagem padrão da família.');
+      await appendAuditLog('RESET_HERO_PHOTO', 'Galeria principal restaurada para o padrão.', 'main');
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, 'familySettings/main');
     } finally {
@@ -1903,49 +2012,45 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
             </div>
           </div>
 
-          {/* Hero Photo */}
-          <div className="p-4 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] flex flex-col sm:flex-row sm:items-center gap-4">
-            <div className="w-full sm:w-36 h-24 rounded-xl overflow-hidden border-2 border-[#155EEF]/40 bg-white shrink-0">
-              <FamilyImage
-                src={heroImageUrl || defaultHeroImg}
-                fallbackSrc={defaultHeroImg}
-                alt="Fotografia principal da família"
-                className="w-full h-full object-cover"
-              />
-            </div>
-            <div className="flex-1 space-y-2 min-w-0">
-              <h3 className="text-xs font-bold text-[#0A2E6E]">
-                Fotografia Principal (Página Inicial & Início)
-              </h3>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Alterável apenas pelo Administrador Geral e pelos Mais Velhos da Família.
-              </p>
+          {/* Animated Multi-Photo Hero Gallery */}
+          <div className="p-4 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-bold text-[#0A2E6E]">
+                  Galeria Principal Animada (Página Inicial & Início)
+                </h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Carregue várias fotografias (até 12) com descrição curta no rodapé. Passam automaticamente de forma animada na área principal.
+                </p>
+              </div>
               {isElderOrAdmin && (
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] cursor-pointer">
-                    <Camera className="w-3.5 h-3.5 text-[#F4B400]" />
-                    <span>{uploadingHero ? 'A enviar...' : 'Alterar Foto Principal'}</span>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] cursor-pointer whitespace-nowrap">
+                    <Plus className="w-3.5 h-3.5 text-[#F4B400]" />
+                    <span>{uploadingHero ? 'A enviar...' : 'Adicionar Fotos'}</span>
                     <input
                       type="file"
                       accept="image/jpeg,image/png,image/webp,image/gif"
-                      disabled={uploadingHero}
+                      multiple
+                      disabled={uploadingHero || heroGallery.length >= 12}
                       onChange={async (e) => {
-                        const f = e.target.files?.[0];
-                        if (!f) return;
+                        const list = e.target.files;
+                        if (!list || list.length === 0) return;
                         try {
-                          const buffered = await cloneFileToMemory(f);
+                          const buffered = await cloneFileListToMemory(list);
                           e.target.value = '';
-                          void handleHeroPhotoUpload(buffered);
+                          void handleHeroPhotosUpload(buffered);
                         } catch (err) {
+                          e.target.value = '';
                           setActionNotice(
-                            err instanceof Error ? err.message : 'Não foi possível ler a imagem.'
+                            err instanceof Error ? err.message : 'Não foi possível ler as imagens.'
                           );
                         }
                       }}
                       className="hidden"
                     />
                   </label>
-                  {heroImageUrl && (
+                  {(heroGallery.length > 0 || heroImageUrl) && (
                     <button
                       type="button"
                       disabled={uploadingHero}
@@ -1953,12 +2058,123 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
                       className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
-                      <span>Restaurar</span>
+                      <span>Padrão</span>
                     </button>
                   )}
                 </div>
               )}
             </div>
+
+            {heroGallery.length === 0 ? (
+              <div className="flex items-center gap-3 p-3 rounded-xl bg-white border border-[#DCE6F5]">
+                <div className="w-24 h-16 rounded-lg overflow-hidden border border-[#DCE6F5] shrink-0">
+                  <FamilyImage
+                    src={defaultHeroImg}
+                    fallbackSrc={defaultHeroImg}
+                    alt="Imagem padrão da família"
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+                <p className="text-xs text-slate-500">
+                  A usar a fotografia padrão da Família Ne Nkanga. Clique em <strong>Adicionar Fotos</strong> para criar uma apresentação rotativa com descrições no rodapé.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
+                {heroGallery.map((slide, idx) => (
+                  <div
+                    key={slide.id}
+                    className="p-2.5 rounded-xl bg-white border border-[#DCE6F5] flex flex-col sm:flex-row sm:items-center gap-2.5"
+                  >
+                    <div className="w-24 h-16 rounded-lg overflow-hidden border border-slate-200 shrink-0 bg-slate-100">
+                      <FamilyImage
+                        src={slide.imageUrl}
+                        fallbackSrc={defaultHeroImg}
+                        alt={slide.caption || `Foto ${idx + 1}`}
+                        className="w-full h-full object-cover"
+                      />
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                        Descrição curta no rodapé (Foto {idx + 1})
+                      </label>
+                      <input
+                        type="text"
+                        value={slide.caption}
+                        disabled={!isElderOrAdmin}
+                        maxLength={140}
+                        placeholder="Ex: Encontro familiar na Aldeia Tanga"
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setHeroGallery((prev) =>
+                            prev.map((item) =>
+                              item.id === slide.id ? { ...item, caption: val } : item
+                            )
+                          );
+                        }}
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white disabled:bg-slate-50"
+                      />
+                    </div>
+                    {isElderOrAdmin && (
+                      <div className="flex items-center gap-1 shrink-0 self-end sm:self-center">
+                        <button
+                          type="button"
+                          disabled={idx === 0 || uploadingHero}
+                          onClick={() => {
+                            const next = [...heroGallery];
+                            [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                            void handleSaveHeroGalleryOrderOrCaptions(next);
+                          }}
+                          title="Mover para cima"
+                          className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === heroGallery.length - 1 || uploadingHero}
+                          onClick={() => {
+                            const next = [...heroGallery];
+                            [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                            void handleSaveHeroGalleryOrderOrCaptions(next);
+                          }}
+                          title="Mover para baixo"
+                          className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={uploadingHero}
+                          onClick={() => {
+                            const next = heroGallery.filter((item) => item.id !== slide.id);
+                            void handleSaveHeroGalleryOrderOrCaptions(next);
+                          }}
+                          title="Remover foto"
+                          className="p-1.5 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 disabled:opacity-40"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+
+                {isElderOrAdmin && (
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      disabled={uploadingHero}
+                      onClick={() => void handleSaveHeroGalleryOrderOrCaptions(heroGallery)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF] disabled:opacity-50"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>Guardar Legendas da Galeria</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 

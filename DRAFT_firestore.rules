@@ -135,6 +135,24 @@ service cloud.firestore {
       );
     }
 
+    function isValidHeroGallery(data) {
+      return !('heroGallery' in data) || (
+        data.heroGallery is list &&
+        data.heroGallery.size() <= 12 &&
+        (
+          data.heroGallery.size() == 0 ||
+          (
+            data.heroGallery[0] is map &&
+            data.heroGallery[0].keys().hasAll(['id', 'imageUrl', 'caption']) &&
+            data.heroGallery[0].keys().hasOnly(['id', 'imageUrl', 'caption']) &&
+            data.heroGallery[0].id is string && data.heroGallery[0].id.size() >= 1 && data.heroGallery[0].id.size() <= 64 &&
+            data.heroGallery[0].imageUrl is string && data.heroGallery[0].imageUrl.size() >= 1 && data.heroGallery[0].imageUrl.size() <= 400 &&
+            data.heroGallery[0].caption is string && data.heroGallery[0].caption.size() <= 160
+          )
+        )
+      );
+    }
+
     // ------------------------------------------------------------------
     // Entity Validation Blueprints (No existing() or diff() inside!)
     // ------------------------------------------------------------------
@@ -252,7 +270,7 @@ service cloud.firestore {
       return data.keys().hasAll(['familyId', 'familyName', 'village', 'region', 'country', 'motto', 'mission', 'currency', 'updatedBy', 'updatedAt']) &&
         data.keys().hasOnly([
           'familyId', 'familyName', 'village', 'region', 'country', 'motto', 'mission', 'currency',
-          'heroImageUrl', 'logoImageUrl', 'defaultLoanInterestRate', 'defaultLoanInterestPeriod',
+          'heroImageUrl', 'heroGallery', 'logoImageUrl', 'defaultLoanInterestRate', 'defaultLoanInterestPeriod',
           'updatedBy', 'updatedAt'
         ]) &&
         data.familyId == 'ne-nkanga' &&
@@ -264,6 +282,7 @@ service cloud.firestore {
         data.mission is string && data.mission.size() >= 5 && data.mission.size() <= 500 &&
         data.currency in ['AOA', 'EUR', 'USD'] &&
         isOptionalString(data, 'heroImageUrl', 400) &&
+        isValidHeroGallery(data) &&
         isOptionalString(data, 'logoImageUrl', 400) &&
         (!('defaultLoanInterestRate' in data) || (data.defaultLoanInterestRate is number && data.defaultLoanInterestRate >= 0 && data.defaultLoanInterestRate <= 100)) &&
         (!('defaultLoanInterestPeriod' in data) || data.defaultLoanInterestPeriod in ['monthly', 'annual']) &&

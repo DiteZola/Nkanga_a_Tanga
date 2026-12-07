@@ -59,7 +59,9 @@ import {
 } from './lib/firebase';
 import { getLineageBadgeClasses, getLineageShortLabel } from './lib/lineage';
 import { ensureLinkedFamilyMemberForUser } from './lib/memberProvisioning';
+import { prewarmFamilyMedia } from './lib/mediaResolver';
 import { cloneFileToMemory, uploadFamilyImage } from './lib/mediaUpload';
+import { readOfflineSnapshot, writeOfflineSnapshot } from './lib/offlineCache';
 import { generateMembersPDF } from './lib/pdfGenerator';
 import {
   claimOrUpdateUsernameIndex,
@@ -192,42 +194,76 @@ function FamilyPlatformApp() {
   const [jumpPostId, setJumpPostId] = useState<string | null>(null);
   const [openPlanEventRequested, setOpenPlanEventRequested] = useState(false);
 
-  // Public non-sensitive landing state
-  const [settings, setSettings] = useState<FamilySettings>(DEFAULT_SETTINGS);
-  const [publicHighlights, setPublicHighlights] = useState<PublicHighlight[]>([]);
-  const [publicEvents, setPublicEvents] = useState<PublicEvent[]>([]);
+  // Public non-sensitive landing state (offline-first hydrated)
+  const [settings, setSettings] = useState<FamilySettings>(
+    () => readOfflineSnapshot<FamilySettings>('familySettings') ?? DEFAULT_SETTINGS
+  );
+  const [publicHighlights, setPublicHighlights] = useState<PublicHighlight[]>(
+    () => readOfflineSnapshot<PublicHighlight[]>('publicHighlights') ?? []
+  );
+  const [publicEvents, setPublicEvents] = useState<PublicEvent[]>(
+    () => readOfflineSnapshot<PublicEvent[]>('publicEvents') ?? []
+  );
 
-  // Internal family platform state
-  const [members, setMembers] = useState<FamilyMember[]>([]);
-  const [membersLoaded, setMembersLoaded] = useState(false);
+  // Internal family platform state (offline-first hydrated)
+  const [members, setMembers] = useState<FamilyMember[]>(
+    () => readOfflineSnapshot<FamilyMember[]>('members') ?? []
+  );
+  const [membersLoaded, setMembersLoaded] = useState(
+    () => (readOfflineSnapshot<FamilyMember[]>('members')?.length ?? 0) > 0
+  );
   const autoLinkedUidRef = useRef<string | null>(null);
-  const [directory, setDirectory] = useState<MemberDirectoryEntry[]>([]);
-  const [posts, setPosts] = useState<SocialPost[]>([]);
-  const [contributions, setContributions] = useState<Contribution[]>([]);
-  const [expenses, setExpenses] = useState<Expense[]>([]);
-  const [loans, setLoans] = useState<FamilyLoan[]>([]);
-  const [enterprises, setEnterprises] = useState<FamilyEnterprise[]>([]);
-  const [events, setEvents] = useState<FamilyEvent[]>([]);
-  const [documents, setDocuments] = useState<FamilyDocument[]>([]);
-  const [memberDocuments, setMemberDocuments] = useState<MemberUploadedDocument[]>([]);
-  const [kinshipAssertions, setKinshipAssertions] = useState<KinshipAssertion[]>([]);
-  const [communications, setCommunications] = useState<FamilyCommunication[]>([]);
+  const [directory, setDirectory] = useState<MemberDirectoryEntry[]>(
+    () => readOfflineSnapshot<MemberDirectoryEntry[]>('memberDirectory') ?? []
+  );
+  const [posts, setPosts] = useState<SocialPost[]>(
+    () => readOfflineSnapshot<SocialPost[]>('posts') ?? []
+  );
+  const [contributions, setContributions] = useState<Contribution[]>(
+    () => readOfflineSnapshot<Contribution[]>('contributions') ?? []
+  );
+  const [expenses, setExpenses] = useState<Expense[]>(
+    () => readOfflineSnapshot<Expense[]>('expenses') ?? []
+  );
+  const [loans, setLoans] = useState<FamilyLoan[]>(
+    () => readOfflineSnapshot<FamilyLoan[]>('loans') ?? []
+  );
+  const [enterprises, setEnterprises] = useState<FamilyEnterprise[]>(
+    () => readOfflineSnapshot<FamilyEnterprise[]>('enterprises') ?? []
+  );
+  const [events, setEvents] = useState<FamilyEvent[]>(
+    () => readOfflineSnapshot<FamilyEvent[]>('events') ?? []
+  );
+  const [documents, setDocuments] = useState<FamilyDocument[]>(
+    () => readOfflineSnapshot<FamilyDocument[]>('documents') ?? []
+  );
+  const [memberDocuments, setMemberDocuments] = useState<MemberUploadedDocument[]>(
+    () => readOfflineSnapshot<MemberUploadedDocument[]>('memberDocuments') ?? []
+  );
+  const [kinshipAssertions, setKinshipAssertions] = useState<KinshipAssertion[]>(
+    () => readOfflineSnapshot<KinshipAssertion[]>('kinshipAssertions') ?? []
+  );
+  const [communications, setCommunications] = useState<FamilyCommunication[]>(
+    () => readOfflineSnapshot<FamilyCommunication[]>('communications') ?? []
+  );
   const [fileRequests, setFileRequests] = useState<FileDownloadRequest[]>([]);
   const [deathReports, setDeathReports] = useState<DeathReport[]>([]);
   const [passwordRequests, setPasswordRequests] = useState<PasswordSupportRequest[]>([]);
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
 
-  // 1. Public Landing Subscriptions (only real approved data)
+  // 1. Public Landing Subscriptions (only real approved data + offline-first sync)
   useEffect(() => {
     const unsubSettings = onSnapshot(
       doc(db, 'familySettings', 'main'),
       (snap) => {
         if (snap.exists()) {
-          setSettings(snap.data() as FamilySettings);
+          const next = snap.data() as FamilySettings;
+          setSettings(next);
+          writeOfflineSnapshot('familySettings', next);
         }
       },
       () => {
-        // Keep defaults on initial read error
+        // Keep cached/default settings when offline
       }
     );
 
@@ -250,9 +286,10 @@ function FamilyPlatformApp() {
           return tb - ta;
         });
         setPublicHighlights(list);
+        writeOfflineSnapshot('publicHighlights', list);
       },
       () => {
-        setPublicHighlights([]);
+        // Keep offline snapshot on transient read failure
       }
     );
 
@@ -271,9 +308,10 @@ function FamilyPlatformApp() {
         }));
         list.sort((a, b) => b.date.localeCompare(a.date));
         setPublicEvents(list);
+        writeOfflineSnapshot('publicEvents', list);
       },
       () => {
-        setPublicEvents([]);
+        // Keep offline snapshot on transient read failure
       }
     );
 
@@ -283,6 +321,22 @@ function FamilyPlatformApp() {
       unsubPublicEvents();
     };
   }, []);
+
+  // Pre-warm key logo, hero gallery & public highlight media into IndexedDB for seamless offline views
+  useEffect(() => {
+    const urls = [
+      settings.logoImageUrl,
+      settings.heroImageUrl,
+      ...(settings.heroGallery || []).map((slide) => slide.imageUrl),
+    ];
+    void prewarmFamilyMedia(urls);
+  }, [settings.logoImageUrl, settings.heroImageUrl, settings.heroGallery]);
+
+  useEffect(() => {
+    if (publicHighlights.length === 0) return;
+    const urls = publicHighlights.flatMap((h) => [h.imageUrl, ...(h.imageUrls || [])]);
+    void prewarmFamilyMedia(urls);
+  }, [publicHighlights]);
 
   // 2. Auth State, Registration Hydration & First-Admin Bootstrap vs Pending Approval
   useEffect(() => {
@@ -530,11 +584,10 @@ function FamilyPlatformApp() {
             username: chosenUsername,
           }).catch(() => undefined);
 
-          cacheUserAccount(
-            !initSnap.exists()
-              ? (await getDoc(userRef)).data() as UserAccount
-              : null
-          );
+          const savedSnap = await getDoc(userRef);
+          if (savedSnap.exists()) {
+            cacheUserAccount(savedSnap.data() as UserAccount);
+          }
           localStorage.removeItem(PENDING_REG_STORAGE_KEY);
           sessionStorage.removeItem(PENDING_PHOTO_STORAGE_KEY);
         }
@@ -661,7 +714,9 @@ function FamilyPlatformApp() {
     const unsubDirectory = onSnapshot(
       qDirectory,
       (snap) => {
-        setDirectory(snap.docs.map((d) => d.data() as MemberDirectoryEntry));
+        const list = snap.docs.map((d) => d.data() as MemberDirectoryEntry);
+        setDirectory(list);
+        writeOfflineSnapshot('memberDirectory', list);
       },
       (err) => console.warn('memberDirectory snapshot warning:', err.message)
     );
@@ -674,9 +729,12 @@ function FamilyPlatformApp() {
     const unsubPosts = onSnapshot(
       qPosts,
       (snap) => {
-        setPosts(
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SocialPost, 'id'>) }))
-        );
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<SocialPost, 'id'>),
+        }));
+        setPosts(list);
+        writeOfflineSnapshot('posts', list);
       },
       (err) => console.warn('posts snapshot warning:', err.message)
     );
@@ -689,9 +747,12 @@ function FamilyPlatformApp() {
     const unsubEvents = onSnapshot(
       qEvents,
       (snap) => {
-        setEvents(
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyEvent, 'id'>) }))
-        );
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<FamilyEvent, 'id'>),
+        }));
+        setEvents(list);
+        writeOfflineSnapshot('events', list);
       },
       (err) => console.warn('events snapshot warning:', err.message)
     );
@@ -704,12 +765,12 @@ function FamilyPlatformApp() {
     const unsubComms = onSnapshot(
       qComms,
       (snap) => {
-        setCommunications(
-          snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<FamilyCommunication, 'id'>),
-          }))
-        );
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<FamilyCommunication, 'id'>),
+        }));
+        setCommunications(list);
+        writeOfflineSnapshot('communications', list);
       },
       (err) => console.warn('communications snapshot warning:', err.message)
     );
@@ -741,12 +802,12 @@ function FamilyPlatformApp() {
     unsubMemberDocs = onSnapshot(
       qMemberDocs,
       (snap) => {
-        setMemberDocuments(
-          snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<MemberUploadedDocument, 'id'>),
-          }))
-        );
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<MemberUploadedDocument, 'id'>),
+        }));
+        setMemberDocuments(list);
+        writeOfflineSnapshot('memberDocuments', list);
       },
       (err) => console.warn('memberDocuments snapshot warning:', err.message)
     );
@@ -755,10 +816,13 @@ function FamilyPlatformApp() {
       unsubMembers = onSnapshot(
         query(collection(db, 'members'), where('familyId', '==', FAMILY_ID), limit(250)),
         (snap) => {
-          setMembers(
-            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyMember, 'id'>) }))
-          );
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<FamilyMember, 'id'>),
+          }));
+          setMembers(list);
           setMembersLoaded(true);
+          writeOfflineSnapshot('members', list);
         },
         (err) => {
           console.warn('members snapshot warning:', err.message);
@@ -773,9 +837,12 @@ function FamilyPlatformApp() {
           limit(200)
         ),
         (snap) => {
-          setContributions(
-            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Contribution, 'id'>) }))
-          );
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<Contribution, 'id'>),
+          }));
+          setContributions(list);
+          writeOfflineSnapshot('contributions', list);
         },
         (err) => console.warn('contributions snapshot warning:', err.message)
       );
@@ -783,9 +850,12 @@ function FamilyPlatformApp() {
       unsubExpenses = onSnapshot(
         query(collection(db, 'expenses'), where('familyId', '==', FAMILY_ID), limit(200)),
         (snap) => {
-          setExpenses(
-            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Expense, 'id'>) }))
-          );
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<Expense, 'id'>),
+          }));
+          setExpenses(list);
+          writeOfflineSnapshot('expenses', list);
         },
         (err) => console.warn('expenses snapshot warning:', err.message)
       );
@@ -793,9 +863,12 @@ function FamilyPlatformApp() {
       unsubLoans = onSnapshot(
         query(collection(db, 'loans'), where('familyId', '==', FAMILY_ID), limit(200)),
         (snap) => {
-          setLoans(
-            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyLoan, 'id'>) }))
-          );
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<FamilyLoan, 'id'>),
+          }));
+          setLoans(list);
+          writeOfflineSnapshot('loans', list);
         },
         (err) => console.warn('loans snapshot warning:', err.message)
       );
@@ -803,12 +876,12 @@ function FamilyPlatformApp() {
       unsubEnts = onSnapshot(
         query(collection(db, 'enterprises'), where('familyId', '==', FAMILY_ID), limit(100)),
         (snap) => {
-          setEnterprises(
-            snap.docs.map((d) => ({
-              id: d.id,
-              ...(d.data() as Omit<FamilyEnterprise, 'id'>),
-            }))
-          );
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<FamilyEnterprise, 'id'>),
+          }));
+          setEnterprises(list);
+          writeOfflineSnapshot('enterprises', list);
         },
         (err) => console.warn('enterprises snapshot warning:', err.message)
       );
@@ -816,9 +889,12 @@ function FamilyPlatformApp() {
       unsubDocs = onSnapshot(
         query(collection(db, 'documents'), where('familyId', '==', FAMILY_ID), limit(150)),
         (snap) => {
-          setDocuments(
-            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyDocument, 'id'>) }))
-          );
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<FamilyDocument, 'id'>),
+          }));
+          setDocuments(list);
+          writeOfflineSnapshot('documents', list);
         },
         (err) => console.warn('documents snapshot warning:', err.message)
       );
@@ -863,14 +939,16 @@ function FamilyPlatformApp() {
       unsubKinships = onSnapshot(
         query(collection(db, 'kinshipAssertions'), where('familyId', '==', FAMILY_ID), limit(250)),
         (snap) => {
-          setKinshipAssertions(
-            snap.docs.map((d) => ({
-              id: d.id,
-              ...(d.data() as Omit<KinshipAssertion, 'id'>),
-            }))
-          );
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<KinshipAssertion, 'id'>),
+          }));
+          setKinshipAssertions(list);
+          writeOfflineSnapshot('kinshipAssertions', list);
         },
-        () => setKinshipAssertions([])
+        () => {
+          // Keep offline snapshot
+        }
       );
     } else {
       setMembers([]);
@@ -1091,6 +1169,23 @@ function FamilyPlatformApp() {
           onBackToHome={() => void handleBackToPublicHome()}
           onResendVerification={async () => {
             await sendEmailVerification(firebaseUser);
+          }}
+          onCheckVerified={async () => {
+            await firebaseUser.reload();
+            const refreshed = auth.currentUser;
+            if (!refreshed?.emailVerified) {
+              return false;
+            }
+            setFirebaseUser(refreshed);
+            const snap = await getDoc(doc(db, 'users', refreshed.uid));
+            if (snap.exists()) {
+              const fresh = snap.data() as UserAccount;
+              cacheUserAccount(fresh);
+              setUserAccount(fresh);
+            } else {
+              window.location.reload();
+            }
+            return true;
           }}
           onSignOutPending={async () => {
             await handleBackToPublicHome();

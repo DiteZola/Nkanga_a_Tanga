@@ -49,7 +49,7 @@ export async function resolveEmailForLogin(
   identifierRaw: string
 ): Promise<{ email: string; fromUsername: boolean }> {
   const trimmed = identifierRaw.trim();
-  if (trimmed.includes('@')) {
+  if (!trimmed.startsWith('@') && trimmed.includes('@')) {
     return { email: trimmed, fromUsername: false };
   }
 

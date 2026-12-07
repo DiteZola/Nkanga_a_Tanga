@@ -18,7 +18,9 @@ import {
   ArrowLeft,
   ArrowRight,
   Camera,
+  Check,
   CheckCircle2,
+  Copy,
   Eye,
   EyeOff,
   Home,
@@ -85,6 +87,7 @@ interface AuthScreenProps {
   onBackToHome?: () => void;
   pendingVerificationEmail?: string | null;
   onResendVerification?: () => Promise<void>;
+  onCheckVerified?: () => Promise<boolean>;
   onSignOutPending?: () => Promise<void>;
 }
 
@@ -155,6 +158,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   onBackToHome,
   pendingVerificationEmail,
   onResendVerification,
+  onCheckVerified,
   onSignOutPending,
 }) => {
   const [mode, setMode] = useState<'login' | 'register'>(initialMode);
@@ -193,11 +197,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [showGoogleRedirectFallback, setShowGoogleRedirectFallback] = useState(false);
+  const [unauthorizedHost, setUnauthorizedHost] = useState<string | null>(null);
+  const [copiedHost, setCopiedHost] = useState(false);
+  const [verifyingPending, setVerifyingPending] = useState(false);
+  const [pendingFeedback, setPendingFeedback] = useState<{
+    type: 'error' | 'info';
+    text: string;
+  } | null>(null);
 
   const mapAuthErrorMessage = (err: unknown, context: 'google' | 'email_login' | 'email_register') => {
     const code = (err as { code?: string })?.code || '';
-    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    const host =
+      typeof window !== 'undefined'
+        ? window.location.hostname || window.location.host
+        : '';
     const projectId = firebaseConfig.projectId || 'desconhecido';
+    setUnauthorizedHost(null);
 
     if (code === 'auth/popup-closed-by-user') {
       return 'A janela de entrada com Google foi fechada antes de concluir.';
@@ -207,6 +222,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return 'O navegador bloqueou a janela pop-up do Google. Permita pop-ups para este site ou clique em "Entrar com Google (Mesma Janela)" abaixo.';
     }
     if (code === 'auth/unauthorized-domain') {
+      if (host) {
+        setUnauthorizedHost(host);
+      }
       return `O domínio atual (${host}) não está autorizado no Firebase do projeto "${projectId}". Adicione este domínio em Authentication → Settings → Authorized domains no Firebase Console.`;
     }
     if (code === 'auth/operation-not-allowed') {
@@ -220,6 +238,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
     if (code === 'auth/network-request-failed') {
       return 'Sem ligação estável à internet para concluir a autenticação. Tente novamente.';
+    }
+    if (code === 'auth/invalid-email') {
+      return 'O formato do e-mail ou utilizador está inválido. Verifique e tente novamente.';
+    }
+    if (code === 'auth/too-many-requests') {
+      return 'Demasiadas tentativas seguidas. Aguarde alguns minutos antes de tentar novamente.';
+    }
+    if (code === 'auth/user-disabled') {
+      return 'Esta conta encontra-se desativada. Contacte o Administrador da família.';
+    }
+    if (code === 'auth/requires-recent-login') {
+      return 'Por segurança, volte a iniciar sessão antes de concluir esta ação.';
     }
     if (
       code === 'auth/invalid-credential' ||
@@ -320,6 +350,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const handleGoogleLogin = async () => {
     setErrorMsg(null);
     setInfoMsg(null);
+    setUnauthorizedHost(null);
     if (mode === 'register' && fullName.trim().length >= 2) {
       persistPendingProfileDraft(email || 'google-auth');
     }
@@ -340,6 +371,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const handleGoogleRedirectLogin = async () => {
     setErrorMsg(null);
     setInfoMsg(null);
+    setUnauthorizedHost(null);
     if (mode === 'register' && fullName.trim().length >= 2) {
       persistPendingProfileDraft(email || 'google-auth');
     }
@@ -356,6 +388,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     e.preventDefault();
     setErrorMsg(null);
     setInfoMsg(null);
+    setUnauthorizedHost(null);
 
     if (mode === 'login') {
       if (!loginIdentifier.trim() || !password) {
@@ -528,20 +561,76 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 Enviámos um link de confirmação para <strong>{pendingVerificationEmail}</strong>.
                 Confirme o seu e-mail para concluir o envio do seu perfil para aprovação.
               </p>
+
+              {pendingFeedback && (
+                <div
+                  className={`p-3 rounded-lg border text-xs font-medium ${
+                    pendingFeedback.type === 'error'
+                      ? 'bg-red-50 border-red-200 text-red-800'
+                      : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  }`}
+                >
+                  {pendingFeedback.text}
+                </div>
+              )}
+
               <div className="flex flex-wrap gap-3">
                 <button
                   type="button"
-                  onClick={onResendVerification}
-                  className="px-4 py-2.5 rounded-lg bg-[#155EEF] text-white text-sm font-semibold hover:bg-[#0A2E6E] transition-colors whitespace-nowrap"
+                  disabled={verifyingPending}
+                  onClick={async () => {
+                    if (!onResendVerification) return;
+                    setVerifyingPending(true);
+                    setPendingFeedback(null);
+                    try {
+                      await onResendVerification();
+                      setPendingFeedback({
+                        type: 'info',
+                        text: 'Novo e-mail de confirmação enviado. Verifique a sua caixa de entrada e a pasta Spam.',
+                      });
+                    } catch (err) {
+                      setPendingFeedback({
+                        type: 'error',
+                        text: mapAuthErrorMessage(err, 'email_login'),
+                      });
+                    } finally {
+                      setVerifyingPending(false);
+                    }
+                  }}
+                  className="px-4 py-2.5 rounded-lg bg-[#155EEF] text-white text-sm font-semibold hover:bg-[#0A2E6E] disabled:opacity-60 transition-colors whitespace-nowrap"
                 >
                   Reenviar E-mail
                 </button>
                 <button
                   type="button"
-                  onClick={() => window.location.reload()}
-                  className="px-4 py-2.5 rounded-lg border border-slate-300 text-slate-700 text-sm font-medium hover:bg-slate-50 transition-colors whitespace-nowrap"
+                  disabled={verifyingPending}
+                  onClick={async () => {
+                    if (!onCheckVerified) {
+                      window.location.reload();
+                      return;
+                    }
+                    setVerifyingPending(true);
+                    setPendingFeedback(null);
+                    try {
+                      const ok = await onCheckVerified();
+                      if (!ok) {
+                        setPendingFeedback({
+                          type: 'error',
+                          text: 'O e-mail ainda não aparece confirmado. Abra a ligação no seu e-mail e clique novamente.',
+                        });
+                      }
+                    } catch {
+                      setPendingFeedback({
+                        type: 'error',
+                        text: 'Não foi possível validar agora. Verifique a ligação à internet e tente novamente.',
+                      });
+                    } finally {
+                      setVerifyingPending(false);
+                    }
+                  }}
+                  className="px-4 py-2.5 rounded-lg border border-slate-300 text-slate-700 text-sm font-medium hover:bg-slate-50 disabled:opacity-60 transition-colors whitespace-nowrap"
                 >
-                  Já confirmei
+                  {verifyingPending ? 'A verificar...' : 'Já confirmei'}
                 </button>
                 <button
                   type="button"
@@ -561,6 +650,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     setMode('login');
                     setErrorMsg(null);
                     setInfoMsg(null);
+                    setUnauthorizedHost(null);
                   }}
                   className={`flex-1 py-2 px-4 text-sm font-semibold rounded-md transition-colors whitespace-nowrap ${
                     mode === 'login'
@@ -576,6 +666,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     setMode('register');
                     setErrorMsg(null);
                     setInfoMsg(null);
+                    setUnauthorizedHost(null);
                   }}
                   className={`flex-1 py-2 px-4 text-sm font-semibold rounded-md transition-colors whitespace-nowrap ${
                     mode === 'register'
@@ -599,9 +690,45 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
 
               {errorMsg && (
-                <div className="mb-4 p-3.5 rounded-lg bg-red-50 border border-red-200 flex items-start gap-2.5 text-sm text-red-800">
-                  <AlertCircle className="w-4 h-4 mt-0.5 shrink-0 text-red-600" />
-                  <span>{errorMsg}</span>
+                <div className="mb-4 p-3.5 rounded-lg bg-red-50 border border-red-200 space-y-2.5 text-sm text-red-800">
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 mt-0.5 shrink-0 text-red-600" />
+                    <span>{errorMsg}</span>
+                  </div>
+                  {unauthorizedHost && (
+                    <div className="ml-6 p-2.5 rounded-lg bg-white border border-red-200 space-y-2 text-xs text-slate-700">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          Domínio a autorizar:{' '}
+                          <code className="px-1.5 py-0.5 rounded bg-slate-100 font-mono font-bold text-[#0A2E6E]">
+                            {unauthorizedHost}
+                          </code>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(unauthorizedHost).then(() => {
+                              setCopiedHost(true);
+                              setTimeout(() => setCopiedHost(false), 2200);
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#0A2E6E] text-white font-bold hover:bg-[#155EEF]"
+                        >
+                          {copiedHost ? (
+                            <Check className="w-3.5 h-3.5 text-[#F4B400]" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          <span>{copiedHost ? 'Copiado!' : 'Copiar domínio'}</span>
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-slate-600">
+                        No Firebase Console (projeto <strong>{firebaseConfig.projectId}</strong>):{' '}
+                        <strong>Authentication → Settings → Authorized domains → Add domain</strong>.
+                        Enquanto isso, pode entrar com o seu nome de utilizador/e-mail e senha acima.
+                      </p>
+                    </div>
+                  )}
                 </div>
               )}
 
