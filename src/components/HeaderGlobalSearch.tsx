@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  BookOpen,
   Calendar,
   FileText,
   MessageSquare,
@@ -14,6 +15,7 @@ import {
   FamilyDocument,
   FamilyEvent,
   FamilyMember,
+  FamilyStory,
   KinshipAssertion,
   MemberDirectoryEntry,
   MemberUploadedDocument,
@@ -32,6 +34,7 @@ interface HeaderGlobalSearchProps {
   directory: MemberDirectoryEntry[];
   posts: SocialPost[];
   events: FamilyEvent[];
+  stories?: FamilyStory[];
   documents: FamilyDocument[];
   memberDocuments?: MemberUploadedDocument[];
   kinshipAssertions?: KinshipAssertion[];
@@ -48,6 +51,7 @@ interface SearchResultItem {
     | 'Rede / Chat'
     | 'Publicação'
     | 'Evento'
+    | 'História'
     | 'Documento'
     | 'Comunicação';
   title: string;
@@ -63,6 +67,7 @@ export const HeaderGlobalSearch: React.FC<HeaderGlobalSearchProps> = ({
   directory,
   posts,
   events,
+  stories = [],
   documents,
   memberDocuments = [],
   kinshipAssertions = [],
@@ -176,6 +181,24 @@ export const HeaderGlobalSearch: React.FC<HeaderGlobalSearchProps> = ({
     }
 
     if (isCoreFamilyMember) {
+      for (const st of stories) {
+        const hay = normalizeText(
+          `${st.title} ${st.category} ${st.eraOrDate} ${st.location || ''} ${st.village || ''} ${
+            st.narrator || ''
+          } ${st.body} ${(st.relatedMemberNames || []).join(' ')}`
+        );
+        if (hay.includes(q)) {
+          items.push({
+            key: `story_${st.id}`,
+            category: 'História',
+            title: st.title,
+            subtitle: `${st.category} · ${st.eraOrDate}${st.village ? ` · Aldeia ${st.village}` : ''}`,
+            section: 'historias',
+            icon: BookOpen,
+          });
+        }
+      }
+
       for (const docItem of documents) {
         const hay = normalizeText(
           `${docItem.title} ${docItem.category} ${docItem.referenceCode || ''} ${docItem.summary} ${docItem.authorName}`
@@ -232,6 +255,7 @@ export const HeaderGlobalSearch: React.FC<HeaderGlobalSearchProps> = ({
     directory,
     posts,
     events,
+    stories,
     documents,
     memberDocuments,
     kinshipAssertions,

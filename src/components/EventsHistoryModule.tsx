@@ -27,8 +27,10 @@ import {
   Image as ImageIcon,
   Lock,
   MapPin,
+  MessageCircle,
   Plus,
   Search,
+  Send,
   Trash2,
   TrendingDown,
   TrendingUp,
@@ -46,17 +48,21 @@ import {
   cloneFileToMemory,
   uploadFamilyImage,
 } from '../lib/mediaUpload';
+import { fastCommit } from '../lib/offlineSyncQueue';
 import {
   formatAOA,
   generateEventReportPDF,
   generateHistoryEventsPDF,
 } from '../lib/pdfGenerator';
+import { AnimatedCommentTicker } from './AnimatedCommentTicker';
 import { FamilyImage } from './FamilyImage';
+import { PhotoGalleryGrid } from './PhotoGalleryGrid';
 import {
   Contribution,
   ContributionCategory,
   CurrencyCode,
   EventAttendance,
+  EventComment,
   EventStatus,
   EventType,
   Expense,
@@ -66,6 +72,7 @@ import {
   FamilyEvent,
   FamilyMember,
   FamilySettings,
+  FamilyStory,
   FIELD_LIMITS,
   KinshipAssertion,
   MAX_IMAGE_UPLOAD_BYTES,
@@ -78,6 +85,7 @@ import {
 interface EventsHistoryModuleProps {
   events: FamilyEvent[];
   documents: FamilyDocument[];
+  stories?: FamilyStory[];
   members?: FamilyMember[];
   directory?: MemberDirectoryEntry[];
   contributions?: Contribution[];
@@ -115,6 +123,7 @@ interface QuickAttendeeOption {
 export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
   events,
   documents,
+  stories = [],
   members = [],
   directory = [],
   contributions = [],
@@ -143,8 +152,18 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
   const [summary, setSummary] = useState('');
   const [newEventFiles, setNewEventFiles] = useState<File[]>([]);
   const [newEventPreviews, setNewEventPreviews] = useState<string[]>([]);
+  const [newEventCaptions, setNewEventCaptions] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  // Event comments drawer & animated comment previews (planned + historical/completed)
+  const [commentsEvent, setCommentsEvent] = useState<FamilyEvent | null>(null);
+  const [eventComments, setEventComments] = useState<EventComment[]>([]);
+  const [previewCommentsByEvent, setPreviewCommentsByEvent] = useState<
+    Record<string, EventComment[]>
+  >({});
+  const [eventCommentInput, setEventCommentInput] = useState('');
+  const [savingEventComment, setSavingEventComment] = useState(false);
 
   // Edit event details modal
   const [editingEvent, setEditingEvent] = useState<FamilyEvent | null>(null);
@@ -288,6 +307,88 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
     return list.sort((a, b) => b.date.localeCompare(a.date));
   }, [events, filter]);
 
+  const directoryByUid = useMemo(() => {
+    const map = new Map<string, { photoUrl?: string }>();
+    for (const d of directory) {
+      if (d.photoUrl) map.set(d.uid, { photoUrl: d.photoUrl });
+    }
+    return map;
+  }, [directory]);
+
+  // Preload comments for events that have comments (planned or historical) for animated rotation
+  useEffect(() => {
+    const withComments = events
+      .filter((ev) => (ev.commentsCount || 0) > 0)
+      .slice(0, 20);
+    if (withComments.length === 0) return;
+
+    let cancelled = false;
+    void Promise.all(
+      withComments.map(async (ev) => {
+        try {
+          const snap = await getDocs(
+            query(
+              collection(db, 'events', ev.id, 'comments'),
+              where('familyId', '==', FAMILY_ID),
+              limit(15)
+            )
+          );
+          if (cancelled) return;
+          const list = snap.docs
+            .map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<EventComment, 'id'>),
+            }))
+            .sort((a, b) => {
+              const ta = (a.createdAt as { seconds?: number })?.seconds || 0;
+              const tb = (b.createdAt as { seconds?: number })?.seconds || 0;
+              return ta - tb;
+            });
+          setPreviewCommentsByEvent((prev) => ({ ...prev, [ev.id]: list }));
+        } catch {
+          // Ignore offline transient read errors
+        }
+      })
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [events]);
+
+  // Live comments stream for currently open event comments drawer
+  useEffect(() => {
+    if (!commentsEvent) {
+      setEventComments([]);
+      return;
+    }
+    const q = query(
+      collection(db, 'events', commentsEvent.id, 'comments'),
+      where('familyId', '==', FAMILY_ID),
+      limit(100)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<EventComment, 'id'>),
+          }))
+          .sort((a, b) => {
+            const ta = (a.createdAt as { seconds?: number })?.seconds || 0;
+            const tb = (b.createdAt as { seconds?: number })?.seconds || 0;
+            return ta - tb;
+          });
+        setEventComments(list);
+        setPreviewCommentsByEvent((prev) => ({ ...prev, [commentsEvent.id]: list }));
+      },
+      () => {
+        // Ignore transient offline error
+      }
+    );
+    return unsub;
+  }, [commentsEvent]);
+
   // Unified member catalog for quick attendance marking
   const quickMemberOptions = useMemo<QuickAttendeeOption[]>(() => {
     const byNorm = new Map<string, QuickAttendeeOption>();
@@ -422,6 +523,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
       }
       setNewEventFiles(combined);
       setNewEventPreviews(combined.map((f) => URL.createObjectURL(f)));
+      setNewEventCaptions((prev) => combined.map((_, idx) => prev[idx] || ''));
     } catch {
       setFormError('Não foi possível ler os dados da fotografia selecionada.');
     } finally {
@@ -443,6 +545,10 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
         }
       }
 
+      const cleanCaptions = uploadedUrls.map((_, idx) =>
+        sanitizeField(newEventCaptions[idx] || '', FIELD_LIMITS.photoCaption)
+      );
+      const hasAnyCaption = cleanCaptions.some((c) => c.length > 0);
       const cleanTime = plannedTime.trim().slice(0, 16);
       const now = serverTimestamp();
       await addDoc(collection(db, 'events'), {
@@ -458,7 +564,9 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
         approvedForOfficialDoc: canModerate,
         summary: sanitizeField(summary, 1200),
         ...(uploadedUrls.length > 0 ? { imageUrls: uploadedUrls } : {}),
+        ...(uploadedUrls.length > 0 && hasAnyCaption ? { photoCaptions: cleanCaptions } : {}),
         attendeesCount: 0,
+        commentsCount: 0,
         createdBy: currentUid,
         createdAt: now,
         updatedAt: now,
@@ -469,6 +577,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
       setPlannedTime('');
       setNewEventFiles([]);
       setNewEventPreviews([]);
+      setNewEventCaptions([]);
     } catch (error) {
       if (error instanceof Error && !error.message.includes('Firestore')) {
         setFormError(error.message);
@@ -562,13 +671,73 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
   const handleRemoveEventPhoto = async (ev: FamilyEvent, idx: number) => {
     const existingUrls = ev.imageUrls || [];
     const nextUrls = existingUrls.filter((_, i) => i !== idx);
+    const nextCaptions = (ev.photoCaptions || []).filter((_, i) => i !== idx);
     try {
       await updateDoc(doc(db, 'events', ev.id), {
         imageUrls: nextUrls,
+        ...(ev.photoCaptions ? { photoCaptions: nextCaptions } : {}),
         updatedAt: serverTimestamp(),
       });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `events/${ev.id}`);
+    }
+  };
+
+  const handleAddEventComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!commentsEvent) return;
+    const cleanText = sanitizeField(eventCommentInput, FIELD_LIMITS.commentText);
+    if (!cleanText) return;
+    setSavingEventComment(true);
+    try {
+      const commentId = `ecmt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'events', commentsEvent.id, 'comments', commentId), {
+        familyId: FAMILY_ID,
+        eventId: commentsEvent.id,
+        authorUid: currentUid,
+        authorName: authorName || 'Familiar',
+        authorRole: userRole,
+        text: cleanText,
+        createdAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'events', commentsEvent.id), {
+        commentsCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
+      await fastCommit(
+        'Comentário no evento',
+        `events/${commentsEvent.id}/comments/${commentId}`,
+        batch.commit()
+      );
+      setEventCommentInput('');
+    } catch (error) {
+      handleFirestoreError(
+        error,
+        OperationType.CREATE,
+        `events/${commentsEvent.id}/comments`
+      );
+    } finally {
+      setSavingEventComment(false);
+    }
+  };
+
+  const handleDeleteEventComment = async (evId: string, commentId: string) => {
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'events', evId, 'comments', commentId));
+      batch.update(doc(db, 'events', evId), {
+        commentsCount: increment(-1),
+        updatedAt: serverTimestamp(),
+      });
+      await fastCommit(
+        'Remoção de comentário no evento',
+        `events/${evId}/comments/${commentId}`,
+        batch.commit(),
+        { silentToast: true }
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `events/${evId}/comments/${commentId}`);
     }
   };
 
@@ -907,6 +1076,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                 if (canDownloadProtectedFiles) {
                   void generateHistoryEventsPDF(events, documents, settings, {
                     members,
+                    stories,
                     memberDocuments,
                     kinshipAssertions,
                   });
@@ -1163,29 +1333,47 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
             </label>
 
             {newEventPreviews.length > 0 && (
-              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5 mt-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 mt-3">
                 {newEventPreviews.map((url, idx) => (
                   <div
                     key={url + idx}
-                    className="relative aspect-square rounded-lg overflow-hidden border border-slate-200 bg-slate-100"
+                    className="rounded-lg overflow-hidden border border-slate-200 bg-slate-50 flex flex-col"
                   >
-                    <img
-                      src={url}
-                      alt={`Pré-visualização ${idx + 1}`}
-                      className="w-full h-full object-cover"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = newEventFiles.filter((_, i) => i !== idx);
-                        setNewEventFiles(next);
-                        setNewEventPreviews(next.map((f) => URL.createObjectURL(f)));
+                    <div className="relative aspect-square bg-slate-100">
+                      <img
+                        src={url}
+                        alt={`Pré-visualização ${idx + 1}`}
+                        className="w-full h-full object-cover"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = newEventFiles.filter((_, i) => i !== idx);
+                          setNewEventFiles(next);
+                          setNewEventPreviews(next.map((f) => URL.createObjectURL(f)));
+                          setNewEventCaptions((prev) => prev.filter((_, i) => i !== idx));
+                        }}
+                        className="absolute top-1 right-1 p-1 rounded-full bg-slate-900/75 text-white"
+                        aria-label="Remover foto"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      value={newEventCaptions[idx] || ''}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setNewEventCaptions((prev) => {
+                          const next = [...prev];
+                          next[idx] = val;
+                          return next;
+                        });
                       }}
-                      className="absolute top-1 right-1 p-1 rounded-full bg-slate-900/75 text-white"
-                      aria-label="Remover foto"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
+                      maxLength={FIELD_LIMITS.photoCaption}
+                      placeholder={`Descrição foto ${idx + 1} (opcional)`}
+                      className="w-full px-2 py-1 text-[11px] bg-white border-t border-slate-200 focus:outline-none"
+                    />
                   </div>
                 ))}
               </div>
@@ -1394,6 +1582,20 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                     </button>
                   )}
 
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEventCommentInput('');
+                      setCommentsEvent(ev);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#DCE6F5] bg-[#F2F6FC] text-[#0A2E6E] text-xs font-bold hover:bg-blue-100 whitespace-nowrap"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5 text-[#155EEF]" />
+                    <span>
+                      Comentários ({ev.commentsCount ?? previewCommentsByEvent[ev.id]?.length ?? 0})
+                    </span>
+                  </button>
+
                   {canModerate && (
                     <>
                       <button
@@ -1430,48 +1632,57 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                 </div>
               </div>
 
-              {/* Event Photos Gallery */}
+              {/* Event Photos Animated Carousel Gallery */}
               {photos.length > 0 && (
-                <div className="pt-3 border-t border-slate-100 space-y-2">
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#0A2E6E]">
-                    <ImageIcon className="w-3.5 h-3.5 text-[#155EEF]" />
-                    <span>Fotografias Tiradas ({photos.length})</span>
-                  </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                    {photos.map((url, idx) => (
-                      <div
-                        key={url + idx}
-                        className="relative group aspect-[4/3] rounded-xl overflow-hidden border border-[#DCE6F5] bg-slate-100"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setLightboxImages(photos);
-                            setLightboxIdx(idx);
-                          }}
-                          className="w-full h-full block"
-                        >
-                          <FamilyImage
-                            src={url}
-                            alt={`${ev.title} - Foto ${idx + 1}`}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform"
-                          />
-                        </button>
-                        {canEditInfo && (
+                <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-[#0A2E6E]">
+                      <ImageIcon className="w-3.5 h-3.5 text-[#155EEF]" />
+                      <span>Fotografias do Evento ({photos.length})</span>
+                    </div>
+                    {canEditInfo && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {photos.map((_, idx) => (
                           <button
+                            key={`rm_${ev.id}_${idx}`}
                             type="button"
                             onClick={() => void handleRemoveEventPhoto(ev, idx)}
-                            aria-label="Remover fotografia do evento"
-                            className="absolute top-1.5 right-1.5 p-1 rounded-full bg-slate-900/75 text-white opacity-0 group-hover:opacity-100 transition-opacity hover:bg-red-600"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 hover:bg-red-50 text-[10px] font-semibold text-slate-600 hover:text-red-700"
                           >
-                            <X className="w-3 h-3" />
+                            <X className="w-2.5 h-2.5" />
+                            <span>Remover foto {idx + 1}</span>
                           </button>
-                        )}
+                        ))}
                       </div>
-                    ))}
+                    )}
                   </div>
+                  <PhotoGalleryGrid
+                    photos={photos}
+                    captions={ev.photoCaptions}
+                    altPrefix={ev.title}
+                    onPhotoClick={(idx) => {
+                      setLightboxImages(photos);
+                      setLightboxIdx(idx);
+                    }}
+                  />
                 </div>
+              )}
+
+              {/* Animated Event Comments Preview (works on BOTH planned & completed/historical events) */}
+              {(previewCommentsByEvent[ev.id]?.length || 0) > 0 && (
+                <AnimatedCommentTicker
+                  label="Comentários do Evento"
+                  comments={(previewCommentsByEvent[ev.id] || []).map((c) => ({
+                    id: c.id,
+                    authorName: c.authorName,
+                    authorPhotoUrl: directoryByUid.get(c.authorUid)?.photoUrl,
+                    text: c.text,
+                  }))}
+                  onOpenComments={() => {
+                    setEventCommentInput('');
+                    setCommentsEvent(ev);
+                  }}
+                />
               )}
             </div>
           );
@@ -2275,6 +2486,109 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                 </>
               );
             })()}
+          </div>
+        </div>
+      )}
+
+      {/* EVENT COMMENTS DRAWER (PLANNED & COMPLETED EVENTS) */}
+      {commentsEvent && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-end">
+          <div className="bg-white w-full max-w-xl h-full overflow-y-auto p-6 border-l border-[#DCE6F5] shadow-2xl flex flex-col justify-between gap-4">
+            <div className="space-y-4">
+              <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-4">
+                <div>
+                  <span className="text-xs font-bold text-[#155EEF]">
+                    {commentsEvent.eventStatus === 'planned' ? 'Evento Planeado' : 'Evento / Histórico'} · {commentsEvent.date}
+                  </span>
+                  <h2 className="text-lg font-bold text-[#0A2E6E] mt-0.5">
+                    Comentários: {commentsEvent.title}
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {commentsEvent.location} · {eventComments.length} comentário(s)
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCommentsEvent(null)}
+                  aria-label="Fechar comentários do evento"
+                  className="p-2 rounded-lg text-slate-500 hover:bg-slate-100"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="space-y-2.5">
+                {eventComments.length === 0 ? (
+                  <p className="text-xs text-slate-500 p-4 rounded-xl bg-slate-50 border border-slate-200 text-center">
+                    Ainda não há comentários neste evento. Partilhe sugestões, preparativos ou recordações abaixo.
+                  </p>
+                ) : (
+                  eventComments.map((c) => {
+                    const avatar = directoryByUid.get(c.authorUid)?.photoUrl;
+                    return (
+                      <div
+                        key={c.id}
+                        className="p-3 rounded-xl bg-[#FAFCFF] border border-[#DCE6F5] text-xs flex items-start justify-between gap-2.5"
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          <div className="w-7 h-7 rounded-full bg-[#DCEEFF] text-[#0A2E6E] font-bold text-[10px] flex items-center justify-center overflow-hidden shrink-0">
+                            {avatar ? (
+                              <FamilyImage
+                                src={avatar}
+                                alt={c.authorName}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              c.authorName.slice(0, 2).toUpperCase()
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="font-bold text-[#0A2E6E]">{c.authorName}</p>
+                            <p className="text-slate-700 mt-1 leading-relaxed break-words">
+                              {c.text}
+                            </p>
+                          </div>
+                        </div>
+                        {(canModerate || c.authorUid === currentUid) && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteEventComment(commentsEvent.id, c.id)}
+                            aria-label="Remover comentário"
+                            className="p-1 rounded text-slate-400 hover:text-red-600 shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            <form
+              onSubmit={(e) => void handleAddEventComment(e)}
+              className="pt-3 border-t border-slate-200 flex items-center gap-2 bg-white sticky bottom-0"
+            >
+              <input
+                type="text"
+                value={eventCommentInput}
+                onChange={(e) => setEventCommentInput(e.target.value)}
+                maxLength={FIELD_LIMITS.commentText}
+                placeholder="Escrever comentário sobre este evento..."
+                className="flex-1 min-w-0 px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                required
+              />
+              <button
+                type="submit"
+                disabled={savingEventComment || !eventCommentInput.trim()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] disabled:opacity-50 shrink-0"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{savingEventComment ? 'A enviar...' : 'Enviar'}</span>
+              </button>
+            </form>
           </div>
         </div>
       )}

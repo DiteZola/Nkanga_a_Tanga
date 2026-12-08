@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  BookOpen,
   Calendar,
   FileText,
   GitBranch,
@@ -42,6 +43,7 @@ const NAV_ITEMS: {
   { id: 'membros', label: 'Membros', icon: Users },
   { id: 'caixa', label: 'Caixa & Empresas', icon: Landmark },
   { id: 'eventos', label: 'Eventos', icon: Calendar },
+  { id: 'historias', label: 'Histórias', icon: BookOpen },
   { id: 'documentos', label: 'Documentos', icon: FileText },
   { id: 'comunicacoes', label: 'Comunicações', icon: MessageSquare },
   { id: 'definicoes', label: 'Definições', icon: Settings },

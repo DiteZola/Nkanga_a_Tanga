@@ -3,7 +3,9 @@ import {
   collection,
   doc,
   getDoc,
+  getDocs,
   increment,
+  limit,
   onSnapshot,
   orderBy,
   query,
@@ -50,9 +52,12 @@ import {
 import { sanitizeField } from '../lib/antiDuplication';
 import { db } from '../lib/firebase';
 import { defaultEmblemImg } from '../lib/defaultAssets';
+import { AnimatedCommentTicker } from './AnimatedCommentTicker';
 import { FamilyImage } from './FamilyImage';
 import { HeroCarousel } from './HeroCarousel';
+import { PhotoGalleryGrid } from './PhotoGalleryGrid';
 import { formatAOA } from '../lib/pdfGenerator';
+import { fastCommit } from '../lib/offlineSyncQueue';
 
 import { getLineageShortLabel } from '../lib/lineage';
 
@@ -141,6 +146,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
   const [togglingReactionId, setTogglingReactionId] = useState<string | null>(null);
   const [expandedPostId, setExpandedPostId] = useState<string | null>(null);
   const [expandedComments, setExpandedComments] = useState<PostComment[]>([]);
+  const [previewCommentsByPost, setPreviewCommentsByPost] = useState<Record<string, PostComment[]>>({});
   const [commentText, setCommentText] = useState('');
   const [submittingComment, setSubmittingComment] = useState(false);
   const [lightboxImages, setLightboxImages] = useState<string[] | null>(null);
@@ -289,6 +295,42 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
     };
   }, [currentUser?.uid, sortedPosts]);
 
+  // Preload comments for feed posts so multiple comments alternate automatically
+  useEffect(() => {
+    const withComments = sortedPosts
+      .slice(0, 20)
+      .filter((p) => (p.commentsCount || 0) > 0);
+    if (withComments.length === 0) return;
+
+    let cancelled = false;
+    void Promise.all(
+      withComments.map(async (p) => {
+        try {
+          const snap = await getDocs(
+            query(
+              collection(db, 'posts', p.id, 'comments'),
+              where('familyId', '==', FAMILY_ID),
+              limit(15)
+            )
+          );
+          if (cancelled) return;
+          const list = snap.docs
+            .map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<PostComment, 'id'>),
+            }))
+            .sort((a, b) => getSeconds(a.createdAt) - getSeconds(b.createdAt));
+          setPreviewCommentsByPost((prev) => ({ ...prev, [p.id]: list }));
+        } catch {
+          // Ignore offline transient read errors
+        }
+      })
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [sortedPosts]);
+
   // Live comments subscription for expanded feed post
   useEffect(() => {
     if (!expandedPostId) {
@@ -303,9 +345,12 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
     const unsub = onSnapshot(
       q,
       (snap) => {
-        setExpandedComments(
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostComment, 'id'>) }))
-        );
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PostComment, 'id'>),
+        }));
+        setExpandedComments(list);
+        setPreviewCommentsByPost((prev) => ({ ...prev, [expandedPostId]: list }));
       },
       () => {
         setExpandedComments([]);
@@ -343,7 +388,9 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
           updatedAt: serverTimestamp(),
         });
       }
-      await batch.commit();
+      await fastCommit('Reação na publicação', `posts/${post.id}`, batch.commit(), {
+        silentToast: true,
+      });
       setUserReactions((prev) => ({
         ...prev,
         [post.id]: !alreadyReacted,
@@ -382,7 +429,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
         commentsCount: increment(1),
         updatedAt: serverTimestamp(),
       });
-      await batch.commit();
+      await fastCommit('Novo comentário', `posts/${post.id}/comments`, batch.commit());
       setCommentText('');
     } finally {
       setSubmittingComment(false);
@@ -915,42 +962,18 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                       {post.content}
                     </p>
 
-                    {/* Photos Grid */}
+                    {/* Photos Grid (auto-rotates smoothly when multiple photos) */}
                     {photos.length > 0 && (
-                      <div
-                        className={`grid gap-2 pt-1 ${
-                          photos.length === 1
-                            ? 'grid-cols-1'
-                            : photos.length === 2
-                            ? 'grid-cols-2'
-                            : 'grid-cols-2 sm:grid-cols-3'
-                        }`}
-                      >
-                        {photos.slice(0, 6).map((url, idx) => (
-                          <button
-                            key={`${post.id}_photo_${idx}`}
-                            type="button"
-                            onClick={() => {
-                              setLightboxImages(photos);
-                              setLightboxIdx(idx);
-                            }}
-                            className={`relative rounded-xl overflow-hidden border border-[#DCE6F5] bg-slate-100 group ${
-                              photos.length === 1 ? 'max-h-[380px]' : 'h-44 sm:h-52'
-                            }`}
-                          >
-                            <FamilyImage
-                              src={url}
-                              alt={post.title || `Fotografia ${idx + 1} de ${post.authorName}`}
-                              className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
-                            />
-                            {idx === 5 && photos.length > 6 && (
-                              <div className="absolute inset-0 bg-[#0A2E6E]/70 text-white font-bold text-base flex items-center justify-center">
-                                +{photos.length - 6} fotos
-                              </div>
-                            )}
-                          </button>
-                        ))}
-                      </div>
+                      <PhotoGalleryGrid
+                        photos={photos}
+                        captions={post.photoCaptions}
+                        altPrefix={post.title || `Fotografia de ${post.authorName}`}
+                        onPhotoClick={(idx) => {
+                          setLightboxImages(photos);
+                          setLightboxIdx(idx);
+                        }}
+                        className="pt-1"
+                      />
                     )}
 
                     {/* Action Bar: Reaction, Comments Toggle */}
@@ -999,6 +1022,22 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                         </span>
                       )}
                     </div>
+
+                    {/* Animated Rotating Comment Ticker when collapsed */}
+                    {!isExpanded && (previewCommentsByPost[post.id]?.length || 0) > 0 && (
+                      <AnimatedCommentTicker
+                        comments={(previewCommentsByPost[post.id] || []).map((c) => ({
+                          id: c.id,
+                          authorName: c.authorName,
+                          authorPhotoUrl: directoryByUid.get(c.authorUid)?.photoUrl,
+                          text: c.text,
+                        }))}
+                        onOpenComments={() => {
+                          setExpandedPostId(post.id);
+                          setCommentText('');
+                        }}
+                      />
+                    )}
 
                     {/* Inline Comments Thread */}
                     {isExpanded && (

@@ -47,8 +47,12 @@ import {
   cloneFileListToMemory,
   cloneFileToMemory,
   uploadFamilyImage,
+  uploadFamilyImages,
 } from '../lib/mediaUpload';
+import { fastCommit } from '../lib/offlineSyncQueue';
+import { AnimatedCommentTicker } from './AnimatedCommentTicker';
 import { FamilyImage } from './FamilyImage';
+import { PhotoGalleryGrid } from './PhotoGalleryGrid';
 import {
   ChatMessage,
   Conversation,
@@ -72,6 +76,8 @@ interface SocialNetworkModuleProps {
   members?: FamilyMember[];
   focusPostId?: string | null;
   onClearFocusPost?: () => void;
+  focusChatPeerUid?: string | null;
+  onClearFocusChatPeer?: () => void;
   onOpenMemberProfile?: (memberId: string) => void;
 }
 
@@ -149,6 +155,8 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   members = [],
   focusPostId = null,
   onClearFocusPost,
+  focusChatPeerUid = null,
+  onClearFocusChatPeer,
   onOpenMemberProfile,
 }) => {
   const [tab, setTab] = useState<'feed' | 'chat'>('feed');
@@ -167,6 +175,16 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
     }
   }, [focusPostId]);
 
+  useEffect(() => {
+    if (!focusChatPeerUid) return;
+    setTab('chat');
+    const peer = directory.find((m) => m.uid === focusChatPeerUid);
+    if (peer) {
+      setSelectedPeer(peer);
+    }
+    onClearFocusChatPeer?.();
+  }, [focusChatPeerUid, directory, onClearFocusChatPeer]);
+
   // Compose Multi-Photo Post & @ Mentions
   const [postTitle, setPostTitle] = useState('');
   const [postContent, setPostContent] = useState('');
@@ -177,6 +195,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   );
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [previewUrls, setPreviewUrls] = useState<string[]>([]);
+  const [selectedPhotoCaptions, setSelectedPhotoCaptions] = useState<string[]>([]);
   const [postRelatedToSelf, setPostRelatedToSelf] = useState(false);
   const [postRelatedMemberIds, setPostRelatedMemberIds] = useState<string[]>([]);
   const [postTagSearch, setPostTagSearch] = useState('');
@@ -426,6 +445,55 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
     };
   }, [posts, currentUser.uid]);
 
+  // Preload comments for posts with comments so multi-comment posts rotate smoothly in feed
+  const loadedPostCommentCountsRef = useRef<Map<string, number>>(new Map());
+  useEffect(() => {
+    const candidates = posts
+      .slice(0, 20)
+      .filter((p) => {
+        const count = p.commentsCount || 0;
+        if (count <= 0) return false;
+        return loadedPostCommentCountsRef.current.get(p.id) !== count;
+      });
+    if (candidates.length === 0) return;
+
+    let cancelled = false;
+    void Promise.all(
+      candidates.map(async (p) => {
+        loadedPostCommentCountsRef.current.set(p.id, p.commentsCount || 0);
+        try {
+          const snap = await getDocs(
+            query(
+              collection(db, 'posts', p.id, 'comments'),
+              where('familyId', '==', FAMILY_ID),
+              limit(15)
+            )
+          );
+          if (cancelled) return;
+          const list = snap.docs
+            .map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<PostComment, 'id'>),
+            }))
+            .sort((a, b) => {
+              const ta = (a.createdAt as { seconds?: number })?.seconds || 0;
+              const tb = (b.createdAt as { seconds?: number })?.seconds || 0;
+              return ta - tb;
+            });
+          setCommentsByPost((prev) => ({
+            ...prev,
+            [p.id]: list,
+          }));
+        } catch {
+          // Ignore transient offline error
+        }
+      })
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [posts]);
+
   // Subscribe to comments and reactions breakdown of expanded post
   useEffect(() => {
     if (!expandedPostId) return;
@@ -509,6 +577,11 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
     return [currentUser.uid, selectedPeer.uid].sort().join('_');
   }, [currentUser.uid, selectedPeer]);
 
+  const activeConvExistsInCache = useMemo(
+    () => Boolean(activeConvId && conversations.some((c) => c.id === activeConvId)),
+    [activeConvId, conversations]
+  );
+
   // Subscribe to active 1-on-1 chat messages
   useEffect(() => {
     if (!activeConvId) {
@@ -519,8 +592,16 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
     let cancelled = false;
 
     async function watchChat() {
-      const convSnap = await getDoc(doc(db, 'conversations', activeConvId!));
-      if (cancelled || !convSnap.exists()) {
+      let exists = activeConvExistsInCache;
+      if (!exists && navigator.onLine) {
+        try {
+          const convSnap = await getDoc(doc(db, 'conversations', activeConvId!));
+          exists = convSnap.exists();
+        } catch {
+          exists = false;
+        }
+      }
+      if (cancelled || !exists) {
         setMessages([]);
         return;
       }
@@ -558,7 +639,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       cancelled = true;
       if (unsub) unsub();
     };
-  }, [activeConvId]);
+  }, [activeConvId, activeConvExistsInCache]);
 
   const handleFilesChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setPostError(null);
@@ -581,6 +662,9 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       }
       setSelectedFiles(combined);
       setPreviewUrls(combined.map((f) => URL.createObjectURL(f)));
+      setSelectedPhotoCaptions((prev) =>
+        combined.map((_, idx) => prev[idx] || '')
+      );
     } catch {
       setPostError('Não foi possível ler os dados da imagem selecionada. Tente novamente.');
     } finally {
@@ -592,6 +676,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
     const nextFiles = selectedFiles.filter((_, i) => i !== idx);
     setSelectedFiles(nextFiles);
     setPreviewUrls(nextFiles.map((f) => URL.createObjectURL(f)));
+    setSelectedPhotoCaptions((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const handlePublishPost = async (e: React.FormEvent) => {
@@ -604,15 +689,13 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
 
     setPosting(true);
     try {
-      const uploadedUrls: string[] = [];
+      let uploadedUrls: string[] = [];
       let totalSizeBytes = 0;
 
       if (selectedFiles.length > 0) {
-        for (const f of selectedFiles) {
-          const r = await uploadFamilyImage(f);
-          uploadedUrls.push(r.url);
-          totalSizeBytes += r.sizeBytes;
-        }
+        const uploadedList = await uploadFamilyImages(selectedFiles);
+        uploadedUrls = uploadedList.map((r) => r.url);
+        totalSizeBytes = uploadedList.reduce((acc, r) => acc + r.sizeBytes, 0);
       }
 
       const postId = `post_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -640,42 +723,53 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         .map((n) => sanitizeField(n, 140))
         .slice(0, 25);
 
-      await setDoc(doc(db, 'posts', postId), {
-        familyId: FAMILY_ID,
-        authorUid: currentUser.uid,
-        authorName: currentUser.displayName,
-        authorRole: currentUser.role,
-        ...(postLocation.trim()
-          ? { authorLocation: sanitizeField(postLocation, 100) }
-          : {}),
-        ...(postTitle.trim() ? { title: sanitizeField(postTitle, 160) } : {}),
-        content: cleanBody,
-        ...(mentionedNames.length > 0 ? { mentionedNames } : {}),
-        ...(mentionedMemberIds.length > 0 ? { mentionedMemberIds } : {}),
-        ...(mentionedUids.length > 0 ? { mentionedUids } : {}),
-        relatedToSelf: postRelatedToSelf,
-        ...(finalRelatedIds.length > 0 ? { relatedMemberIds: finalRelatedIds } : {}),
-        ...(finalRelatedNames.length > 0 ? { relatedMemberNames: finalRelatedNames } : {}),
-        ...(uploadedUrls.length > 0
-          ? {
-              imageUrl: uploadedUrls[0],
-              imageUrls: uploadedUrls,
-              imageSizeBytes: totalSizeBytes,
-            }
-          : {}),
-        reactionsCount: 0,
-        commentsCount: 0,
-        approvedForHome: false,
-        approvedForOfficialDoc: false,
-        createdAt: now,
-        updatedAt: now,
-      });
+      const cleanCaptions = uploadedUrls.map((_, idx) =>
+        sanitizeField(selectedPhotoCaptions[idx] || '', FIELD_LIMITS.photoCaption)
+      );
+      const hasAnyCaption = cleanCaptions.some((c) => c.length > 0);
+
+      await fastCommit(
+        'Nova publicação familiar',
+        `posts/${postId}`,
+        setDoc(doc(db, 'posts', postId), {
+          familyId: FAMILY_ID,
+          authorUid: currentUser.uid,
+          authorName: currentUser.displayName,
+          authorRole: currentUser.role,
+          ...(postLocation.trim()
+            ? { authorLocation: sanitizeField(postLocation, 100) }
+            : {}),
+          ...(postTitle.trim() ? { title: sanitizeField(postTitle, 160) } : {}),
+          content: cleanBody,
+          ...(mentionedNames.length > 0 ? { mentionedNames } : {}),
+          ...(mentionedMemberIds.length > 0 ? { mentionedMemberIds } : {}),
+          ...(mentionedUids.length > 0 ? { mentionedUids } : {}),
+          relatedToSelf: postRelatedToSelf,
+          ...(finalRelatedIds.length > 0 ? { relatedMemberIds: finalRelatedIds } : {}),
+          ...(finalRelatedNames.length > 0 ? { relatedMemberNames: finalRelatedNames } : {}),
+          ...(uploadedUrls.length > 0
+            ? {
+                imageUrl: uploadedUrls[0],
+                imageUrls: uploadedUrls,
+                ...(hasAnyCaption ? { photoCaptions: cleanCaptions } : {}),
+                imageSizeBytes: totalSizeBytes,
+              }
+            : {}),
+          reactionsCount: 0,
+          commentsCount: 0,
+          approvedForHome: false,
+          approvedForOfficialDoc: false,
+          createdAt: now,
+          updatedAt: now,
+        })
+      );
 
       setPostTitle('');
       setPostContent('');
       setShowPostMentionMenu(false);
       setSelectedFiles([]);
       setPreviewUrls([]);
+      setSelectedPhotoCaptions([]);
       setPostRelatedToSelf(false);
       setPostRelatedMemberIds([]);
       setPostTagSearch('');
@@ -730,7 +824,9 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         }
         setMyReactions((prev) => ({ ...prev, [post.id]: nextReaction }));
       }
-      await batch.commit();
+      await fastCommit('Reação na publicação', `posts/${post.id}/reactions`, batch.commit(), {
+        silentToast: true,
+      });
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `posts/${post.id}/reactions`);
     }
@@ -763,7 +859,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         commentsCount: increment(1),
         updatedAt: serverTimestamp(),
       });
-      await batch.commit();
+      await fastCommit('Novo comentário', `posts/${post.id}/comments/${commentId}`, batch.commit());
       setCommentInputs((prev) => ({ ...prev, [post.id]: '' }));
       setActiveCommentPostId(null);
     } catch (error) {
@@ -792,20 +888,22 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
 
       if (nextApproved) {
         let topCommentText: string | undefined;
-        try {
-          const cmtSnap = await getDocs(
-            query(
-              collection(db, 'posts', post.id, 'comments'),
-              where('familyId', '==', FAMILY_ID),
-              limit(1)
-            )
-          );
-          if (!cmtSnap.empty) {
-            const c = cmtSnap.docs[0].data() as PostComment;
-            topCommentText = `${c.authorName}: ${c.text.slice(0, 140)}`;
+        if (navigator.onLine) {
+          try {
+            const cmtSnap = await getDocs(
+              query(
+                collection(db, 'posts', post.id, 'comments'),
+                where('familyId', '==', FAMILY_ID),
+                limit(1)
+              )
+            );
+            if (!cmtSnap.empty) {
+              const c = cmtSnap.docs[0].data() as PostComment;
+              topCommentText = `${c.authorName}: ${c.text.slice(0, 140)}`;
+            }
+          } catch {
+            topCommentText = undefined;
           }
-        } catch {
-          topCommentText = undefined;
         }
 
         batch.set(doc(db, 'publicHighlights', post.id), {
@@ -828,8 +926,12 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         batch.delete(doc(db, 'publicHighlights', post.id));
       }
 
-      await batch.commit();
-      await markFsMediaPublic(postImages, nextApproved);
+      await fastCommit(
+        nextApproved ? 'Aprovação para página inicial' : 'Remoção da página inicial',
+        `publicHighlights/${post.id}`,
+        batch.commit()
+      );
+      void markFsMediaPublic(postImages, nextApproved);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `publicHighlights/${post.id}`);
     }
@@ -838,11 +940,15 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   const handleToggleOfficialApproval = async (post: SocialPost) => {
     if (!canModerate) return;
     try {
-      await updateDoc(doc(db, 'posts', post.id), {
-        approvedForOfficialDoc: !post.approvedForOfficialDoc,
-        approvedBy: currentUser.uid,
-        updatedAt: serverTimestamp(),
-      });
+      await fastCommit(
+        'Documento oficial da família',
+        `posts/${post.id}`,
+        updateDoc(doc(db, 'posts', post.id), {
+          approvedForOfficialDoc: !post.approvedForOfficialDoc,
+          approvedBy: currentUser.uid,
+          updatedAt: serverTimestamp(),
+        })
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `posts/${post.id}`);
     }
@@ -875,17 +981,21 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         .map((n) => sanitizeField(n, 140))
         .slice(0, 25);
 
-      await updateDoc(doc(db, 'posts', post.id), {
-        title: sanitizeField(editPostTitle, 160),
-        content: cleanBody,
-        mentionedNames,
-        mentionedMemberIds,
-        mentionedUids,
-        relatedToSelf: editPostRelatedToSelf,
-        relatedMemberIds: finalRelatedIds,
-        relatedMemberNames: finalRelatedNames,
-        updatedAt: serverTimestamp(),
-      });
+      await fastCommit(
+        'Edição de publicação',
+        `posts/${post.id}`,
+        updateDoc(doc(db, 'posts', post.id), {
+          title: sanitizeField(editPostTitle, 160),
+          content: cleanBody,
+          mentionedNames,
+          mentionedMemberIds,
+          mentionedUids,
+          relatedToSelf: editPostRelatedToSelf,
+          relatedMemberIds: finalRelatedIds,
+          relatedMemberNames: finalRelatedNames,
+          updatedAt: serverTimestamp(),
+        })
+      );
       setEditingPostId(null);
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `posts/${post.id}`);
@@ -897,9 +1007,13 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   const handleDeletePost = async (post: SocialPost) => {
     if (!canModerate && post.authorUid !== currentUser.uid) return;
     try {
-      await deleteDoc(doc(db, 'posts', post.id));
+      await fastCommit(
+        'Remoção de publicação',
+        `posts/${post.id}`,
+        deleteDoc(doc(db, 'posts', post.id))
+      );
       if (post.approvedForHome) {
-        await deleteDoc(doc(db, 'publicHighlights', post.id)).catch(() => undefined);
+        void deleteDoc(doc(db, 'publicHighlights', post.id)).catch(() => undefined);
       }
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `posts/${post.id}`);
@@ -921,15 +1035,25 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       }
 
       const convRef = doc(db, 'conversations', activeConvId);
-      const convSnap = await getDoc(convRef);
+      let convExists = activeConvExistsInCache;
+      if (!convExists && navigator.onLine) {
+        try {
+          const convSnap = await getDoc(convRef);
+          convExists = convSnap.exists();
+        } catch {
+          convExists = false;
+        }
+      }
+
       const now = serverTimestamp();
       const summaryText = sanitizeField(
         chatText.trim() || 'Imagem partilhada',
         400
       );
 
-      if (!convSnap.exists()) {
-        await setDoc(convRef, {
+      const batch = writeBatch(db);
+      if (!convExists) {
+        batch.set(convRef, {
           familyId: FAMILY_ID,
           participants: [currentUser.uid, selectedPeer.uid].sort(),
           lastMessage: summaryText,
@@ -938,7 +1062,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
           updatedAt: now,
         });
       } else {
-        await updateDoc(convRef, {
+        batch.update(convRef, {
           lastMessage: summaryText,
           lastSenderUid: currentUser.uid,
           updatedAt: now,
@@ -946,7 +1070,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       }
 
       const msgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      await setDoc(doc(db, 'conversations', activeConvId, 'messages', msgId), {
+      batch.set(doc(db, 'conversations', activeConvId, 'messages', msgId), {
         familyId: FAMILY_ID,
         convId: activeConvId,
         senderUid: currentUser.uid,
@@ -955,6 +1079,13 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         ...(imageUrl ? { imageUrl } : {}),
         createdAt: now,
       });
+
+      await fastCommit(
+        `Mensagem para ${selectedPeer.displayName}`,
+        `conversations/${activeConvId}/messages/${msgId}`,
+        batch.commit(),
+        { silentToast: navigator.onLine }
+      );
 
       setChatText('');
       setChatFile(null);
@@ -1200,27 +1331,49 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
               </label>
 
               {previewUrls.length > 0 && (
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 mt-3">
-                  {previewUrls.map((url, idx) => (
-                    <div
-                      key={url + idx}
-                      className="relative rounded-xl overflow-hidden border border-slate-200 aspect-square bg-slate-100"
-                    >
-                      <img
-                        src={url}
-                        alt={`Pré-visualização ${idx + 1}`}
-                        className="w-full h-full object-cover"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => removeSelectedFile(idx)}
-                        aria-label="Remover imagem"
-                        className="absolute top-1.5 right-1.5 p-1 rounded-full bg-slate-900/75 text-white hover:bg-slate-900"
+                <div className="space-y-2 mt-3">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {previewUrls.map((url, idx) => (
+                      <div
+                        key={url + idx}
+                        className="rounded-xl overflow-hidden border border-[#DCE6F5] bg-slate-50 flex flex-col"
                       >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
+                        <div className="relative aspect-square bg-slate-100">
+                          <img
+                            src={url}
+                            alt={`Pré-visualização ${idx + 1}`}
+                            className="w-full h-full object-cover"
+                          />
+                          <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-slate-900/75 text-white text-[10px] font-bold tabular-nums">
+                            #{idx + 1}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => removeSelectedFile(idx)}
+                            aria-label="Remover imagem"
+                            className="absolute top-1 right-1 p-1 rounded-md bg-slate-900/80 text-white hover:bg-red-600 transition-colors"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          value={selectedPhotoCaptions[idx] || ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setSelectedPhotoCaptions((prev) => {
+                              const next = [...prev];
+                              next[idx] = val;
+                              return next;
+                            });
+                          }}
+                          maxLength={FIELD_LIMITS.photoCaption}
+                          placeholder={`Descrição foto ${idx + 1} (opcional)`}
+                          className="w-full px-2 py-1 text-[11px] bg-white border-t border-[#DCE6F5] focus:outline-none"
+                        />
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>
@@ -1635,57 +1788,18 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                     )}
                   </div>
 
-                  {/* Multi-Photo Gallery */}
-                  {postImages.length === 1 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLightboxImages(postImages);
-                        setLightboxIdx(0);
-                      }}
-                      className="block w-full bg-slate-100 border-y border-slate-100"
-                    >
-                      <FamilyImage
-                        src={postImages[0]}
-                        alt={post.title || `Foto partilhada por ${post.authorName}`}
-                        referrerPolicy="no-referrer"
-                        className="w-full max-h-[460px] object-cover"
+                  {/* Multi-Photo Gallery (Auto-rotating when multiple photos) */}
+                  {postImages.length > 0 && (
+                    <div className="px-4 pb-3">
+                      <PhotoGalleryGrid
+                        photos={postImages}
+                        captions={post.photoCaptions}
+                        altPrefix={post.title || `Foto partilhada por ${post.authorName}`}
+                        onPhotoClick={(idx) => {
+                          setLightboxImages(postImages);
+                          setLightboxIdx(idx);
+                        }}
                       />
-                    </button>
-                  )}
-
-                  {postImages.length > 1 && (
-                    <div
-                      className={`grid gap-1 bg-slate-100 border-y border-slate-100 ${
-                        postImages.length === 2 ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-3'
-                      }`}
-                    >
-                      {postImages.slice(0, 6).map((imgUrl, idx) => {
-                        const isLastVisible = idx === 5 && postImages.length > 6;
-                        return (
-                          <button
-                            key={imgUrl + idx}
-                            type="button"
-                            onClick={() => {
-                              setLightboxImages(postImages);
-                              setLightboxIdx(idx);
-                            }}
-                            className="relative aspect-[4/3] bg-slate-200 overflow-hidden group"
-                          >
-                            <FamilyImage
-                              src={imgUrl}
-                              alt={`${post.title || 'Foto'} (${idx + 1})`}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform"
-                            />
-                            {isLastVisible && (
-                              <span className="absolute inset-0 bg-slate-900/60 text-white font-extrabold text-lg flex items-center justify-center">
-                                +{postImages.length - 6}
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
                     </div>
                   )}
 
@@ -1801,6 +1915,21 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                     </div>
                   </div>
 
+                  {/* Animated Comment Preview Rotation when collapsed */}
+                  {!isExpanded && postComments.length > 0 && (
+                    <div className="px-5 pb-3">
+                      <AnimatedCommentTicker
+                        comments={postComments.map((c) => ({
+                          id: c.id,
+                          authorName: c.authorName,
+                          authorPhotoUrl: authorDirectoryByUid.get(c.authorUid)?.photoUrl,
+                          text: c.text,
+                        }))}
+                        onOpenComments={() => setExpandedPostId(post.id)}
+                      />
+                    </div>
+                  )}
+
                   {/* Comments & Reactions Drawer */}
                   {isExpanded && (
                     <div className="px-5 py-4 bg-slate-50 border-t border-slate-200 space-y-3">
@@ -1896,7 +2025,12 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                                       commentsCount: increment(-1),
                                       updatedAt: serverTimestamp(),
                                     });
-                                    await batch.commit();
+                                    await fastCommit(
+                                      'Remoção de comentário',
+                                      `posts/${post.id}/comments/${c.id}`,
+                                      batch.commit(),
+                                      { silentToast: true }
+                                    );
                                   }}
                                   aria-label="Remover comentário"
                                   className="text-slate-400 hover:text-red-600 shrink-0"

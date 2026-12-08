@@ -6,10 +6,24 @@ import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 const ROOT_DIR = import.meta.dirname;
+const PKG_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(ROOT_DIR, 'package.json'), 'utf8')) as {
+      version?: string;
+    };
+    return pkg.version || '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+})();
+const BUILD_VERSION = `${PKG_VERSION}-${new Date().toISOString().replace(/[:.]/g, '-')}`;
 
 export default defineConfig(() => {
   return {
     base: './',
+    define: {
+      __APP_BUILD_VERSION__: JSON.stringify(BUILD_VERSION),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -58,6 +72,7 @@ export default defineConfig(() => {
         workbox: {
           cleanupOutdatedCaches: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,jpeg,webp,woff2}'],
+          globIgnores: ['**/version.json'],
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           navigateFallback: 'index.html',
           navigateFallbackDenylist: [/^\/api\//],
@@ -107,6 +122,20 @@ export default defineConfig(() => {
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
+          }
+
+          if (fs.existsSync(distDir)) {
+            fs.writeFileSync(
+              path.resolve(distDir, 'version.json'),
+              JSON.stringify(
+                {
+                  version: BUILD_VERSION,
+                  builtAt: new Date().toISOString(),
+                },
+                null,
+                2
+              )
+            );
           }
 
           // Mirror production build into /docs for GitHub Pages ("/docs" folder hosting)

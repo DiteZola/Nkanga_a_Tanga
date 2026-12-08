@@ -43,8 +43,20 @@ import {
   resolveEmailForLogin,
   suggestUsernameFromName,
 } from '../lib/usernameIndex';
-import { DocumentType, MAX_IMAGE_UPLOAD_BYTES } from '../types/family';
+import {
+  readCachedUserAccountByEmail,
+  saveOfflineAuthCredential,
+  saveOfflineSession,
+  verifyOfflineAuthCredential,
+} from '../lib/offlineAuth';
+import {
+  DocumentType,
+  MAX_IMAGE_UPLOAD_BYTES,
+  sanitizePhoneDigits,
+  UserAccount,
+} from '../types/family';
 import { FamilyImage } from './FamilyImage';
+import { LocationCascadeSelect } from './LocationCascadeSelect';
 
 export interface PendingRegistrationPayload {
   username?: string;
@@ -57,6 +69,12 @@ export interface PendingRegistrationPayload {
   motherName?: string;
   fatherVillage?: string;
   motherVillage?: string;
+  fatherCountry?: string;
+  fatherProvince?: string;
+  fatherMunicipality?: string;
+  motherCountry?: string;
+  motherProvince?: string;
+  motherMunicipality?: string;
   originLink: OriginLinkInput;
   profileCategory: 'familia' | 'amigo' | 'convidado';
   lineageType:
@@ -74,17 +92,21 @@ export interface PendingRegistrationPayload {
   residesInAngola: boolean;
   country: string;
   provinceOrCity: string;
+  municipality?: string;
   address: string;
   email: string;
 }
 
 export const PENDING_REG_STORAGE_KEY = 'nkanga_pending_registration_v1';
 export const PENDING_PHOTO_STORAGE_KEY = 'nkanga_pending_photo_data_v1';
+export const PENDING_FATHER_PHOTO_KEY = 'nkanga_pending_father_photo_data_v1';
+export const PENDING_MOTHER_PHOTO_KEY = 'nkanga_pending_mother_photo_data_v1';
 
 interface AuthScreenProps {
   initialMode?: 'login' | 'register';
   logoImageUrl?: string;
   onBackToHome?: () => void;
+  onOfflineLoginSuccess?: (account: UserAccount) => void;
   pendingVerificationEmail?: string | null;
   onResendVerification?: () => Promise<void>;
   onCheckVerified?: () => Promise<boolean>;
@@ -160,8 +182,23 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   onResendVerification,
   onCheckVerified,
   onSignOutPending,
+  onOfflineLoginSuccess,
 }) => {
   const [mode, setMode] = useState<'login' | 'register'>(initialMode);
+  const [isOfflineNet, setIsOfflineNet] = useState<boolean>(
+    typeof navigator !== 'undefined' ? !navigator.onLine : false
+  );
+
+  useEffect(() => {
+    const onOnline = () => setIsOfflineNet(false);
+    const onOffline = () => setIsOfflineNet(true);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
   const [loginIdentifier, setLoginIdentifier] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -176,9 +213,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [fatherName, setFatherName] = useState('');
   const [fatherFamilyName, setFatherFamilyName] = useState('');
   const [fatherVillage, setFatherVillage] = useState('Tanga');
+  const [fatherCountry, setFatherCountry] = useState('Angola');
+  const [fatherProvince, setFatherProvince] = useState('Zaire');
+  const [fatherMunicipality, setFatherMunicipality] = useState('Nóqui');
+  const [fatherPhotoPreview, setFatherPhotoPreview] = useState<string | null>(null);
   const [motherName, setMotherName] = useState('');
   const [motherFamilyName, setMotherFamilyName] = useState('');
   const [motherVillage, setMotherVillage] = useState('Tanga');
+  const [motherCountry, setMotherCountry] = useState('Angola');
+  const [motherProvince, setMotherProvince] = useState('Zaire');
+  const [motherMunicipality, setMotherMunicipality] = useState('Nóqui');
+  const [motherPhotoPreview, setMotherPhotoPreview] = useState<string | null>(null);
   const [originLink, setOriginLink] = useState<OriginLinkInput>('mother_nkanga');
   const [birthDate, setBirthDate] = useState('');
   const [gender, setGender] = useState<'M' | 'F'>('M');
@@ -188,6 +233,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [residesInAngola, setResidesInAngola] = useState(true);
   const [country, setCountry] = useState('Angola');
   const [provinceOrCity, setProvinceOrCity] = useState('Luanda');
+  const [municipality, setMunicipality] = useState('Luanda');
   const [address, setAddress] = useState('');
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const [photoFileName, setPhotoFileName] = useState<string | null>(null);
@@ -291,6 +337,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const persistPendingProfileDraft = (userEmail: string) => {
     const cleanUser = normalizeUsernameInput(username);
+    const cleanPhone = sanitizePhoneDigits(phone);
     const payload: PendingRegistrationPayload = {
       ...(isValidUsername(cleanUser) ? { username: cleanUser } : {}),
       displayName: fullName.trim() || 'Familiar Ne Nkanga',
@@ -302,6 +349,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       ...(motherName.trim() ? { motherName: motherName.trim() } : {}),
       ...(fatherVillage.trim() ? { fatherVillage: fatherVillage.trim() } : {}),
       ...(motherVillage.trim() ? { motherVillage: motherVillage.trim() } : {}),
+      ...(fatherCountry.trim() ? { fatherCountry: fatherCountry.trim() } : {}),
+      ...(fatherProvince.trim() ? { fatherProvince: fatherProvince.trim() } : {}),
+      ...(fatherMunicipality.trim() ? { fatherMunicipality: fatherMunicipality.trim() } : {}),
+      ...(motherCountry.trim() ? { motherCountry: motherCountry.trim() } : {}),
+      ...(motherProvince.trim() ? { motherProvince: motherProvince.trim() } : {}),
+      ...(motherMunicipality.trim() ? { motherMunicipality: motherMunicipality.trim() } : {}),
       originLink,
       profileCategory: recognizedClassification.profileCategory,
       lineageType: recognizedClassification.lineageType,
@@ -309,10 +362,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       gender,
       documentType,
       documentNumber: documentNumber.trim(),
-      phone: phone.trim(),
+      phone: cleanPhone,
       residesInAngola,
       country: residesInAngola ? 'Angola' : country.trim() || 'Diáspora',
       provinceOrCity: provinceOrCity.trim(),
+      ...(municipality.trim() ? { municipality: municipality.trim() } : {}),
       address: address.trim(),
       email: userEmail.trim().toLowerCase(),
     };
@@ -321,26 +375,41 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       if (photoPreview) {
         sessionStorage.setItem(PENDING_PHOTO_STORAGE_KEY, photoPreview);
       }
+      if (fatherPhotoPreview) {
+        sessionStorage.setItem(PENDING_FATHER_PHOTO_KEY, fatherPhotoPreview);
+      }
+      if (motherPhotoPreview) {
+        sessionStorage.setItem(PENDING_MOTHER_PHOTO_KEY, motherPhotoPreview);
+      }
     } catch {
       // Ignore storage quota restrictions
     }
   };
 
-  const handlePhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePhotoSelect = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    target: 'self' | 'father' | 'mother' = 'self'
+  ) => {
     setErrorMsg(null);
     const rawFile = e.target.files?.[0];
     if (!rawFile) return;
     if (rawFile.size > MAX_IMAGE_UPLOAD_BYTES) {
       e.target.value = '';
-      setErrorMsg('A fotografia de perfil excede o limite de 15 MB.');
+      setErrorMsg('A fotografia excede o limite máximo de 15 MB.');
       return;
     }
     try {
       const buffered = await cloneFileToMemory(rawFile);
       e.target.value = '';
       const compact = await fileToCompactDataUrl(buffered);
-      setPhotoPreview(compact);
-      setPhotoFileName(buffered.name);
+      if (target === 'father') {
+        setFatherPhotoPreview(compact);
+      } else if (target === 'mother') {
+        setMotherPhotoPreview(compact);
+      } else {
+        setPhotoPreview(compact);
+        setPhotoFileName(buffered.name);
+      }
     } catch {
       e.target.value = '';
       setErrorMsg('Não foi possível ler a fotografia selecionada.');
@@ -397,14 +466,86 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       }
 
       setLoading(true);
+      const tryOfflineLogin = (): boolean => {
+        // Handled asynchronously via helper below
+        return false;
+      };
+      void tryOfflineLogin;
+
       try {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          const verified = await verifyOfflineAuthCredential(loginIdentifier, password);
+          if (!verified) {
+            setErrorMsg(
+              'Sem internet: as credenciais não correspondem a nenhuma conta já validada neste dispositivo. Verifique ou entre uma vez com internet.'
+            );
+            return;
+          }
+          const cachedAccount = readCachedUserAccountByEmail(verified.email);
+          if (!cachedAccount) {
+            setErrorMsg(
+              'Sem internet e o perfil local desta conta não foi encontrado neste dispositivo. Ligue-se à internet para carregar pela primeira vez.'
+            );
+            return;
+          }
+          if (cachedAccount.status === 'suspended' || cachedAccount.status === 'rejected') {
+            setErrorMsg('Esta conta encontra-se suspensa ou recusada.');
+            return;
+          }
+          if (cachedAccount.status === 'pending') {
+            setErrorMsg('A sua conta ainda aguarda aprovação do Administrador ou Mais Velho.');
+            return;
+          }
+          saveOfflineSession(cachedAccount);
+          onOfflineLoginSuccess?.(cachedAccount);
+          return;
+        }
+
         await setPersistence(
           auth,
           rememberMe ? browserLocalPersistence : browserSessionPersistence
         );
         const { email: resolvedEmail } = await resolveEmailForLogin(loginIdentifier);
-        await signInWithEmailAndPassword(auth, resolvedEmail, password);
+        const cred = await signInWithEmailAndPassword(auth, resolvedEmail, password);
+        await saveOfflineAuthCredential(
+          resolvedEmail,
+          password,
+          loginIdentifier.trim().startsWith('@')
+            ? normalizeUsernameInput(loginIdentifier)
+            : undefined,
+          cred.user.uid
+        );
       } catch (err: unknown) {
+        const code = (err as { code?: string })?.code || '';
+        const msg = err instanceof Error ? err.message : '';
+        const isNetworkFailure =
+          !navigator.onLine ||
+          code === 'auth/network-request-failed' ||
+          /offline|network|unavailable/i.test(msg);
+
+        if (isNetworkFailure) {
+          const verified = await verifyOfflineAuthCredential(loginIdentifier, password);
+          if (verified) {
+            const cachedAccount = readCachedUserAccountByEmail(verified.email);
+            if (cachedAccount && cachedAccount.status === 'active') {
+              saveOfflineSession(cachedAccount);
+              onOfflineLoginSuccess?.(cachedAccount);
+              return;
+            }
+            if (cachedAccount) {
+              setErrorMsg(
+                cachedAccount.status === 'pending'
+                  ? 'A sua conta ainda aguarda aprovação do Administrador ou Mais Velho.'
+                  : 'Esta conta encontra-se suspensa ou inativa.'
+              );
+              return;
+            }
+          }
+          setErrorMsg(
+            'Sem ligação à internet e não há sessão offline guardada para estas credenciais neste dispositivo.'
+          );
+          return;
+        }
         setErrorMsg(mapAuthErrorMessage(err, 'email_login'));
       } finally {
         setLoading(false);
@@ -431,8 +572,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setErrorMsg('Indique o nome da sua família.');
       return;
     }
-    if (!phone.trim() || !provinceOrCity.trim()) {
-      setErrorMsg('Preencha o telefone de contacto e a residência atual.');
+    const cleanDigitsPhone = sanitizePhoneDigits(phone);
+    if (cleanDigitsPhone.length < 6 || !provinceOrCity.trim()) {
+      setErrorMsg('Preencha um número de telefone válido (apenas números, até 15 dígitos) e a residência atual.');
       return;
     }
 
@@ -453,6 +595,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       );
       persistPendingProfileDraft(email.trim());
       const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+      await saveOfflineAuthCredential(email.trim(), password, cleanUser, cred.user.uid);
       await updateProfile(cred.user, {
         displayName: fullName.trim(),
       });
@@ -684,9 +827,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 </h2>
                 <p className="text-sm text-slate-500 mt-1">
                   {mode === 'login'
-                    ? 'Aceda à sua conta familiar com o seu e-mail e senha verificados ou através da sua conta Google. Novos membros ficam disponíveis após validação dos Mais Velhos.'
+                    ? 'Aceda à sua conta familiar com o seu e-mail/utilizador e senha (funciona também offline após o 1.º acesso) ou através da sua conta Google.'
                     : 'Preencha a sua identificação pessoal, nome da família, aldeias dos pais, contactos, residência e fotografia. O sistema reconhece automaticamente o seu perfil.'}
                 </p>
+                {isOfflineNet && mode === 'login' && (
+                  <div className="mt-3 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                    <strong>Modo sem internet detetado:</strong> se já entrou nesta plataforma neste dispositivo, introduza o seu utilizador ou e-mail e a sua senha normalmente para aceder aos dados guardados e registar alterações para sincronização futura.
+                  </div>
+                )}
               </div>
 
               {errorMsg && (
@@ -913,94 +1061,142 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         </div>
                       </div>
 
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1">
-                          Nome do Pai
-                        </label>
-                        <input
-                          type="text"
-                          value={fatherName}
-                          onChange={(e) => setFatherName(e.target.value)}
-                          placeholder="Nome completo do pai"
-                          maxLength={140}
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                      <div className="sm:col-span-2 p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-[#0A2E6E]">
+                            Dados & Origem do Pai
+                          </span>
+                          <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-[11px] font-semibold text-[#0A2E6E] cursor-pointer hover:border-[#155EEF]">
+                            <Camera className="w-3.5 h-3.5 text-[#155EEF]" />
+                            <span>{fatherPhotoPreview ? 'Alterar Foto do Pai' : 'Foto do Pai'}</span>
+                            <input
+                              type="file"
+                              accept="image/jpeg,image/png,image/webp,image/gif"
+                              onChange={(e) => void handlePhotoSelect(e, 'father')}
+                              className="hidden"
+                            />
+                          </label>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          {fatherPhotoPreview && (
+                            <img
+                              src={fatherPhotoPreview}
+                              alt="Pai"
+                              className="w-11 h-11 rounded-full object-cover border border-[#155EEF] shrink-0"
+                            />
+                          )}
+                          <div className="flex-1 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <input
+                              type="text"
+                              value={fatherName}
+                              onChange={(e) => setFatherName(e.target.value)}
+                              placeholder="Nome completo do pai"
+                              maxLength={140}
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                            />
+                            <input
+                              type="text"
+                              list="auth-family-suggestions"
+                              value={fatherFamilyName}
+                              onChange={(e) => setFatherFamilyName(e.target.value)}
+                              placeholder="Família do pai"
+                              maxLength={80}
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                            />
+                            <input
+                              type="text"
+                              list="auth-village-suggestions"
+                              value={fatherVillage}
+                              onChange={(e) => setFatherVillage(e.target.value)}
+                              placeholder="Aldeia do pai"
+                              maxLength={80}
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                            />
+                          </div>
+                        </div>
+                        <LocationCascadeSelect
+                          compact
+                          country={fatherCountry}
+                          province={fatherProvince}
+                          municipality={fatherMunicipality}
+                          onCountryChange={setFatherCountry}
+                          onProvinceChange={setFatherProvince}
+                          onMunicipalityChange={setFatherMunicipality}
+                          labels={{
+                            country: 'País do Pai',
+                            province: 'Província do Pai',
+                            municipality: 'Município do Pai',
+                          }}
                         />
                       </div>
 
-                      <div className="grid grid-cols-2 gap-2">
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-700 mb-1">
-                            Família do Pai
+                      <div className="sm:col-span-2 p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-[#0A2E6E]">
+                            Dados & Origem da Mãe
+                          </span>
+                          <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-[11px] font-semibold text-[#0A2E6E] cursor-pointer hover:border-[#155EEF]">
+                            <Camera className="w-3.5 h-3.5 text-[#155EEF]" />
+                            <span>{motherPhotoPreview ? 'Alterar Foto da Mãe' : 'Foto da Mãe'}</span>
+                            <input
+                              type="file"
+                              accept="image/jpeg,image/png,image/webp,image/gif"
+                              onChange={(e) => void handlePhotoSelect(e, 'mother')}
+                              className="hidden"
+                            />
                           </label>
-                          <input
-                            type="text"
-                            list="auth-family-suggestions"
-                            value={fatherFamilyName}
-                            onChange={(e) => setFatherFamilyName(e.target.value)}
-                            placeholder="Ex: Ne Nkanga"
-                            maxLength={80}
-                            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                          />
                         </div>
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-700 mb-1">
-                            Aldeia do Pai
-                          </label>
-                          <input
-                            type="text"
-                            list="auth-village-suggestions"
-                            value={fatherVillage}
-                            onChange={(e) => setFatherVillage(e.target.value)}
-                            placeholder="Ex: Tanga"
-                            maxLength={80}
-                            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                          />
+                        <div className="flex items-center gap-3">
+                          {motherPhotoPreview && (
+                            <img
+                              src={motherPhotoPreview}
+                              alt="Mãe"
+                              className="w-11 h-11 rounded-full object-cover border border-[#155EEF] shrink-0"
+                            />
+                          )}
+                          <div className="flex-1 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <input
+                              type="text"
+                              value={motherName}
+                              onChange={(e) => setMotherName(e.target.value)}
+                              placeholder="Nome completo da mãe"
+                              maxLength={140}
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                            />
+                            <input
+                              type="text"
+                              list="auth-family-suggestions"
+                              value={motherFamilyName}
+                              onChange={(e) => setMotherFamilyName(e.target.value)}
+                              placeholder="Família da mãe"
+                              maxLength={80}
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                            />
+                            <input
+                              type="text"
+                              list="auth-village-suggestions"
+                              value={motherVillage}
+                              onChange={(e) => setMotherVillage(e.target.value)}
+                              placeholder="Aldeia da mãe"
+                              maxLength={80}
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                            />
+                          </div>
                         </div>
-                      </div>
-
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1">
-                          Nome da Mãe
-                        </label>
-                        <input
-                          type="text"
-                          value={motherName}
-                          onChange={(e) => setMotherName(e.target.value)}
-                          placeholder="Nome completo da mãe"
-                          maxLength={140}
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                        <LocationCascadeSelect
+                          compact
+                          country={motherCountry}
+                          province={motherProvince}
+                          municipality={motherMunicipality}
+                          onCountryChange={setMotherCountry}
+                          onProvinceChange={setMotherProvince}
+                          onMunicipalityChange={setMotherMunicipality}
+                          labels={{
+                            country: 'País da Mãe',
+                            province: 'Província da Mãe',
+                            municipality: 'Município da Mãe',
+                          }}
                         />
-                      </div>
-
-                      <div className="grid grid-cols-2 gap-2">
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-700 mb-1">
-                            Família da Mãe
-                          </label>
-                          <input
-                            type="text"
-                            list="auth-family-suggestions"
-                            value={motherFamilyName}
-                            onChange={(e) => setMotherFamilyName(e.target.value)}
-                            placeholder="Ex: Ne Nkanga"
-                            maxLength={80}
-                            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-700 mb-1">
-                            Aldeia da Mãe
-                          </label>
-                          <input
-                            type="text"
-                            list="auth-village-suggestions"
-                            value={motherVillage}
-                            onChange={(e) => setMotherVillage(e.target.value)}
-                            placeholder="Ex: Tanga"
-                            maxLength={80}
-                            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                          />
-                        </div>
                       </div>
 
                       <div>
@@ -1062,17 +1258,19 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1">
-                          Telefone / WhatsApp *
+                          Telefone / WhatsApp * (só números, máx. 15 dígitos)
                         </label>
                         <div className="relative">
                           <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                           <input
-                            type="text"
+                            type="tel"
+                            inputMode="numeric"
+                            pattern="[0-9]*"
                             value={phone}
-                            onChange={(e) => setPhone(e.target.value)}
-                            placeholder="+244 923 000 000"
-                            maxLength={40}
-                            className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg"
+                            onChange={(e) => setPhone(sanitizePhoneDigits(e.target.value))}
+                            placeholder="244923000000"
+                            maxLength={15}
+                            className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
                             required
                           />
                         </div>
@@ -1089,6 +1287,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                             setResidesInAngola(inAngola);
                             setCountry(inAngola ? 'Angola' : 'Portugal');
                             setProvinceOrCity(inAngola ? 'Luanda' : 'Lisboa');
+                            setMunicipality(inAngola ? 'Luanda' : 'Lisboa');
                           }}
                           className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                         >
@@ -1097,37 +1296,23 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         </select>
                       </div>
 
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1">
-                          País Atual *
-                        </label>
-                        <input
-                          type="text"
-                          value={residesInAngola ? 'Angola' : country}
-                          disabled={residesInAngola}
-                          onChange={(e) => setCountry(e.target.value)}
-                          maxLength={80}
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg disabled:bg-slate-100"
-                          required
+                      <div className="sm:col-span-2">
+                        <LocationCascadeSelect
+                          country={residesInAngola ? 'Angola' : country}
+                          province={provinceOrCity}
+                          municipality={municipality}
+                          lockCountry={residesInAngola}
+                          requiredCountry
+                          requiredProvince
+                          onCountryChange={setCountry}
+                          onProvinceChange={setProvinceOrCity}
+                          onMunicipalityChange={setMunicipality}
+                          labels={{
+                            country: 'País Atual',
+                            province: 'Província / Cidade Atual',
+                            municipality: 'Município / Localidade',
+                          }}
                         />
-                      </div>
-
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1">
-                          Província / Cidade Atual *
-                        </label>
-                        <div className="relative">
-                          <MapPin className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                          <input
-                            type="text"
-                            value={provinceOrCity}
-                            onChange={(e) => setProvinceOrCity(e.target.value)}
-                            placeholder={residesInAngola ? 'Ex: Zaire / Luanda' : 'Ex: Lisboa / Paris'}
-                            maxLength={100}
-                            className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg"
-                            required
-                          />
-                        </div>
                       </div>
 
                       <div className="sm:col-span-2">

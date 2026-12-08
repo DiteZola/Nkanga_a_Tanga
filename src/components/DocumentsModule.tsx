@@ -47,6 +47,7 @@ import {
   FamilyLoan,
   FamilyMember,
   FamilySettings,
+  FamilyStory,
   FIELD_LIMITS,
   FileDownloadReason,
   FileDownloadRequest,
@@ -67,6 +68,7 @@ interface DocumentsModuleProps {
   loans?: FamilyLoan[];
   enterprises: FamilyEnterprise[];
   events: FamilyEvent[];
+  stories?: FamilyStory[];
   documents: FamilyDocument[];
   memberDocuments?: MemberUploadedDocument[];
   kinshipAssertions?: KinshipAssertion[];
@@ -86,6 +88,7 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
   loans = [],
   enterprises,
   events,
+  stories = [],
   documents,
   memberDocuments = [],
   kinshipAssertions = [],
@@ -405,6 +408,14 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
   };
 
   const chosenMember = members.find((m) => m.id === selectedMemberId) || members[0];
+  const isOwnMemberRecord = (m?: FamilyMember) =>
+    Boolean(
+      m &&
+        ((currentUser.linkedMemberId && m.id === currentUser.linkedMemberId) ||
+          m.linkedUid === currentUser.uid)
+    );
+  const ownMemberRecord = members.find((m) => isOwnMemberRecord(m));
+  const isOwnSelectedMember = isOwnMemberRecord(chosenMember);
   const pendingRequests = fileRequests.filter((r) => r.status === 'pending');
 
   const sortedMemberDocs = [...memberDocuments].sort((a, b) =>
@@ -731,6 +742,24 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {ownMemberRecord && (
+            <button
+              type="button"
+              onClick={() =>
+                void generateMemberLineagePDF(ownMemberRecord, members, null, settings, {
+                  events,
+                  posts,
+                  stories,
+                  memberDocuments,
+                  kinshipAssertions,
+                })
+              }
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs font-extrabold hover:bg-[#E0A300] whitespace-nowrap"
+            >
+              <Download className="w-4 h-4" />
+              <span>Baixar Minha História (PDF)</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowMemberDocForm(!showMemberDocForm)}
@@ -1021,6 +1050,7 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
           onClick={() =>
             guardedDownload(() =>
               generateOfficialElderDossierPDF(members, posts, events, documents, settings, {
+                stories,
                 memberDocuments,
                 kinshipAssertions,
               })
@@ -1147,6 +1177,7 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
                 guardedDownload(() =>
                   generateHistoryEventsPDF(events, documents, settings, {
                     members,
+                    stories,
                     memberDocuments,
                     kinshipAssertions,
                   })
@@ -1170,7 +1201,7 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
               4. Ficha Individual & Linhagem Genealógica
             </h3>
             <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-              Certificado individual em PDF com dados biográficos, pais, cônjuge(s), filhos, documentos e linha do tempo cronológica.
+              Certificado individual em PDF com dados biográficos, pais, cônjuge(s), filhos, histórias, documentos e linha do tempo cronológica. A sua própria história pode ser descarregada livremente sem autorização.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1183,31 +1214,43 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
               {members.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.memberCode} — {m.fullName}
+                  {isOwnMemberRecord(m) ? ' (Minha História — Livre)' : ''}
                 </option>
               ))}
             </select>
             <button
               type="button"
               disabled={!chosenMember}
-              onClick={() =>
-                chosenMember &&
-                guardedDownload(() =>
+              onClick={() => {
+                if (!chosenMember) return;
+                const run = () =>
                   generateMemberLineagePDF(chosenMember, members, null, settings, {
                     events,
                     posts,
+                    stories,
                     memberDocuments,
                     kinshipAssertions,
-                  })
-                )
-              }
+                  });
+                if (isOwnSelectedMember || canDownloadProtectedFiles) {
+                  void run();
+                } else {
+                  guardedDownload(run);
+                }
+              }}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E] disabled:opacity-50 whitespace-nowrap"
             >
-              {canDownloadProtectedFiles ? (
+              {canDownloadProtectedFiles || isOwnSelectedMember ? (
                 <Download className="w-3.5 h-3.5" />
               ) : (
                 <Lock className="w-3.5 h-3.5" />
               )}
-              <span>Gerar Ficha PDF</span>
+              <span>
+                {isOwnSelectedMember
+                  ? 'Baixar Minha História (PDF)'
+                  : canDownloadProtectedFiles
+                  ? 'Gerar Ficha PDF'
+                  : 'Pedir Liberação PDF'}
+              </span>
             </button>
           </div>
         </div>

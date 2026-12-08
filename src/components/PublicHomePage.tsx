@@ -12,6 +12,7 @@ import {
 import { defaultEmblemImg } from '../lib/defaultAssets';
 import { FamilyImage } from './FamilyImage';
 import { HeroCarousel } from './HeroCarousel';
+import { PhotoGalleryGrid } from './PhotoGalleryGrid';
 import { PWAInstallButton } from './PWAInstallButton';
 import {
   FamilySettings,
@@ -184,34 +185,23 @@ export const PublicHomePage: React.FC<PublicHomePageProps> = ({
                   item.imageUrls && item.imageUrls.length > 0
                     ? item.imageUrls
                     : [item.imageUrl];
-                const extraCount = gallery.length - 1;
-
                 return (
                   <article
                     key={item.id}
                     className="bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden flex flex-col justify-between"
                   >
                     <div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setLightboxImages(gallery);
-                          setLightboxIdx(0);
-                        }}
-                        className="relative block w-full aspect-[16/10] bg-slate-100 overflow-hidden group text-left"
-                      >
-                        <FamilyImage
-                          src={gallery[0]}
-                          alt={item.title}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform"
+                      <div className="p-2 pb-0">
+                        <PhotoGalleryGrid
+                          photos={gallery}
+                          altPrefix={item.title}
+                          compact
+                          onPhotoClick={(idx) => {
+                            setLightboxImages(gallery);
+                            setLightboxIdx(idx);
+                          }}
                         />
-                        {extraCount > 0 && (
-                          <span className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-md bg-[#0A2E6E]/85 text-white text-xs font-bold tabular-nums">
-                            +{extraCount} {extraCount === 1 ? 'foto' : 'fotos'}
-                          </span>
-                        )}
-                      </button>
+                      </div>
 
                       <div className="p-5 space-y-2">
                         <h3 className="font-bold text-[#0A2E6E] text-base">

@@ -46,8 +46,17 @@
         "motherName": { "type": "string", "maxLength": 140 },
         "fatherVillage": { "type": "string", "maxLength": 80 },
         "motherVillage": { "type": "string", "maxLength": 80 },
+        "fatherCountry": { "type": "string", "maxLength": 80 },
+        "fatherProvince": { "type": "string", "maxLength": 100 },
+        "fatherMunicipality": { "type": "string", "maxLength": 100 },
+        "fatherPhotoUrl": { "type": "string", "maxLength": 400 },
+        "motherCountry": { "type": "string", "maxLength": 80 },
+        "motherProvince": { "type": "string", "maxLength": 100 },
+        "motherMunicipality": { "type": "string", "maxLength": 100 },
+        "motherPhotoUrl": { "type": "string", "maxLength": 400 },
         "country": { "type": "string", "maxLength": 80 },
         "provinceOrCity": { "type": "string", "maxLength": 100 },
+        "municipality": { "type": "string", "maxLength": 100 },
         "phone": { "type": "string", "maxLength": 40 },
         "address": { "type": "string", "maxLength": 240 },
         "birthDate": { "type": "string", "maxLength": 16 },
@@ -193,6 +202,7 @@
         "content": { "type": "string", "minLength": 1, "maxLength": 2000 },
         "imageUrl": { "type": "string", "maxLength": 400 },
         "imageUrls": { "type": "array" },
+        "photoCaptions": { "type": "array" },
         "imageSizeBytes": { "type": "integer" },
         "mentionedNames": { "type": "array" },
         "mentionedMemberIds": { "type": "array" },
@@ -304,9 +314,18 @@
         "motherName": { "type": "string", "maxLength": 140 },
         "fatherVillage": { "type": "string", "maxLength": 80 },
         "motherVillage": { "type": "string", "maxLength": 80 },
+        "fatherCountry": { "type": "string", "maxLength": 80 },
+        "fatherProvince": { "type": "string", "maxLength": 100 },
+        "fatherMunicipality": { "type": "string", "maxLength": 100 },
+        "fatherPhotoUrl": { "type": "string", "maxLength": 400 },
+        "motherCountry": { "type": "string", "maxLength": 80 },
+        "motherProvince": { "type": "string", "maxLength": 100 },
+        "motherMunicipality": { "type": "string", "maxLength": 100 },
+        "motherPhotoUrl": { "type": "string", "maxLength": 400 },
         "residesInAngola": { "type": "boolean" },
         "country": { "type": "string", "minLength": 2, "maxLength": 80 },
         "provinceOrCity": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "municipality": { "type": "string", "maxLength": 100 },
         "originVillage": { "type": "string", "minLength": 2, "maxLength": 80 },
         "occupation": { "type": "string", "maxLength": 120 },
         "biography": { "type": "string", "maxLength": 3000 },
@@ -494,12 +513,53 @@
         "approvedForOfficialDoc": { "type": "boolean" },
         "summary": { "type": "string", "minLength": 5, "maxLength": 1200 },
         "imageUrls": { "type": "array" },
+        "photoCaptions": { "type": "array" },
         "attendeesCount": { "type": "integer" },
+        "commentsCount": { "type": "integer" },
         "createdBy": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["familyId", "title", "eventType", "date", "location", "isHistorical", "summary", "createdBy", "createdAt", "updatedAt"]
+    },
+    "EventComment": {
+      "title": "EventComment",
+      "description": "Comment on a planned or historical family event.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "eventId": { "type": "string", "maxLength": 128 },
+        "authorUid": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "authorRole": { "type": "string", "enum": ["super_admin", "elder", "treasurer", "secretary", "member"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 800 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "eventId", "authorUid", "authorName", "authorRole", "text", "createdAt"]
+    },
+    "FamilyStory": {
+      "title": "FamilyStory",
+      "description": "Long-form family story, lineage chronicle, or cultural memory included in the official family dossier.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "title": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "category": { "type": "string", "enum": ["Origem & Aldeia", "Linhagem & Ancestrais", "Tradicao & Cultura", "Biografia Coletiva", "Diaspora & Superacao", "Outro"] },
+        "eraOrDate": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "location": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "village": { "type": "string", "maxLength": 80 },
+        "narrator": { "type": "string", "maxLength": 120 },
+        "body": { "type": "string", "minLength": 10, "maxLength": 6000 },
+        "photos": { "type": "array" },
+        "relatedMemberIds": { "type": "array" },
+        "relatedMemberNames": { "type": "array" },
+        "approvedForOfficialDoc": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "title", "category", "eraOrDate", "location", "body", "approvedForOfficialDoc", "createdBy", "authorName", "createdAt", "updatedAt"]
     },
     "EventAttendance": {
       "title": "EventAttendance",
@@ -777,6 +837,14 @@
     "/events/{eventId}/attendances/{attendeeId}": {
       "schema": { "$ref": "#/entities/EventAttendance" },
       "description": "Attendance register for each family event."
+    },
+    "/events/{eventId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/EventComment" },
+      "description": "Member comments on planned and completed family events."
+    },
+    "/stories/{storyId}": {
+      "schema": { "$ref": "#/entities/FamilyStory" },
+      "description": "Family historical chronicles, stories, and oral heritage narratives."
     },
     "/documents/{documentId}": {
       "schema": { "$ref": "#/entities/FamilyDocument" },

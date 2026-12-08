@@ -150,6 +150,23 @@ service cloud.firestore {
             data.heroGallery[0].caption is string && data.heroGallery[0].caption.size() <= 160
           )
         )
+      )
+    }
+
+    function isValidStoryPhotos(data) {
+      return !('photos' in data) || (
+        data.photos is list &&
+        data.photos.size() <= 8 &&
+        (
+          data.photos.size() == 0 ||
+          (
+            data.photos[0] is map &&
+            data.photos[0].keys().hasAll(['url', 'caption']) &&
+            data.photos[0].keys().hasOnly(['url', 'caption']) &&
+            data.photos[0].url is string && data.photos[0].url.size() >= 1 && data.photos[0].url.size() <= 400 &&
+            data.photos[0].caption is string && data.photos[0].caption.size() <= 220
+          )
+        )
       );
     }
 
@@ -179,8 +196,10 @@ service cloud.firestore {
         data.keys().hasOnly([
           'uid', 'familyId', 'username', 'displayName', 'email', 'role', 'status',
           'profileCategory', 'lineageType', 'familyName', 'fatherFamilyName', 'motherFamilyName', 'village',
-          'fatherName', 'motherName', 'fatherVillage', 'motherVillage', 'country',
-          'provinceOrCity', 'phone', 'address', 'birthDate', 'gender',
+          'fatherName', 'motherName', 'fatherVillage', 'motherVillage',
+          'fatherCountry', 'fatherProvince', 'fatherMunicipality', 'fatherPhotoUrl',
+          'motherCountry', 'motherProvince', 'motherMunicipality', 'motherPhotoUrl',
+          'country', 'provinceOrCity', 'municipality', 'phone', 'address', 'birthDate', 'gender',
           'documentType', 'documentNumber', 'photoUrl',
           'linkedMemberId', 'approvedBy', 'createdAt', 'updatedAt'
         ]) &&
@@ -201,8 +220,17 @@ service cloud.firestore {
         isOptionalString(data, 'motherName', 140) &&
         isOptionalString(data, 'fatherVillage', 80) &&
         isOptionalString(data, 'motherVillage', 80) &&
+        isOptionalString(data, 'fatherCountry', 80) &&
+        isOptionalString(data, 'fatherProvince', 100) &&
+        isOptionalString(data, 'fatherMunicipality', 100) &&
+        isOptionalString(data, 'fatherPhotoUrl', 400) &&
+        isOptionalString(data, 'motherCountry', 80) &&
+        isOptionalString(data, 'motherProvince', 100) &&
+        isOptionalString(data, 'motherMunicipality', 100) &&
+        isOptionalString(data, 'motherPhotoUrl', 400) &&
         isOptionalString(data, 'country', 80) &&
         isOptionalString(data, 'provinceOrCity', 100) &&
+        isOptionalString(data, 'municipality', 100) &&
         isOptionalString(data, 'phone', 40) &&
         isOptionalString(data, 'address', 240) &&
         isOptionalString(data, 'birthDate', 16) &&
@@ -330,7 +358,7 @@ service cloud.firestore {
       return data.keys().hasAll(['familyId', 'authorUid', 'authorName', 'authorRole', 'content', 'reactionsCount', 'commentsCount', 'approvedForHome', 'approvedForOfficialDoc', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly([
           'familyId', 'authorUid', 'authorName', 'authorRole', 'authorLocation', 'title', 'content',
-          'imageUrl', 'imageUrls', 'imageSizeBytes',
+          'imageUrl', 'imageUrls', 'photoCaptions', 'imageSizeBytes',
           'mentionedNames', 'mentionedMemberIds', 'mentionedUids',
           'relatedToSelf', 'relatedMemberIds', 'relatedMemberNames',
           'reactionsCount', 'commentsCount', 'approvedForHome', 'approvedForOfficialDoc', 'approvedBy', 'createdAt', 'updatedAt'
@@ -344,6 +372,7 @@ service cloud.firestore {
         data.content is string && data.content.size() >= 1 && data.content.size() <= 2000 &&
         isOptionalString(data, 'imageUrl', 400) &&
         isValidImageUrls(data) &&
+        isValidStringList(data, 'photoCaptions', 8, 220) &&
         isOptionalInt(data, 'imageSizeBytes', 0, 125829120) &&
         isValidStringList(data, 'mentionedNames', 20, 140) &&
         isValidStringList(data, 'mentionedMemberIds', 20, 128) &&
@@ -426,7 +455,9 @@ service cloud.firestore {
         'fatherFamilyName', 'motherFamilyName', 'branchName',
         'fatherId', 'motherId', 'spouseId', 'spouseIds', 'spouseNames',
         'fatherName', 'motherName', 'fatherVillage', 'motherVillage',
-        'residesInAngola', 'country', 'provinceOrCity', 'originVillage',
+        'fatherCountry', 'fatherProvince', 'fatherMunicipality', 'fatherPhotoUrl',
+        'motherCountry', 'motherProvince', 'motherMunicipality', 'motherPhotoUrl',
+        'residesInAngola', 'country', 'provinceOrCity', 'municipality', 'originVillage',
         'occupation', 'biography', 'autobiography', 'customFields', 'documentHash', 'identitySignature',
         'photoUrl', 'approvedForOfficialDoc', 'createdBy', 'createdAt', 'updatedAt'
       ]) &&
@@ -458,9 +489,18 @@ service cloud.firestore {
       isOptionalString(data, 'motherName', 140) &&
       isOptionalString(data, 'fatherVillage', 80) &&
       isOptionalString(data, 'motherVillage', 80) &&
+      isOptionalString(data, 'fatherCountry', 80) &&
+      isOptionalString(data, 'fatherProvince', 100) &&
+      isOptionalString(data, 'fatherMunicipality', 100) &&
+      isOptionalString(data, 'fatherPhotoUrl', 400) &&
+      isOptionalString(data, 'motherCountry', 80) &&
+      isOptionalString(data, 'motherProvince', 100) &&
+      isOptionalString(data, 'motherMunicipality', 100) &&
+      isOptionalString(data, 'motherPhotoUrl', 400) &&
       data.residesInAngola is bool &&
       data.country is string && data.country.size() >= 2 && data.country.size() <= 80 &&
       data.provinceOrCity is string && data.provinceOrCity.size() >= 2 && data.provinceOrCity.size() <= 100 &&
+      isOptionalString(data, 'municipality', 100) &&
       data.originVillage is string && data.originVillage.size() >= 2 && data.originVillage.size() <= 80 &&
       isOptionalString(data, 'occupation', 120) &&
       isOptionalString(data, 'biography', 3000) &&
@@ -661,7 +701,7 @@ service cloud.firestore {
       data.keys().hasOnly([
         'familyId', 'title', 'eventType', 'date', 'plannedTime', 'location',
         'isHistorical', 'eventStatus', 'approvedForPublic', 'approvedForOfficialDoc', 'summary',
-        'imageUrls', 'attendeesCount', 'createdBy', 'createdAt', 'updatedAt'
+        'imageUrls', 'photoCaptions', 'attendeesCount', 'commentsCount', 'createdBy', 'createdAt', 'updatedAt'
       ]) &&
       data.familyId == 'ne-nkanga' &&
       data.title is string && data.title.size() >= 3 && data.title.size() <= 160 &&
@@ -675,8 +715,50 @@ service cloud.firestore {
       isOptionalBool(data, 'approvedForOfficialDoc') &&
       data.summary is string && data.summary.size() >= 5 && data.summary.size() <= 1200 &&
       isValidImageUrls(data) &&
+      isValidStringList(data, 'photoCaptions', 8, 220) &&
       isOptionalInt(data, 'attendeesCount', 0, 10000) &&
+      isOptionalInt(data, 'commentsCount', 0, 10000) &&
       data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidEventComment(data) {
+      return data.keys().hasAll(['familyId', 'eventId', 'authorUid', 'authorName', 'authorRole', 'text', 'createdAt']) &&
+        data.keys().hasOnly(['familyId', 'eventId', 'authorUid', 'authorName', 'authorRole', 'text', 'createdAt']) &&
+        data.familyId == 'ne-nkanga' &&
+        isValidId(data.eventId) &&
+        isValidId(data.authorUid) &&
+        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 120 &&
+        data.authorRole in ['super_admin', 'elder', 'treasurer', 'secretary', 'member'] &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 800 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidFamilyStory(data) {
+      return data.keys().hasAll([
+        'familyId', 'title', 'category', 'eraOrDate', 'location', 'body',
+        'approvedForOfficialDoc', 'createdBy', 'authorName', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'familyId', 'title', 'category', 'eraOrDate', 'location', 'village', 'narrator', 'body',
+        'photos', 'relatedMemberIds', 'relatedMemberNames', 'approvedForOfficialDoc',
+        'createdBy', 'authorName', 'createdAt', 'updatedAt'
+      ]) &&
+      data.familyId == 'ne-nkanga' &&
+      data.title is string && data.title.size() >= 3 && data.title.size() <= 160 &&
+      data.category in ['Origem & Aldeia', 'Linhagem & Ancestrais', 'Tradicao & Cultura', 'Biografia Coletiva', 'Diaspora & Superacao', 'Outro'] &&
+      data.eraOrDate is string && data.eraOrDate.size() >= 2 && data.eraOrDate.size() <= 40 &&
+      data.location is string && data.location.size() >= 2 && data.location.size() <= 120 &&
+      isOptionalString(data, 'village', 80) &&
+      isOptionalString(data, 'narrator', 120) &&
+      data.body is string && data.body.size() >= 10 && data.body.size() <= 6000 &&
+      isValidStoryPhotos(data) &&
+      isValidStringList(data, 'relatedMemberIds', 25, 128) &&
+      isValidStringList(data, 'relatedMemberNames', 25, 140) &&
+      data.approvedForOfficialDoc is bool &&
+      isValidId(data.createdBy) &&
+      data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 120 &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
     }
@@ -941,9 +1023,9 @@ service cloud.firestore {
             isElder() &&
             uid != request.auth.uid &&
             existing().role != 'super_admin' &&
-            incoming().role == existing().role &&
+            incoming().role in [existing().role, 'elder'] &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'approvedBy', 'profileCategory', 'lineageType', 'linkedMemberId', 'updatedAt'
+              'role', 'status', 'approvedBy', 'profileCategory', 'lineageType', 'linkedMemberId', 'updatedAt'
             ])
           ) ||
           (
@@ -952,7 +1034,9 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'username', 'displayName', 'email', 'familyName', 'fatherFamilyName', 'motherFamilyName',
               'village', 'fatherName', 'motherName', 'fatherVillage', 'motherVillage',
-              'country', 'provinceOrCity', 'phone', 'address', 'birthDate', 'gender',
+              'fatherCountry', 'fatherProvince', 'fatherMunicipality', 'fatherPhotoUrl',
+              'motherCountry', 'motherProvince', 'motherMunicipality', 'motherPhotoUrl',
+              'country', 'provinceOrCity', 'municipality', 'phone', 'address', 'birthDate', 'gender',
               'documentType', 'documentNumber', 'photoUrl', 'linkedMemberId', 'updatedAt'
             ])
           )
@@ -1084,7 +1168,7 @@ service cloud.firestore {
           (
             existing().authorUid == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'content', 'imageUrl', 'imageUrls', 'imageSizeBytes',
+              'title', 'content', 'imageUrl', 'imageUrls', 'photoCaptions', 'imageSizeBytes',
               'mentionedNames', 'mentionedMemberIds', 'mentionedUids',
               'relatedToSelf', 'relatedMemberIds', 'relatedMemberNames', 'updatedAt'
             ])
@@ -1202,10 +1286,12 @@ service cloud.firestore {
           (
             existing().createdBy == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'residesInAngola', 'country', 'provinceOrCity', 'occupation',
-              'biography', 'autobiography', 'customFields', 'vitalStatus', 'platformAccessStatus',
+              'residesInAngola', 'country', 'provinceOrCity', 'municipality', 'occupation',
+              'biography', 'autobiography', 'customFields', 'vitalStatus', 'deathDate', 'deathPlace', 'platformAccessStatus',
               'spouseId', 'spouseIds', 'spouseNames', 'fatherId', 'motherId',
               'fatherName', 'motherName', 'fatherVillage', 'motherVillage',
+              'fatherCountry', 'fatherProvince', 'fatherMunicipality', 'fatherPhotoUrl',
+              'motherCountry', 'motherProvince', 'motherMunicipality', 'motherPhotoUrl',
               'fatherFamilyName', 'motherFamilyName', 'username',
               'lineageType', 'familyName', 'photoUrl', 'updatedAt'
             ])
@@ -1216,9 +1302,19 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'username', 'familyName', 'fatherFamilyName', 'motherFamilyName',
               'fatherId', 'motherId', 'fatherName', 'motherName',
-              'fatherVillage', 'motherVillage', 'spouseId', 'spouseIds', 'spouseNames',
+              'fatherVillage', 'motherVillage',
+              'fatherCountry', 'fatherProvince', 'fatherMunicipality', 'fatherPhotoUrl',
+              'motherCountry', 'motherProvince', 'motherMunicipality', 'motherPhotoUrl',
+              'spouseId', 'spouseIds', 'spouseNames',
               'biography', 'autobiography', 'customFields', 'occupation',
-              'residesInAngola', 'country', 'provinceOrCity', 'photoUrl', 'updatedAt'
+              'residesInAngola', 'country', 'provinceOrCity', 'municipality', 'photoUrl', 'updatedAt'
+            ])
+          ) ||
+          (
+            existing().vitalStatus == 'deceased' &&
+            incoming().vitalStatus == 'deceased' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'biography', 'occupation', 'customFields', 'deathDate', 'deathPlace', 'updatedAt'
             ])
           )
         );
@@ -1402,14 +1498,15 @@ service cloud.firestore {
           (
             existing().createdBy == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'eventType', 'date', 'plannedTime', 'location', 'isHistorical', 'eventStatus', 'summary', 'imageUrls', 'attendeesCount', 'updatedAt'
+              'title', 'eventType', 'date', 'plannedTime', 'location', 'isHistorical', 'eventStatus',
+              'summary', 'imageUrls', 'photoCaptions', 'attendeesCount', 'commentsCount', 'updatedAt'
             ])
           ) ||
           (
             isFamilyCoreMember() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['imageUrls', 'attendeesCount', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['imageUrls', 'photoCaptions', 'attendeesCount', 'commentsCount', 'updatedAt'])
           ) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['attendeesCount', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['attendeesCount', 'commentsCount', 'updatedAt'])
         );
       allow delete: if isSecretary();
 
@@ -1429,6 +1526,51 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isSecretary() || (isActiveMember() && existing().markedByUid == request.auth.uid);
       }
+
+      match /comments/{commentId} {
+        allow get: if isActiveMember() && isValidId(eventId) && isValidId(commentId) &&
+          exists(/databases/$(database)/documents/events/$(eventId)) &&
+          (resource == null || existing().familyId == 'ne-nkanga');
+        allow list: if isActiveMember() && isValidId(eventId) &&
+          exists(/databases/$(database)/documents/events/$(eventId)) &&
+          existing().familyId == 'ne-nkanga';
+        allow create: if isActiveMember() && isValidId(eventId) && isValidId(commentId) &&
+          exists(/databases/$(database)/documents/events/$(eventId)) &&
+          isValidEventComment(incoming()) &&
+          incoming().eventId == eventId &&
+          incoming().authorUid == request.auth.uid &&
+          incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isSecretary() || (isActiveMember() && existing().authorUid == request.auth.uid);
+      }
+    }
+
+    match /stories/{storyId} {
+      allow get: if isFamilyCoreMember() && isValidId(storyId) && (resource == null || existing().familyId == 'ne-nkanga');
+      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
+      allow create: if isFamilyCoreMember() && isValidId(storyId) &&
+        isValidFamilyStory(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        (incoming().approvedForOfficialDoc == false || isElder()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isFamilyCoreMember() && isValidId(storyId) &&
+        isValidFamilyStory(incoming()) &&
+        incoming().familyId == existing().familyId &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isElder() ||
+          (
+            (isSecretary() || existing().createdBy == request.auth.uid) &&
+            incoming().approvedForOfficialDoc == existing().approvedForOfficialDoc &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'category', 'eraOrDate', 'location', 'village', 'narrator',
+              'body', 'photos', 'relatedMemberIds', 'relatedMemberNames', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isElder() || (isFamilyCoreMember() && existing().createdBy == request.auth.uid);
     }
 
     match /documents/{documentId} {

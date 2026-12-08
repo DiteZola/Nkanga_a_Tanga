@@ -1,6 +1,7 @@
 import { deleteDoc, doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { normalizeText } from './antiDuplication';
 import { db } from './firebase';
+import { cacheUsernameEmailMapping, lookupCachedEmailForUsername } from './offlineAuth';
 import { FAMILY_ID } from '../types/family';
 
 export const USERNAME_REGEX = /^[a-z0-9_.-]{3,40}$/;
@@ -60,21 +61,40 @@ export async function resolveEmailForLogin(
     );
   }
 
-  const snap = await getDoc(doc(db, 'usernameIndex', key));
-  if (!snap.exists()) {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    const cachedEmail = lookupCachedEmailForUsername(key);
+    if (cachedEmail) {
+      return { email: cachedEmail, fromUsername: true };
+    }
     throw new Error(
-      `Nome de utilizador "@${key}" não encontrado. Verifique ou inicie sessão com o seu e-mail.`
+      `Sem ligação à internet e o utilizador "@${key}" não tem sessão guardada neste dispositivo.`
     );
   }
 
-  const data = snap.data() as { email?: string };
-  if (!data?.email) {
-    throw new Error(
-      `Não foi possível localizar o e-mail associado a "@${key}". Utilize o seu e-mail.`
-    );
-  }
+  try {
+    const snap = await getDoc(doc(db, 'usernameIndex', key));
+    if (!snap.exists()) {
+      throw new Error(
+        `Nome de utilizador "@${key}" não encontrado. Verifique ou inicie sessão com o seu e-mail.`
+      );
+    }
 
-  return { email: data.email, fromUsername: true };
+    const data = snap.data() as { email?: string };
+    if (!data?.email) {
+      throw new Error(
+        `Não foi possível localizar o e-mail associado a "@${key}". Utilize o seu e-mail.`
+      );
+    }
+
+    cacheUsernameEmailMapping(key, data.email);
+    return { email: data.email, fromUsername: true };
+  } catch (err) {
+    const cachedEmail = lookupCachedEmailForUsername(key);
+    if (cachedEmail && (!navigator.onLine || (err instanceof Error && /offline|network|unavailable/i.test(err.message)))) {
+      return { email: cachedEmail, fromUsername: true };
+    }
+    throw err;
+  }
 }
 
 export async function claimOrUpdateUsernameIndex(params: {
@@ -89,6 +109,8 @@ export async function claimOrUpdateUsernameIndex(params: {
       'O nome de utilizador deve ter 3 a 40 caracteres (letras minúsculas, números, ".", "_" ou "-").'
     );
   }
+
+  cacheUsernameEmailMapping(clean, params.email);
 
   const ref = doc(db, 'usernameIndex', clean);
   const existing = await getDoc(ref);

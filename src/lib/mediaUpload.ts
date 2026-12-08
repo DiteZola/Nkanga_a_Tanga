@@ -1,6 +1,7 @@
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { auth, db } from './firebase';
 import { cacheResolvedMedia } from './mediaResolver';
+import { fastCommit } from './offlineSyncQueue';
 import { FAMILY_ID, MAX_IMAGE_UPLOAD_BYTES } from '../types/family';
 
 const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
@@ -80,7 +81,7 @@ async function optimizeImageBlob(
   file: File,
   mimeType: string,
   maxSide = 1920,
-  quality = 0.86
+  quality = 0.90
 ): Promise<{ blob: Blob; mimeType: string }> {
   if (mimeType === 'image/gif' && file.size <= 550 * 1024 && maxSide >= 1920) {
     return { blob: file, mimeType };
@@ -100,8 +101,11 @@ async function optimizeImageBlob(
     const ctx = canvas.getContext('2d');
     if (!ctx) return { blob: file, mimeType };
 
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
     const outMime =
-      mimeType === 'image/png' && file.size <= 550 * 1024 && maxSide >= 1400
+      mimeType === 'image/png' && file.size <= 560 * 1024 && maxSide >= 1400
         ? 'image/png'
         : 'image/jpeg';
 
@@ -130,13 +134,13 @@ async function uploadImageToFirestore(
   uid: string,
   isPublic: boolean
 ): Promise<{ url: string; sizeBytes: number }> {
-  // Progressive compression passes to stay safely below the 900,000 char Firestore document budget
+  // Progressive high-clarity compression passes staying safely below the 900,000 char Firestore document budget
   const attempts: Array<{ maxSide: number; quality: number }> = [
-    { maxSide: 1400, quality: 0.8 },
-    { maxSide: 1120, quality: 0.72 },
-    { maxSide: 900, quality: 0.62 },
-    { maxSide: 720, quality: 0.54 },
-    { maxSide: 540, quality: 0.45 },
+    { maxSide: 1680, quality: 0.9 },
+    { maxSide: 1400, quality: 0.84 },
+    { maxSide: 1150, quality: 0.76 },
+    { maxSide: 900, quality: 0.64 },
+    { maxSide: 680, quality: 0.52 },
   ];
 
   let finalDataUrl = '';
@@ -147,6 +151,15 @@ async function uploadImageToFirestore(
     if (candidate.length <= 860000) {
       finalDataUrl = candidate;
       finalMime = 'image/gif';
+    }
+  } else if (
+    file.size <= 560 * 1024 &&
+    (mimeType === 'image/jpeg' || mimeType === 'image/webp' || mimeType === 'image/png')
+  ) {
+    const candidate = await blobToDataUrl(file, mimeType);
+    if (candidate.length <= 860000) {
+      finalDataUrl = candidate;
+      finalMime = mimeType;
     }
   }
 
@@ -177,18 +190,25 @@ async function uploadImageToFirestore(
   }
 
   const mediaId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  await setDoc(doc(db, 'mediaAssets', mediaId), {
-    familyId: FAMILY_ID,
-    uploaderUid: uid,
-    mimeType: finalMime,
-    dataUrl: finalDataUrl,
-    sizeBytes: finalDataUrl.length,
-    isPublic,
-    createdAt: serverTimestamp(),
-  });
-
   const url = `fsmedia://${mediaId}`;
+  // Cache immediately in memory and IndexedDB so the UI displays the image instantaneously offline or online
   cacheResolvedMedia(url, finalDataUrl);
+
+  await fastCommit(
+    'Envio de fotografia',
+    `mediaAssets/${mediaId}`,
+    setDoc(doc(db, 'mediaAssets', mediaId), {
+      familyId: FAMILY_ID,
+      uploaderUid: uid,
+      mimeType: finalMime,
+      dataUrl: finalDataUrl,
+      sizeBytes: finalDataUrl.length,
+      isPublic,
+      createdAt: serverTimestamp(),
+    }),
+    { timeoutMs: 350, silentToast: true }
+  );
+
   return { url, sizeBytes: finalDataUrl.length };
 }
 
@@ -221,6 +241,13 @@ export async function uploadFamilyImage(
   // Persist directly in Firestore mediaAssets (fsmedia://) so images work permanently across
   // dev server, Shared App URL, offline cache, PDFs, and GitHub Pages (/docs).
   return uploadImageToFirestore(file, mimeType, currentUser.uid, Boolean(options?.isPublic));
+}
+
+export async function uploadFamilyImages(
+  files: File[],
+  options?: UploadImageOptions
+): Promise<Array<{ url: string; sizeBytes: number }>> {
+  return Promise.all(files.map((file) => uploadFamilyImage(file, options)));
 }
 
 export async function uploadFamilyDocument(
@@ -269,17 +296,22 @@ export async function uploadFamilyDocument(
   // Primary for <= ~640 KB binary PDFs: persistent Firestore mediaAssets
   if (dataUrl.length <= 890000) {
     const mediaId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    await setDoc(doc(db, 'mediaAssets', mediaId), {
-      familyId: FAMILY_ID,
-      uploaderUid: currentUser.uid,
-      mimeType: 'application/pdf',
-      dataUrl,
-      sizeBytes: dataUrl.length,
-      isPublic: Boolean(options?.isPublic),
-      createdAt: serverTimestamp(),
-    });
     const url = `fsmedia://${mediaId}`;
     cacheResolvedMedia(url, dataUrl);
+    await fastCommit(
+      'Envio de documento PDF',
+      `mediaAssets/${mediaId}`,
+      setDoc(doc(db, 'mediaAssets', mediaId), {
+        familyId: FAMILY_ID,
+        uploaderUid: currentUser.uid,
+        mimeType: 'application/pdf',
+        dataUrl,
+        sizeBytes: dataUrl.length,
+        isPublic: Boolean(options?.isPublic),
+        createdAt: serverTimestamp(),
+      }),
+      { timeoutMs: 400, silentToast: true }
+    );
     return {
       url,
       sizeBytes: file.size,

@@ -727,7 +727,12 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
   };
 
   const handleRoleChange = async (target: UserAccount, newRole: UserRole) => {
-    if (!isSuperAdmin) return;
+    if (!isElderOrAdmin) return;
+    if (target.uid === currentUserAccount.uid) return;
+    if (!isSuperAdmin) {
+      if (target.role === 'super_admin' || target.status !== 'active') return;
+      if (newRole !== 'elder' && newRole !== 'member' && newRole !== target.role) return;
+    }
     try {
       const now = serverTimestamp();
       const batch = writeBatch(db);
@@ -1651,8 +1656,8 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
             </div>
             <span className="text-xs text-slate-600">
               {isSuperAdmin
-                ? 'Administrador Geral pode promover administradores, suspender ou eliminar contas'
-                : 'Mais Velho pode suspender, reativar ou eliminar contas de membros'}
+                ? 'Administrador Geral pode promover administradores e Mais Velhos, suspender ou eliminar contas'
+                : 'Mais Velho pode nomear outros Mais Velhos, suspender, reativar ou eliminar contas de membros'}
             </span>
           </div>
           <div className="overflow-x-auto">
@@ -1733,6 +1738,24 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
                             <option value="treasurer">Tesoureiro(a)</option>
                             <option value="secretary">Secretário(a)</option>
                             <option value="member">Membro Familiar</option>
+                          </select>
+                        ) : currentUserAccount.role === 'elder' &&
+                          !isSelf &&
+                          u.role !== 'super_admin' &&
+                          u.status === 'active' ? (
+                          <select
+                            value={u.role}
+                            onChange={(e) =>
+                              void handleRoleChange(u, e.target.value as UserRole)
+                            }
+                            aria-label={`Nomear Mais Velho para ${u.displayName}`}
+                            className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white font-medium"
+                          >
+                            {u.role !== 'elder' && u.role !== 'member' && (
+                              <option value={u.role}>{ROLE_LABELS[u.role]}</option>
+                            )}
+                            <option value="member">Membro Familiar</option>
+                            <option value="elder">Mais Velho(a) da Família</option>
                           </select>
                         ) : (
                           <span className="text-xs font-medium text-slate-700">

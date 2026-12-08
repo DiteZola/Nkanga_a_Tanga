@@ -159,6 +159,7 @@ export async function ensureLinkedFamilyMemberForUser(
       100
     ) || 'Zaire';
   const cleanVillage = sanitizeField(user.village || settings.village || 'Tanga', 80) || 'Tanga';
+  const cleanMunicipality = sanitizeField(user.municipality || '', 100);
   const cleanFamilyName =
     sanitizeField(user.familyName || settings.familyName || 'Ne Nkanga', 80) || 'Ne Nkanga';
 
@@ -199,9 +200,18 @@ export async function ensureLinkedFamilyMemberForUser(
     ...(user.motherVillage
       ? { motherVillage: sanitizeField(user.motherVillage, 80) }
       : {}),
+    ...(user.fatherCountry ? { fatherCountry: sanitizeField(user.fatherCountry, 80) } : {}),
+    ...(user.fatherProvince ? { fatherProvince: sanitizeField(user.fatherProvince, 100) } : {}),
+    ...(user.fatherMunicipality ? { fatherMunicipality: sanitizeField(user.fatherMunicipality, 100) } : {}),
+    ...(user.fatherPhotoUrl ? { fatherPhotoUrl: user.fatherPhotoUrl.slice(0, 400) } : {}),
+    ...(user.motherCountry ? { motherCountry: sanitizeField(user.motherCountry, 80) } : {}),
+    ...(user.motherProvince ? { motherProvince: sanitizeField(user.motherProvince, 100) } : {}),
+    ...(user.motherMunicipality ? { motherMunicipality: sanitizeField(user.motherMunicipality, 100) } : {}),
+    ...(user.motherPhotoUrl ? { motherPhotoUrl: user.motherPhotoUrl.slice(0, 400) } : {}),
     residesInAngola,
     country: cleanCountry,
     provinceOrCity: cleanCity,
+    ...(cleanMunicipality ? { municipality: cleanMunicipality } : {}),
     originVillage: cleanVillage,
     ...(user.photoUrl ? { photoUrl: user.photoUrl.slice(0, 400) } : {}),
     ...(docHash ? { documentHash: docHash } : {}),
@@ -244,7 +254,7 @@ export async function ensureLinkedFamilyMemberForUser(
     ...(user.documentNumber
       ? { documentNumber: sanitizeField(user.documentNumber, 40) }
       : {}),
-    ...(user.phone ? { phone: sanitizeField(user.phone, 40) } : {}),
+    ...(user.phone ? { phone: user.phone.replace(/\D/g, '').slice(0, 15) } : {}),
     ...(user.email ? { email: sanitizeField(user.email, 160) } : {}),
     ...(user.address ? { address: sanitizeField(user.address, 240) } : {}),
     updatedAt: now,

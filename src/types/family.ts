@@ -46,12 +46,13 @@ export const FIELD_LIMITS = {
   branchName: 100,
   country: 80,
   provinceOrCity: 100,
+  municipality: 100,
   originVillage: 80,
   occupation: 120,
   biography: 3000,
   autobiography: 3000,
   documentNumber: 40,
-  phone: 40,
+  phone: 15,
   email: 160,
   address: 240,
   title: 160,
@@ -63,7 +64,13 @@ export const FIELD_LIMITS = {
   customFieldLabel: 80,
   customFieldValue: 400,
   relationLabel: 80,
+  storyBody: 6000,
+  photoCaption: 220,
 } as const;
+
+export function sanitizePhoneDigits(raw: string): string {
+  return raw.replace(/\D/g, '').slice(0, FIELD_LIMITS.phone);
+}
 
 export interface CustomMemberField {
   id: string;
@@ -90,8 +97,17 @@ export interface UserAccount {
   motherName?: string;
   fatherVillage?: string;
   motherVillage?: string;
+  fatherCountry?: string;
+  fatherProvince?: string;
+  fatherMunicipality?: string;
+  fatherPhotoUrl?: string;
+  motherCountry?: string;
+  motherProvince?: string;
+  motherMunicipality?: string;
+  motherPhotoUrl?: string;
   country?: string;
   provinceOrCity?: string;
+  municipality?: string;
   phone?: string;
   address?: string;
   birthDate?: string;
@@ -193,6 +209,7 @@ export interface SocialPost {
   content: string;
   imageUrl?: string;
   imageUrls?: string[];
+  photoCaptions?: string[];
   imageSizeBytes?: number;
   mentionedNames?: string[];
   mentionedMemberIds?: string[];
@@ -284,9 +301,18 @@ export interface FamilyMember {
   motherName?: string;
   fatherVillage?: string;
   motherVillage?: string;
+  fatherCountry?: string;
+  fatherProvince?: string;
+  fatherMunicipality?: string;
+  fatherPhotoUrl?: string;
+  motherCountry?: string;
+  motherProvince?: string;
+  motherMunicipality?: string;
+  motherPhotoUrl?: string;
   residesInAngola: boolean;
   country: string;
   provinceOrCity: string;
+  municipality?: string;
   originVillage: string;
   occupation?: string;
   biography?: string;
@@ -476,8 +502,54 @@ export interface FamilyEvent {
   approvedForOfficialDoc?: boolean;
   summary: string;
   imageUrls?: string[];
+  photoCaptions?: string[];
   attendeesCount?: number;
+  commentsCount?: number;
   createdBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface EventComment {
+  id: string;
+  familyId: typeof FAMILY_ID;
+  eventId: string;
+  authorUid: string;
+  authorName: string;
+  authorRole: UserRole;
+  text: string;
+  createdAt?: unknown;
+}
+
+export type StoryCategory =
+  | 'Origem & Aldeia'
+  | 'Linhagem & Ancestrais'
+  | 'Tradicao & Cultura'
+  | 'Biografia Coletiva'
+  | 'Diaspora & Superacao'
+  | 'Outro';
+
+export interface StoryPhotoItem {
+  url: string;
+  caption: string;
+}
+
+export interface FamilyStory {
+  id: string;
+  familyId: typeof FAMILY_ID;
+  title: string;
+  category: StoryCategory;
+  eraOrDate: string;
+  location: string;
+  village?: string;
+  narrator?: string;
+  body: string;
+  photos?: StoryPhotoItem[];
+  relatedMemberIds?: string[];
+  relatedMemberNames?: string[];
+  approvedForOfficialDoc: boolean;
+  createdBy: string;
+  authorName: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -643,6 +715,7 @@ export type NavSection =
   | 'membros'
   | 'caixa'
   | 'eventos'
+  | 'historias'
   | 'documentos'
   | 'comunicacoes'
   | 'definicoes';

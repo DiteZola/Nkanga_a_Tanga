@@ -22,7 +22,7 @@ import {
 import {
   Camera,
   Clock,
-  Download,
+  Home,
   Lock,
   Menu,
   RefreshCw,
@@ -32,6 +32,8 @@ import {
 } from 'lucide-react';
 import {
   AuthScreen,
+  PENDING_FATHER_PHOTO_KEY,
+  PENDING_MOTHER_PHOTO_KEY,
   PENDING_PHOTO_STORAGE_KEY,
   PENDING_REG_STORAGE_KEY,
   PendingRegistrationPayload,
@@ -44,6 +46,7 @@ import { EventsHistoryModule } from './components/EventsHistoryModule';
 import { FamilyImage } from './components/FamilyImage';
 import { GlobalSearchSelection, HeaderGlobalSearch } from './components/HeaderGlobalSearch';
 import { MembersModule } from './components/MembersModule';
+import { AppNotificationItem, NotificationsBell } from './components/NotificationsBell';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { OurFamilyView } from './components/OurFamilyView';
 import { ProfileModule } from './components/ProfileModule';
@@ -51,6 +54,8 @@ import { PublicHomePage } from './components/PublicHomePage';
 import { SettingsAdminModule } from './components/SettingsAdminModule';
 import { Sidebar } from './components/Sidebar';
 import { SocialNetworkModule } from './components/SocialNetworkModule';
+import { StoriesModule } from './components/StoriesModule';
+import { SyncHeaderControl } from './components/SyncHeaderControl';
 import { TreasuryModule } from './components/TreasuryModule';
 import {
   auth,
@@ -61,8 +66,17 @@ import { getLineageBadgeClasses, getLineageShortLabel } from './lib/lineage';
 import { ensureLinkedFamilyMemberForUser } from './lib/memberProvisioning';
 import { prewarmFamilyMedia } from './lib/mediaResolver';
 import { cloneFileToMemory, uploadFamilyImage } from './lib/mediaUpload';
+import {
+  playMessageNotificationSound,
+  playOnlineNotificationSound,
+} from './lib/notificationSound';
+import {
+  cacheUserAccountLocally,
+  clearOfflineSession,
+  readOfflineSession,
+  saveOfflineSession,
+} from './lib/offlineAuth';
 import { readOfflineSnapshot, writeOfflineSnapshot } from './lib/offlineCache';
-import { generateMembersPDF } from './lib/pdfGenerator';
 import {
   claimOrUpdateUsernameIndex,
   isUsernameAvailable,
@@ -72,6 +86,7 @@ import {
 } from './lib/usernameIndex';
 import {
   Contribution,
+  Conversation,
   DeathReport,
   Expense,
   FAMILY_ID,
@@ -82,6 +97,7 @@ import {
   FamilyLoan,
   FamilyMember,
   FamilySettings,
+  FamilyStory,
   FileDownloadRequest,
   KinshipAssertion,
   MAX_IMAGE_UPLOAD_BYTES,
@@ -160,6 +176,7 @@ function cacheUserAccount(account: UserAccount | null) {
     delete safeCopy.createdAt;
     delete safeCopy.updatedAt;
     localStorage.setItem(`${CACHED_ACCOUNT_PREFIX}${account.uid}`, JSON.stringify(safeCopy));
+    cacheUserAccountLocally(safeCopy);
   } catch {
     // Ignore storage quota errors
   }
@@ -179,6 +196,9 @@ function FamilyPlatformApp() {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userAccount, setUserAccount] = useState<UserAccount | null>(null);
+  const [offlineAccount, setOfflineAccount] = useState<UserAccount | null>(() =>
+    typeof navigator !== 'undefined' && !navigator.onLine ? readOfflineSession() : null
+  );
   const [bootProfileError, setBootProfileError] = useState<string | null>(null);
 
   // Public landing vs Auth screen toggle (auth only opens when clicking Entrar / Cadastrar-se)
@@ -192,7 +212,14 @@ function FamilyPlatformApp() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [jumpMemberId, setJumpMemberId] = useState<string | null>(null);
   const [jumpPostId, setJumpPostId] = useState<string | null>(null);
+  const [jumpChatPeerUid, setJumpChatPeerUid] = useState<string | null>(null);
   const [openPlanEventRequested, setOpenPlanEventRequested] = useState(false);
+  const [notifications, setNotifications] = useState<AppNotificationItem[]>([]);
+  const directoryRef = useRef<MemberDirectoryEntry[]>([]);
+  const prevOnlineUidsRef = useRef<Set<string>>(new Set());
+  const directoryHydratedRef = useRef(false);
+  const prevConvTimestampsRef = useRef<Map<string, number>>(new Map());
+  const convHydratedRef = useRef(false);
 
   // Public non-sensitive landing state (offline-first hydrated)
   const [settings, setSettings] = useState<FamilySettings>(
@@ -234,6 +261,9 @@ function FamilyPlatformApp() {
   const [events, setEvents] = useState<FamilyEvent[]>(
     () => readOfflineSnapshot<FamilyEvent[]>('events') ?? []
   );
+  const [stories, setStories] = useState<FamilyStory[]>(
+    () => readOfflineSnapshot<FamilyStory[]>('stories') ?? []
+  );
   const [documents, setDocuments] = useState<FamilyDocument[]>(
     () => readOfflineSnapshot<FamilyDocument[]>('documents') ?? []
   );
@@ -246,9 +276,15 @@ function FamilyPlatformApp() {
   const [communications, setCommunications] = useState<FamilyCommunication[]>(
     () => readOfflineSnapshot<FamilyCommunication[]>('communications') ?? []
   );
-  const [fileRequests, setFileRequests] = useState<FileDownloadRequest[]>([]);
-  const [deathReports, setDeathReports] = useState<DeathReport[]>([]);
-  const [passwordRequests, setPasswordRequests] = useState<PasswordSupportRequest[]>([]);
+  const [fileRequests, setFileRequests] = useState<FileDownloadRequest[]>(
+    () => readOfflineSnapshot<FileDownloadRequest[]>('fileDownloadRequests') ?? []
+  );
+  const [deathReports, setDeathReports] = useState<DeathReport[]>(
+    () => readOfflineSnapshot<DeathReport[]>('deathReports') ?? []
+  );
+  const [passwordRequests, setPasswordRequests] = useState<PasswordSupportRequest[]>(
+    () => readOfflineSnapshot<PasswordSupportRequest[]>('passwordSupportRequests') ?? []
+  );
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
 
   // 1. Public Landing Subscriptions (only real approved data + offline-first sync)
@@ -346,10 +382,16 @@ function FamilyPlatformApp() {
       setBootProfileError(null);
       if (!user) {
         setUserAccount(null);
+        if (navigator.onLine) {
+          setOfflineAccount(null);
+          clearOfflineSession();
+        }
         setShowAuthScreen(false);
         setAuthReady(true);
         return;
       }
+      setOfflineAccount(null);
+      clearOfflineSession();
 
       if (!user.emailVerified) {
         setUserAccount(null);
@@ -385,8 +427,10 @@ function FamilyPlatformApp() {
             .slice(0, 120);
           const safeDisplayName = rawName.length >= 2 ? rawName : 'Familiar Ne Nkanga';
 
-          // Optional profile photograph upload from pending registration buffer
+          // Optional profile & parent photographs upload from pending registration buffer
           let uploadedPhotoUrl: string | undefined = user.photoURL || undefined;
+          let uploadedFatherPhotoUrl: string | undefined;
+          let uploadedMotherPhotoUrl: string | undefined;
           try {
             const pendingPhotoData = sessionStorage.getItem(PENDING_PHOTO_STORAGE_KEY);
             if (pendingPhotoData) {
@@ -394,6 +438,22 @@ function FamilyPlatformApp() {
               if (photoFile) {
                 const uploaded = await uploadFamilyImage(photoFile);
                 uploadedPhotoUrl = uploaded.url;
+              }
+            }
+            const pendingFatherPhoto = sessionStorage.getItem(PENDING_FATHER_PHOTO_KEY);
+            if (pendingFatherPhoto) {
+              const fFile = dataUrlToImageFile(pendingFatherPhoto, `pai_${user.uid}.jpg`);
+              if (fFile) {
+                const uploadedF = await uploadFamilyImage(fFile);
+                uploadedFatherPhotoUrl = uploadedF.url;
+              }
+            }
+            const pendingMotherPhoto = sessionStorage.getItem(PENDING_MOTHER_PHOTO_KEY);
+            if (pendingMotherPhoto) {
+              const mFile = dataUrlToImageFile(pendingMotherPhoto, `mae_${user.uid}.jpg`);
+              if (mFile) {
+                const uploadedM = await uploadFamilyImage(mFile);
+                uploadedMotherPhotoUrl = uploadedM.url;
               }
             }
           } catch {
@@ -433,9 +493,18 @@ function FamilyPlatformApp() {
             ...(draft?.motherName ? { motherName: draft.motherName } : {}),
             ...(draft?.fatherVillage ? { fatherVillage: draft.fatherVillage } : {}),
             ...(draft?.motherVillage ? { motherVillage: draft.motherVillage } : {}),
+            ...(draft?.fatherCountry ? { fatherCountry: draft.fatherCountry } : {}),
+            ...(draft?.fatherProvince ? { fatherProvince: draft.fatherProvince } : {}),
+            ...(draft?.fatherMunicipality ? { fatherMunicipality: draft.fatherMunicipality } : {}),
+            ...(uploadedFatherPhotoUrl ? { fatherPhotoUrl: uploadedFatherPhotoUrl } : {}),
+            ...(draft?.motherCountry ? { motherCountry: draft.motherCountry } : {}),
+            ...(draft?.motherProvince ? { motherProvince: draft.motherProvince } : {}),
+            ...(draft?.motherMunicipality ? { motherMunicipality: draft.motherMunicipality } : {}),
+            ...(uploadedMotherPhotoUrl ? { motherPhotoUrl: uploadedMotherPhotoUrl } : {}),
             ...(draft?.country ? { country: draft.country } : { country: 'Angola' }),
             ...(draft?.provinceOrCity ? { provinceOrCity: draft.provinceOrCity } : {}),
-            ...(draft?.phone ? { phone: draft.phone } : {}),
+            ...(draft?.municipality ? { municipality: draft.municipality } : {}),
+            ...(draft?.phone ? { phone: draft.phone.replace(/\D/g, '').slice(0, 15) } : {}),
             ...(draft?.address ? { address: draft.address } : {}),
             ...(draft?.birthDate ? { birthDate: draft.birthDate } : {}),
             ...(draft?.gender ? { gender: draft.gender } : {}),
@@ -480,9 +549,18 @@ function FamilyPlatformApp() {
               ...(draft?.motherName ? { motherName: draft.motherName } : {}),
               ...(draft?.fatherVillage ? { fatherVillage: draft.fatherVillage } : {}),
               ...(draft?.motherVillage ? { motherVillage: draft.motherVillage } : {}),
+              ...(draft?.fatherCountry ? { fatherCountry: draft.fatherCountry } : {}),
+              ...(draft?.fatherProvince ? { fatherProvince: draft.fatherProvince } : {}),
+              ...(draft?.fatherMunicipality ? { fatherMunicipality: draft.fatherMunicipality } : {}),
+              ...(uploadedFatherPhotoUrl ? { fatherPhotoUrl: uploadedFatherPhotoUrl } : {}),
+              ...(draft?.motherCountry ? { motherCountry: draft.motherCountry } : {}),
+              ...(draft?.motherProvince ? { motherProvince: draft.motherProvince } : {}),
+              ...(draft?.motherMunicipality ? { motherMunicipality: draft.motherMunicipality } : {}),
+              ...(uploadedMotherPhotoUrl ? { motherPhotoUrl: uploadedMotherPhotoUrl } : {}),
               ...(draft?.country ? { country: draft.country } : { country: 'Angola' }),
               ...(draft?.provinceOrCity ? { provinceOrCity: draft.provinceOrCity } : {}),
-              ...(draft?.phone ? { phone: draft.phone } : {}),
+              ...(draft?.municipality ? { municipality: draft.municipality } : {}),
+              ...(draft?.phone ? { phone: draft.phone.replace(/\D/g, '').slice(0, 15) } : {}),
               ...(draft?.address ? { address: draft.address } : {}),
               ...(draft?.birthDate ? { birthDate: draft.birthDate } : {}),
               ...(draft?.gender ? { gender: draft.gender } : {}),
@@ -590,6 +668,8 @@ function FamilyPlatformApp() {
           }
           localStorage.removeItem(PENDING_REG_STORAGE_KEY);
           sessionStorage.removeItem(PENDING_PHOTO_STORAGE_KEY);
+          sessionStorage.removeItem(PENDING_FATHER_PHOTO_KEY);
+          sessionStorage.removeItem(PENDING_MOTHER_PHOTO_KEY);
         }
       } catch (error) {
         const fallback = readCachedUserAccount(user.uid);
@@ -630,20 +710,21 @@ function FamilyPlatformApp() {
     return unsub;
   }, [authReady, firebaseUser]);
 
-  const activeUid = userAccount?.status === 'active' ? userAccount.uid : null;
-  const activeRole = userAccount?.role;
+  const effectiveAccount = userAccount || offlineAccount;
+  const activeUid = effectiveAccount?.status === 'active' ? effectiveAccount.uid : null;
+  const activeRole = effectiveAccount?.role;
   const isElderOrAdmin = activeRole === 'super_admin' || activeRole === 'elder';
   const isCoreFamilyMember = Boolean(
-    userAccount &&
-      (userAccount.role === 'super_admin' ||
-        userAccount.role === 'elder' ||
-        (userAccount.profileCategory !== 'amigo' &&
-          userAccount.profileCategory !== 'convidado'))
+    effectiveAccount &&
+      (effectiveAccount.role === 'super_admin' ||
+        effectiveAccount.role === 'elder' ||
+        (effectiveAccount.profileCategory !== 'amigo' &&
+          effectiveAccount.profileCategory !== 'convidado'))
   );
 
   // 3. Online Presence Synchronization for Chat & Active Directory
   useEffect(() => {
-    if (!authReady || !activeUid || !userAccount) return;
+    if (!authReady || !activeUid || !userAccount || !firebaseUser) return;
 
     const dirRef = doc(db, 'memberDirectory', activeUid);
     const setPresence = (online: boolean) => {
@@ -704,7 +785,10 @@ function FamilyPlatformApp() {
 
   // 4. Internal Real-time Firestore Subscriptions (Strictly gated on role/category)
   useEffect(() => {
-    if (!authReady || !activeUid) return;
+    if (!authReady || !activeUid || !firebaseUser) return;
+
+    directoryHydratedRef.current = false;
+    convHydratedRef.current = false;
 
     const qDirectory = query(
       collection(db, 'memberDirectory'),
@@ -715,10 +799,97 @@ function FamilyPlatformApp() {
       qDirectory,
       (snap) => {
         const list = snap.docs.map((d) => d.data() as MemberDirectoryEntry);
+        directoryRef.current = list;
+        const nextOnlineSet = new Set(
+          list
+            .filter((entry) => entry.isOnline && entry.status === 'active')
+            .map((entry) => entry.uid)
+        );
+        if (directoryHydratedRef.current && !snap.metadata.fromCache) {
+          const newlyOnline = list.filter(
+            (entry) =>
+              entry.uid !== activeUid &&
+              entry.isOnline &&
+              entry.status === 'active' &&
+              !prevOnlineUidsRef.current.has(entry.uid)
+          );
+          if (newlyOnline.length > 0) {
+            const added: AppNotificationItem[] = newlyOnline.map((entry) => ({
+              id: `online_${entry.uid}_${Date.now()}`,
+              type: 'online',
+              title: `${entry.displayName} ficou online`,
+              body: `${entry.provinceOrCity || entry.village || 'Família Ne Nkanga'} · Disponível para conversar`,
+              timestamp: Date.now(),
+              read: false,
+              peerUid: entry.uid,
+            }));
+            setNotifications((prev) => [...added, ...prev].slice(0, 30));
+            playOnlineNotificationSound();
+          }
+        }
+        prevOnlineUidsRef.current = nextOnlineSet;
+        if (!snap.metadata.fromCache || list.length > 0) {
+          directoryHydratedRef.current = true;
+        }
         setDirectory(list);
         writeOfflineSnapshot('memberDirectory', list);
       },
       (err) => console.warn('memberDirectory snapshot warning:', err.message)
+    );
+
+    const qConversations = query(
+      collection(db, 'conversations'),
+      where('familyId', '==', FAMILY_ID),
+      where('participants', 'array-contains', activeUid),
+      limit(40)
+    );
+    const unsubConversations = onSnapshot(
+      qConversations,
+      (snap) => {
+        const nextTimestamps = new Map<string, number>();
+        const newAlerts: AppNotificationItem[] = [];
+
+        for (const docSnap of snap.docs) {
+          const conv = docSnap.data() as Omit<Conversation, 'id'>;
+          const updatedSec =
+            (conv.updatedAt as { seconds?: number } | undefined)?.seconds || 0;
+          nextTimestamps.set(docSnap.id, updatedSec);
+
+          if (
+            convHydratedRef.current &&
+            !snap.metadata.hasPendingWrites &&
+            conv.lastSenderUid !== activeUid
+          ) {
+            const prevSec = prevConvTimestampsRef.current.get(docSnap.id);
+            if (prevSec === undefined || updatedSec > prevSec) {
+              const senderPeer = directoryRef.current.find(
+                (d) => d.uid === conv.lastSenderUid
+              );
+              const senderName = senderPeer?.displayName || 'Familiar Ne Nkanga';
+              newAlerts.push({
+                id: `msg_${docSnap.id}_${updatedSec || Date.now()}`,
+                type: 'message',
+                title: `Nova mensagem de ${senderName}`,
+                body: conv.lastMessage || 'Nova mensagem recebida.',
+                timestamp: Date.now(),
+                read: false,
+                peerUid: conv.lastSenderUid,
+              });
+            }
+          }
+        }
+
+        prevConvTimestampsRef.current = nextTimestamps;
+        if (!snap.metadata.fromCache || snap.docs.length > 0) {
+          convHydratedRef.current = true;
+        }
+
+        if (newAlerts.length > 0) {
+          setNotifications((prev) => [...newAlerts, ...prev].slice(0, 30));
+          playMessageNotificationSound();
+        }
+      },
+      () => undefined
     );
 
     const qPosts = query(
@@ -782,6 +953,7 @@ function FamilyPlatformApp() {
     let unsubLoans: (() => void) | undefined;
     let unsubEnts: (() => void) | undefined;
     let unsubDocs: (() => void) | undefined;
+    let unsubStories: (() => void) | undefined;
     let unsubMemberDocs: (() => void) | undefined;
     let unsubKinships: (() => void) | undefined;
     let unsubFileReqs: (() => void) | undefined;
@@ -899,6 +1071,19 @@ function FamilyPlatformApp() {
         (err) => console.warn('documents snapshot warning:', err.message)
       );
 
+      unsubStories = onSnapshot(
+        query(collection(db, 'stories'), where('familyId', '==', FAMILY_ID), limit(150)),
+        (snap) => {
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<FamilyStory, 'id'>),
+          }));
+          setStories(list);
+          writeOfflineSnapshot('stories', list);
+        },
+        (err) => console.warn('stories snapshot warning:', err.message)
+      );
+
       const qFileReqs =
         activeRole === 'super_admin' || activeRole === 'elder'
           ? query(
@@ -916,24 +1101,27 @@ function FamilyPlatformApp() {
       unsubFileReqs = onSnapshot(
         qFileReqs,
         (snap) => {
-          setFileRequests(
-            snap.docs.map((d) => ({
-              id: d.id,
-              ...(d.data() as Omit<FileDownloadRequest, 'id'>),
-            }))
-          );
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<FileDownloadRequest, 'id'>),
+          }));
+          setFileRequests(list);
+          writeOfflineSnapshot('fileDownloadRequests', list);
         },
-        () => setFileRequests([])
+        () => undefined
       );
 
       unsubDeathReports = onSnapshot(
         query(collection(db, 'deathReports'), where('familyId', '==', FAMILY_ID), limit(80)),
         (snap) => {
-          setDeathReports(
-            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<DeathReport, 'id'>) }))
-          );
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<DeathReport, 'id'>),
+          }));
+          setDeathReports(list);
+          writeOfflineSnapshot('deathReports', list);
         },
-        () => setDeathReports([])
+        () => undefined
       );
 
       unsubKinships = onSnapshot(
@@ -956,6 +1144,7 @@ function FamilyPlatformApp() {
       setExpenses([]);
       setEnterprises([]);
       setDocuments([]);
+      setStories([]);
       setFileRequests([]);
       setDeathReports([]);
       setKinshipAssertions([]);
@@ -969,11 +1158,14 @@ function FamilyPlatformApp() {
           limit(50)
         ),
         (snap) => {
-          setLoans(
-            snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyLoan, 'id'>) }))
-          );
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<FamilyLoan, 'id'>),
+          }));
+          setLoans(list);
+          writeOfflineSnapshot('loans', list);
         },
-        () => setLoans([])
+        () => undefined
       );
     }
 
@@ -993,14 +1185,14 @@ function FamilyPlatformApp() {
     const unsubPasswordReqs = onSnapshot(
       qPasswordReqs,
       (snap) => {
-        setPasswordRequests(
-          snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<PasswordSupportRequest, 'id'>),
-          }))
-        );
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PasswordSupportRequest, 'id'>),
+        }));
+        setPasswordRequests(list);
+        writeOfflineSnapshot('passwordSupportRequests', list);
       },
-      () => setPasswordRequests([])
+      () => undefined
     );
 
     let unsubPending: (() => void) | undefined;
@@ -1021,6 +1213,7 @@ function FamilyPlatformApp() {
 
     return () => {
       unsubDirectory();
+      unsubConversations();
       unsubPosts();
       unsubEvents();
       unsubComms();
@@ -1030,6 +1223,7 @@ function FamilyPlatformApp() {
       if (unsubLoans) unsubLoans();
       if (unsubEnts) unsubEnts();
       if (unsubDocs) unsubDocs();
+      if (unsubStories) unsubStories();
       if (unsubMemberDocs) unsubMemberDocs();
       if (unsubKinships) unsubKinships();
       if (unsubFileReqs) unsubFileReqs();
@@ -1037,7 +1231,7 @@ function FamilyPlatformApp() {
       unsubPasswordReqs();
       if (unsubPending) unsubPending();
     };
-  }, [authReady, activeUid, activeRole, isCoreFamilyMember]);
+  }, [authReady, activeUid, activeRole, isCoreFamilyMember, firebaseUser]);
 
   // 4b. Automatically ensure General Admin & active core family members exist in `members` with their lineage & generation
   useEffect(() => {
@@ -1103,7 +1297,9 @@ function FamilyPlatformApp() {
   };
 
   const handleBackToPublicHome = async () => {
-    if (activeUid) {
+    clearOfflineSession();
+    setOfflineAccount(null);
+    if (activeUid && firebaseUser) {
       await setDoc(
         doc(db, 'memberDirectory', activeUid),
         {
@@ -1113,7 +1309,7 @@ function FamilyPlatformApp() {
         { merge: true }
       ).catch(() => undefined);
     }
-    await signOut(auth);
+    await signOut(auth).catch(() => undefined);
     setShowAuthScreen(false);
   };
 
@@ -1126,12 +1322,13 @@ function FamilyPlatformApp() {
             A iniciar plataforma Família Ne Nkanga...
           </p>
         </div>
+        <OfflineIndicator />
       </div>
     );
   }
 
   // Logged-out experience: ALWAYS start on PublicHomePage; AuthScreen only opens on button click
-  if (!firebaseUser) {
+  if (!firebaseUser && !offlineAccount) {
     if (showAuthScreen) {
       return (
         <>
@@ -1139,6 +1336,11 @@ function FamilyPlatformApp() {
             initialMode={authMode}
             logoImageUrl={settings.logoImageUrl}
             onBackToHome={() => setShowAuthScreen(false)}
+            onOfflineLoginSuccess={(account) => {
+              saveOfflineSession(account);
+              setOfflineAccount(account);
+              setShowAuthScreen(false);
+            }}
           />
           <OfflineIndicator />
         </>
@@ -1160,7 +1362,7 @@ function FamilyPlatformApp() {
     );
   }
 
-  if (!firebaseUser.emailVerified) {
+  if (firebaseUser && !firebaseUser.emailVerified) {
     return (
       <>
         <AuthScreen
@@ -1196,7 +1398,9 @@ function FamilyPlatformApp() {
     );
   }
 
-  if (!userAccount) {
+  const activeAccount = userAccount || offlineAccount;
+
+  if (!activeAccount) {
     return (
       <div className="min-h-screen bg-[#F2F6FC] flex items-center justify-center p-6">
         <div className="max-w-md w-full bg-white border border-[#DCE6F5] rounded-2xl p-6 text-center space-y-4 shadow-sm">
@@ -1227,16 +1431,16 @@ function FamilyPlatformApp() {
     );
   }
 
-  if (userAccount.status === 'pending') {
+  if (activeAccount.status === 'pending') {
     return (
       <div className="min-h-screen bg-gradient-to-br from-[#DCEEFF] via-[#F2F6FC] to-white flex items-center justify-center p-6">
         <div className="max-w-lg w-full bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center space-y-5 shadow-sm">
           <div className="relative w-20 h-20 mx-auto">
             <div className="w-20 h-20 rounded-full bg-[#FFF8E6] border-2 border-[#F4B400] text-[#0A2E6E] flex items-center justify-center overflow-hidden">
-              {userAccount.photoUrl ? (
+              {activeAccount.photoUrl ? (
                 <FamilyImage
-                  src={userAccount.photoUrl}
-                  alt={userAccount.displayName}
+                  src={activeAccount.photoUrl}
+                  alt={activeAccount.displayName}
                   referrerPolicy="no-referrer"
                   className="w-full h-full object-cover"
                 />
@@ -1270,25 +1474,25 @@ function FamilyPlatformApp() {
           <div className="space-y-2">
             <span
               className={`inline-block px-3 py-1 rounded-md text-xs font-bold ${getLineageBadgeClasses(
-                userAccount.lineageType
+                activeAccount.lineageType
               )}`}
             >
               Perfil Reconhecido:{' '}
-              {getLineageShortLabel(userAccount.lineageType, userAccount.profileCategory)}
+              {getLineageShortLabel(activeAccount.lineageType, activeAccount.profileCategory)}
             </span>
             <h2 className="text-xl font-extrabold text-[#0A2E6E]">
               Cadastro Aguardando Aprovação Familiar
             </h2>
             <p className="text-sm text-slate-600 leading-relaxed">
-              Olá <strong>{userAccount.displayName}</strong>
-              {userAccount.username ? ` (@${userAccount.username})` : ''}. O seu pedido de entrada na plataforma{' '}
+              Olá <strong>{activeAccount.displayName}</strong>
+              {activeAccount.username ? ` (@${activeAccount.username})` : ''}. O seu pedido de entrada na plataforma{' '}
               <strong>Família {settings.familyName}</strong> foi registado com sucesso e aguarda validação do{' '}
               <strong>Administrador do Sistema</strong> ou dos{' '}
               <strong>Mais Velhos da Família</strong>.
             </p>
             <p className="text-xs text-slate-500">
-              {userAccount.provinceOrCity || userAccount.village},{' '}
-              {userAccount.country || 'Angola'} · Esta verificação protege os membros e os documentos oficiais da família.
+              {activeAccount.provinceOrCity || activeAccount.village},{' '}
+              {activeAccount.country || 'Angola'} · Esta verificação protege os membros e os documentos oficiais da família.
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
@@ -1310,11 +1514,12 @@ function FamilyPlatformApp() {
             </button>
           </div>
         </div>
+        <OfflineIndicator />
       </div>
     );
   }
 
-  if (userAccount.status === 'rejected' || userAccount.status === 'suspended') {
+  if (activeAccount.status === 'rejected' || activeAccount.status === 'suspended') {
     return (
       <div className="min-h-screen bg-[#F2F6FC] flex items-center justify-center p-6">
         <div className="max-w-md w-full bg-white border border-[#DCE6F5] rounded-2xl p-7 text-center space-y-4">
@@ -1322,10 +1527,10 @@ function FamilyPlatformApp() {
             <ShieldAlert className="w-7 h-7" />
           </div>
           <h2 className="text-lg font-bold text-slate-900">
-            {userAccount.status === 'rejected' ? 'Cadastro Não Aprovado' : 'Acesso Suspenso'}
+            {activeAccount.status === 'rejected' ? 'Cadastro Não Aprovado' : 'Acesso Suspenso'}
           </h2>
           <p className="text-sm text-slate-600 leading-relaxed">
-            {userAccount.status === 'rejected'
+            {activeAccount.status === 'rejected'
               ? 'O seu pedido de adesão não foi aprovado pela administração ou pelos Mais Velhos da Família Ne Nkanga.'
               : 'A sua conta foi temporariamente suspensa pela administração da Família Ne Nkanga.'}
           </p>
@@ -1337,19 +1542,20 @@ function FamilyPlatformApp() {
             Voltar à Página Principal
           </button>
         </div>
+        <OfflineIndicator />
       </div>
     );
   }
 
   const isPrivilegedManager =
-    userAccount.role === 'super_admin' ||
-    userAccount.role === 'elder' ||
-    userAccount.role === 'secretary';
+    activeAccount.role === 'super_admin' ||
+    activeAccount.role === 'elder' ||
+    activeAccount.role === 'secretary';
 
   const nowMs = Date.now();
   const activeApprovedFileReq = fileRequests.find(
     (r) =>
-      r.requesterUid === userAccount.uid &&
+      r.requesterUid === activeAccount.uid &&
       r.status === 'approved' &&
       (!r.expiresAtMs || r.expiresAtMs > nowMs)
   );
@@ -1400,10 +1606,10 @@ function FamilyPlatformApp() {
               className="flex items-center gap-2.5 min-w-0 text-left group"
             >
               <div className="w-9 h-9 rounded-full bg-[#DCEEFF] text-[#0A2E6E] flex items-center justify-center overflow-hidden shrink-0 border border-[#DCE6F5] group-hover:border-[#155EEF] transition-colors">
-                {userAccount.photoUrl ? (
+                {activeAccount.photoUrl ? (
                   <FamilyImage
-                    src={userAccount.photoUrl}
-                    alt={userAccount.displayName}
+                    src={activeAccount.photoUrl}
+                    alt={activeAccount.displayName}
                     referrerPolicy="no-referrer"
                     className="w-full h-full object-cover"
                   />
@@ -1412,7 +1618,7 @@ function FamilyPlatformApp() {
                 )}
               </div>
               <span className="text-sm font-bold text-[#0A2E6E] truncate max-w-[160px] xl:max-w-[220px] group-hover:text-[#155EEF] transition-colors">
-                Bem-vindo, {userAccount.displayName}!
+                Bem-vindo, {activeAccount.displayName}!
               </span>
             </button>
           </div>
@@ -1423,6 +1629,7 @@ function FamilyPlatformApp() {
               directory={directory}
               posts={posts}
               events={events}
+              stories={stories}
               documents={documents}
               memberDocuments={memberDocuments}
               kinshipAssertions={kinshipAssertions}
@@ -1432,50 +1639,55 @@ function FamilyPlatformApp() {
             />
           </div>
 
-          <div className="order-2 md:order-3 flex items-center gap-2.5 shrink-0">
+          <div className="order-2 md:order-3 flex items-center gap-2 shrink-0">
             <span
               className={`hidden xl:inline-block px-2 py-0.5 rounded text-[11px] font-bold ${getLineageBadgeClasses(
-                userAccount.lineageType
+                activeAccount.lineageType
               )}`}
             >
               {getLineageShortLabel(
-                userAccount.lineageType,
-                userAccount.profileCategory
+                activeAccount.lineageType,
+                activeAccount.profileCategory
               )}
             </span>
 
             <span className="hidden xl:inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 whitespace-nowrap">
               <ShieldCheck className="w-3.5 h-3.5 text-[#155EEF]" />
-              {HEADER_ROLE_LABELS[userAccount.role]}
+              {HEADER_ROLE_LABELS[activeAccount.role]}
             </span>
 
-            {isCoreFamilyMember && (
-              <button
-                type="button"
-                onClick={() => {
-                  if (canDownloadProtectedFiles) {
-                    void generateMembersPDF(members, 'Todos os Membros', settings);
-                  } else {
-                    setActiveSection('documentos');
-                  }
-                }}
-                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
-                  canDownloadProtectedFiles
-                    ? 'bg-[#155EEF] text-white hover:bg-[#0A2E6E]'
-                    : 'bg-slate-100 text-[#0A2E6E] border border-[#DCE6F5] hover:bg-blue-50'
-                }`}
-              >
-                {canDownloadProtectedFiles ? (
-                  <Download className="w-3.5 h-3.5 text-[#F4B400]" />
-                ) : (
-                  <Lock className="w-3.5 h-3.5 text-[#F4B400]" />
-                )}
-                <span className="hidden sm:inline">
-                  {canDownloadProtectedFiles ? 'Baixar Lista PDF' : 'Pedir Ficheiro PDF'}
-                </span>
-                <span className="sm:hidden">PDF</span>
-              </button>
-            )}
+            <SyncHeaderControl />
+
+            <NotificationsBell
+              notifications={notifications}
+              onMarkAllRead={() =>
+                setNotifications((prev) => prev.map((n) => ({ ...n, read: true })))
+              }
+              onClearAll={() => setNotifications([])}
+              onSelectNotification={(item) => {
+                setNotifications((prev) =>
+                  prev.map((n) => (n.id === item.id ? { ...n, read: true } : n))
+                );
+                if (item.peerUid) {
+                  setJumpChatPeerUid(item.peerUid);
+                }
+                setActiveSection('redesocial');
+              }}
+            />
+
+            <button
+              type="button"
+              onClick={() => setActiveSection('inicio')}
+              title="Voltar ao menu Início"
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                activeSection === 'inicio'
+                  ? 'bg-[#0A2E6E] text-white'
+                  : 'bg-[#155EEF] text-white hover:bg-[#0A2E6E]'
+              }`}
+            >
+              <Home className="w-3.5 h-3.5 text-[#F4B400]" />
+              <span className="hidden sm:inline">Início</span>
+            </button>
           </div>
         </header>
 
@@ -1491,7 +1703,7 @@ function FamilyPlatformApp() {
               events={events}
               posts={posts}
               directory={directory}
-              currentUser={userAccount}
+              currentUser={activeAccount}
               canEditSettings={isPrivilegedManager}
               isCoreFamilyMember={isCoreFamilyMember}
               pendingApprovalsCount={pendingApprovalsCount}
@@ -1510,7 +1722,7 @@ function FamilyPlatformApp() {
 
           {activeSection === 'perfil' && (
             <ProfileModule
-              currentUser={userAccount}
+              currentUser={activeAccount}
               settings={settings}
               members={members}
               directory={directory}
@@ -1518,7 +1730,12 @@ function FamilyPlatformApp() {
               passwordRequests={passwordRequests}
               onProfileUpdated={(updated) => {
                 cacheUserAccount(updated);
-                setUserAccount(updated);
+                if (userAccount) {
+                  setUserAccount(updated);
+                } else {
+                  saveOfflineSession(updated);
+                  setOfflineAccount(updated);
+                }
               }}
             />
           )}
@@ -1538,13 +1755,14 @@ function FamilyPlatformApp() {
                 directory={directory}
                 posts={posts}
                 events={events}
+                stories={stories}
                 deathReports={deathReports}
                 memberDocuments={memberDocuments}
                 kinshipAssertions={kinshipAssertions}
                 settings={settings}
-                currentUid={userAccount.uid}
-                currentUser={userAccount}
-                userRole={userAccount.role}
+                currentUid={activeAccount.uid}
+                currentUser={activeAccount}
+                userRole={activeAccount.role}
                 canDownloadProtectedFiles={canDownloadProtectedFiles}
                 onRequestFileAccess={() => setActiveSection('documentos')}
                 externalIdentifiedMemberId={jumpMemberId}
@@ -1564,11 +1782,13 @@ function FamilyPlatformApp() {
 
           {activeSection === 'redesocial' && (
             <SocialNetworkModule
-              currentUser={userAccount}
+              currentUser={activeAccount}
               directory={directory}
               members={members}
               focusPostId={jumpPostId}
+              focusChatPeerUid={jumpChatPeerUid}
               onClearFocusPost={() => setJumpPostId(null)}
+              onClearFocusChatPeer={() => setJumpChatPeerUid(null)}
               onOpenMemberProfile={(memberId) => {
                 setJumpMemberId(memberId);
                 setActiveSection('membros');
@@ -1586,9 +1806,9 @@ function FamilyPlatformApp() {
               events={events}
               enterprises={enterprises}
               settings={settings}
-              currentUid={userAccount.uid}
-              currentUserName={userAccount.displayName}
-              userRole={userAccount.role}
+              currentUid={activeAccount.uid}
+              currentUserName={activeAccount.displayName}
+              userRole={activeAccount.role}
               canDownloadProtectedFiles={canDownloadProtectedFiles}
               isCoreFamilyMember={isCoreFamilyMember}
               onRequestFileAccess={() => setActiveSection('documentos')}
@@ -1599,21 +1819,34 @@ function FamilyPlatformApp() {
             <EventsHistoryModule
               events={events}
               documents={documents}
+              stories={stories}
               members={members}
               directory={directory}
               contributions={contributions}
               expenses={expenses}
               memberDocuments={memberDocuments}
               kinshipAssertions={kinshipAssertions}
-              authorName={userAccount.displayName}
+              authorName={activeAccount.displayName}
               settings={settings}
-              currentUid={userAccount.uid}
-              userRole={userAccount.role}
+              currentUid={activeAccount.uid}
+              userRole={activeAccount.role}
               canDownloadProtectedFiles={canDownloadProtectedFiles}
               isCoreFamilyMember={isCoreFamilyMember}
               onRequestFileAccess={() => setActiveSection('documentos')}
               openPlanMode={openPlanEventRequested}
               onClearOpenPlanMode={() => setOpenPlanEventRequested(false)}
+            />
+          )}
+
+          {activeSection === 'historias' && (
+            <StoriesModule
+              stories={stories}
+              members={members}
+              settings={settings}
+              currentUid={activeAccount.uid}
+              authorName={activeAccount.displayName}
+              userRole={activeAccount.role}
+              isCoreFamilyMember={isCoreFamilyMember}
             />
           )}
 
@@ -1625,12 +1858,13 @@ function FamilyPlatformApp() {
               loans={loans}
               enterprises={enterprises}
               events={events}
+              stories={stories}
               documents={documents}
               memberDocuments={memberDocuments}
               kinshipAssertions={kinshipAssertions}
               posts={posts}
               settings={settings}
-              currentUser={userAccount}
+              currentUser={activeAccount}
               canDownloadProtectedFiles={canDownloadProtectedFiles}
               isCoreFamilyMember={isCoreFamilyMember}
               fileRequests={fileRequests}
@@ -1641,16 +1875,16 @@ function FamilyPlatformApp() {
           {activeSection === 'comunicacoes' && (
             <CommunicationsModule
               communications={communications}
-              currentUid={userAccount.uid}
-              authorName={userAccount.displayName}
-              userRole={userAccount.role}
+              currentUid={activeAccount.uid}
+              authorName={activeAccount.displayName}
+              userRole={activeAccount.role}
             />
           )}
 
           {activeSection === 'definicoes' && (
             <SettingsAdminModule
               settings={settings}
-              currentUserAccount={userAccount}
+              currentUserAccount={activeAccount}
               fileRequests={fileRequests}
               members={members}
               passwordRequests={passwordRequests}
