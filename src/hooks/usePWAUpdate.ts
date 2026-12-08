@@ -41,6 +41,8 @@ async function checkRemoteVersionJson(): Promise<void> {
       headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' },
     });
     if (!res.ok) return;
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) return;
     const data = (await res.json()) as { version?: string };
     if (data?.version && data.version !== LOCAL_VERSION) {
       emitState({

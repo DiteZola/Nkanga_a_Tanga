@@ -1819,6 +1819,7 @@ function FamilyPlatformApp() {
             <EventsHistoryModule
               events={events}
               documents={documents}
+              posts={posts}
               stories={stories}
               members={members}
               directory={directory}

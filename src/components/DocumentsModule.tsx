@@ -36,6 +36,7 @@ import {
   generateOfficialElderDossierPDF,
   generateTreasuryPDF,
 } from '../lib/pdfGenerator';
+import { MentionTextarea } from './MentionTextarea';
 import {
   Contribution,
   DocumentCategory,
@@ -427,7 +428,7 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
     return true;
   });
 
-  const bioMembers = members
+  const bioMembers = [...members]
     .filter(
       (m) =>
         Boolean(m.biography?.trim()) ||
@@ -442,7 +443,16 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
         normalizeText(m.biography || '').includes(q) ||
         normalizeText(m.autobiography || '').includes(q)
       );
-    });
+    })
+    .sort(
+      (a, b) =>
+        a.generation - b.generation ||
+        (a.birthDate || '9999-99-99').localeCompare(b.birthDate || '9999-99-99')
+    );
+
+  const sortedDocuments = [...documents].sort((a, b) =>
+    (a.issueDate || '9999-99-99').localeCompare(b.issueDate || '9999-99-99')
+  );
 
   const renderMemberDocUploadPanel = () => (
     <form
@@ -605,12 +615,13 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
         <label className="block text-xs font-semibold text-slate-700 mb-1">
           Descrição / Notas Biográficas (Opcional)
         </label>
-        <textarea
+        <MentionTextarea
           rows={2}
           value={mDocSummary}
-          onChange={(e) => setMDocSummary(e.target.value)}
+          onValueChange={setMDocSummary}
+          members={members}
           maxLength={FIELD_LIMITS.summary}
-          placeholder="Contexto histórico, data exata ou observações..."
+          placeholder="Contexto histórico, data exata ou @nome de membros mencionados..."
           className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
         />
       </div>
@@ -1042,7 +1053,7 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
             Documento Oficial Consolidado da Família Ne Nkanga
           </h2>
           <p className="text-xs sm:text-sm text-blue-100 leading-relaxed">
-            Reúne os registos, eventos, publicações e atas aprovados pelos Mais Velhos da Família e pelo Administrador do sistema.
+            Formato histórico idêntico ao Dossiê Histórico: eventos ordenados do mais antigo para o mais novo com títulos, descrições, comentários e fotografias, histórias, atas e galeria oficial.
           </p>
         </div>
         <button
@@ -1167,7 +1178,7 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
               3. Dossiê Histórico, Eventos & Atas
             </h3>
             <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-              Linha do tempo histórica desde a fundação na Aldeia Tanga e eventos recentes.
+              Idêntico ao Dossiê Oficial: cronologia do mais antigo para o mais novo com eventos (títulos, descrições, comentários e fotos), histórias e atas.
             </p>
           </div>
           <div>
@@ -1177,6 +1188,7 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
                 guardedDownload(() =>
                   generateHistoryEventsPDF(events, documents, settings, {
                     members,
+                    posts,
                     stories,
                     memberDocuments,
                     kinshipAssertions,
@@ -1211,7 +1223,13 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
               aria-label="Escolher membro para ficha PDF"
               className="flex-1 min-w-[180px] px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
             >
-              {members.map((m) => (
+              {[...members]
+                .sort(
+                  (a, b) =>
+                    a.generation - b.generation ||
+                    (a.birthDate || '9999-99-99').localeCompare(b.birthDate || '9999-99-99')
+                )
+                .map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.memberCode} — {m.fullName}
                   {isOwnMemberRecord(m) ? ' (Minha História — Livre)' : ''}
@@ -1321,11 +1339,13 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
             <label className="block text-xs font-semibold text-slate-700 mb-1">
               Resumo / Conteúdo *
             </label>
-            <textarea
+            <MentionTextarea
               rows={3}
               value={summary}
-              onChange={(e) => setSummary(e.target.value)}
+              onValueChange={setSummary}
+              members={members}
               maxLength={1500}
+              placeholder="Resumo oficial da ata ou documento (use @nome para identificar membros)..."
               className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
               required
             />
@@ -1353,10 +1373,13 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
       <div className="bg-white border border-[#DCE6F5] rounded-2xl divide-y divide-slate-100">
         <div className="px-5 py-3.5 bg-[#F2F6FC] rounded-t-2xl border-b border-[#DCE6F5]">
           <h3 className="text-sm font-bold text-[#0A2E6E]">
-            Arquivo Documental da Família ({documents.length})
+            Arquivo Documental da Família ({sortedDocuments.length})
           </h3>
+          <p className="text-[11px] text-slate-500">
+            Ordenado cronologicamente do mais antigo para o mais novo.
+          </p>
         </div>
-        {documents.map((d) => (
+        {sortedDocuments.map((d) => (
           <div key={d.id} className="p-5 flex items-start justify-between gap-4">
             <div className="space-y-1">
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">

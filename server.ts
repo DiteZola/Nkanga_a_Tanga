@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import express, { NextFunction, Request, Response } from 'express';
 import multer from 'multer';
@@ -322,12 +323,22 @@ async function startServer() {
     });
   };
 
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
     if (fs.existsSync(docsDir) && fs.existsSync(path.resolve(docsDir, 'index.html'))) {
       mountDocsStaticRoutes(docsDir);
     }
+    if (!process.env.DISABLE_HMR) {
+      process.env.DISABLE_HMR = 'true';
+    }
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: { server: httpServer },
+        allowedHosts: true,
+      },
       appType: 'spa',
     });
     if (!fs.existsSync(docsDir) || !fs.existsSync(path.resolve(docsDir, 'index.html'))) {
@@ -354,7 +365,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Família Ne Nkanga server listening on port ${PORT}`);
   });
 }

@@ -29,6 +29,7 @@ import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { cloneFileListToMemory, uploadFamilyImage } from '../lib/mediaUpload';
 import { fastCommit } from '../lib/offlineSyncQueue';
 import { generateSingleStoryPDF } from '../lib/pdfGenerator';
+import { MentionTextarea, extractMentionedMembersFromText } from './MentionTextarea';
 import { PhotoGalleryGrid } from './PhotoGalleryGrid';
 import {
   FAMILY_ID,
@@ -265,7 +266,11 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
       const cleanLocation = sanitizeField(location, 140);
       const cleanVillage = sanitizeField(village, FIELD_LIMITS.originVillage);
       const cleanNarrator = sanitizeField(narrator, FIELD_LIMITS.fullName);
-      const relatedNames = relatedMemberIds
+      const textMentions = extractMentionedMembersFromText(cleanBody, members);
+      const mergedMemberIds = Array.from(
+        new Set([...relatedMemberIds, ...textMentions.mentionedMemberIds])
+      ).slice(0, 30);
+      const relatedNames = mergedMemberIds
         .map((id) => membersById.get(id)?.fullName || '')
         .filter(Boolean);
 
@@ -281,7 +286,7 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
           ...(cleanNarrator ? { narrator: cleanNarrator } : { narrator: '' }),
           body: cleanBody,
           photos: resolvedPhotos,
-          relatedMemberIds: relatedMemberIds.slice(0, 30),
+          relatedMemberIds: mergedMemberIds,
           relatedMemberNames: relatedNames.slice(0, 30),
           approvedForOfficialDoc: isElderOrAdmin
             ? approvedForOfficialDoc
@@ -308,7 +313,7 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
           ...(cleanNarrator ? { narrator: cleanNarrator } : {}),
           body: cleanBody,
           photos: resolvedPhotos,
-          relatedMemberIds: relatedMemberIds.slice(0, 30),
+          relatedMemberIds: mergedMemberIds,
           relatedMemberNames: relatedNames.slice(0, 30),
           approvedForOfficialDoc: isElderOrAdmin ? approvedForOfficialDoc : false,
           authorName: sanitizeField(authorName, 120),
@@ -608,12 +613,22 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 Narrativa Completa da História *
               </label>
-              <textarea
+              <MentionTextarea
                 rows={6}
                 value={body}
-                onChange={(e) => setBody(e.target.value)}
+                onValueChange={setBody}
+                members={members}
+                onMentionSelected={(cand) => {
+                  if (cand.memberId) {
+                    setRelatedMemberIds((prev) =>
+                      prev.includes(cand.memberId!) || prev.length >= 30
+                        ? prev
+                        : [...prev, cand.memberId!]
+                    );
+                  }
+                }}
                 maxLength={FIELD_LIMITS.storyBody}
-                placeholder="Descreva os acontecimentos, pessoas envolvidas, datas marcantes, ensinamentos e contexto histórico..."
+                placeholder="Descreva os acontecimentos, datas marcantes e escreva @nome para identificar membros da família..."
                 className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-lg leading-relaxed"
                 required
               />

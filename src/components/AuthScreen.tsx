@@ -34,7 +34,12 @@ import {
 } from 'lucide-react';
 import { defaultEmblemImg, defaultTangaVistaImg } from '../lib/defaultAssets';
 import { auth, googleProvider } from '../lib/firebase';
-import { classifyFromRegistrationLink, OriginLinkInput } from '../lib/lineage';
+import { readCachedFamilyNames } from '../lib/familyIntelligence';
+import {
+  classifyFromRegistrationLink,
+  inferLineageFromAncestry,
+  OriginLinkInput,
+} from '../lib/lineage';
 import { cloneFileToMemory } from '../lib/mediaUpload';
 import {
   isUsernameAvailable,
@@ -56,6 +61,7 @@ import {
   UserAccount,
 } from '../types/family';
 import { FamilyImage } from './FamilyImage';
+import { FamilyNameAutocomplete } from './FamilyNameAutocomplete';
 import { LocationCascadeSelect } from './LocationCascadeSelect';
 
 export interface PendingRegistrationPayload {
@@ -116,17 +122,17 @@ interface AuthScreenProps {
 const ORIGIN_OPTIONS: { value: OriginLinkInput; title: string; hint: string }[] = [
   {
     value: 'mother_nkanga',
-    title: 'A minha Mãe é da Família Ne Nkanga (Aldeia Tanga)',
+    title: 'A minha Mãe é da Família Nkanga – Aldeia Tanga',
     hint: 'Reconhecido como: Família Ne Nkanga (Linhagem Materna)',
   },
   {
     value: 'father_nkanga',
-    title: 'O meu Pai é da Família Ne Nkanga (Mãe de outra linhagem)',
+    title: 'O meu Pai é da Família Nkanga – Aldeia Tanga (mãe de outra família/aldeia)',
     hint: 'Reconhecido como: Filho(a) da Família (Ramo Paterno)',
   },
   {
     value: 'father_son_nkanga',
-    title: 'O meu Pai é Filho da Família Ne Nkanga',
+    title: 'O meu Pai ou Mãe é Filho(a) da Família Nkanga – Aldeia Tanga (Avós / Bisavós)',
     hint: 'Reconhecido como: Neto(a) / Gerações Seguintes',
   },
   {
@@ -136,13 +142,13 @@ const ORIGIN_OPTIONS: { value: OriginLinkInput; title: string; hint: string }[] 
   },
   {
     value: 'friend',
-    title: 'Sou Amigo(a) da Família',
-    hint: 'Reconhecido como: Perfil Amigo (Rede Social e Chat)',
+    title: 'Sou Amigo(a) da Família (sem linhagem Nkanga – Aldeia Tanga)',
+    hint: 'Reconhecido como: Perfil Amigo (Apenas ver, reagir e submeter para aprovação)',
   },
   {
     value: 'guest',
-    title: 'Sou Convidado(a)',
-    hint: 'Reconhecido como: Perfil Convidado (Acesso Comunitário Restrito)',
+    title: 'Sou Convidado(a) (sem linhagem Nkanga – Aldeia Tanga)',
+    hint: 'Reconhecido como: Perfil Convidado (Apenas ver, reagir e submeter para aprovação)',
   },
 ];
 
@@ -330,10 +336,31 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     };
   }, []);
 
-  const recognizedClassification = useMemo(
-    () => classifyFromRegistrationLink(originLink),
-    [originLink]
-  );
+  const familyNameSuggestions = useMemo(() => {
+    const cached = readCachedFamilyNames();
+    return Array.from(new Set(['Ne Nkanga', 'Nkanga', ...cached])).sort((a, b) =>
+      a.localeCompare(b)
+    );
+  }, []);
+
+  const recognizedClassification = useMemo(() => {
+    const base = classifyFromRegistrationLink(originLink);
+    return inferLineageFromAncestry({
+      motherFamilyName,
+      motherVillage,
+      fatherFamilyName,
+      fatherVillage,
+      grandparentOrAncestorInNkangaTanga: originLink === 'father_son_nkanga',
+      isSpouse: originLink === 'spouse_nkanga',
+      fallback: base.lineageType,
+    });
+  }, [
+    originLink,
+    motherFamilyName,
+    motherVillage,
+    fatherFamilyName,
+    fatherVillage,
+  ]);
 
   const persistPendingProfileDraft = (userEmail: string) => {
     const cleanUser = normalizeUsernameInput(username);
@@ -1009,12 +1036,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         </p>
                       </div>
 
-                      <datalist id="auth-family-suggestions">
-                        <option value="Ne Nkanga" />
-                        <option value="Nkanga" />
-                        <option value="Kanga" />
-                        <option value={familyName || 'Ne Nkanga'} />
-                      </datalist>
                       <datalist id="auth-village-suggestions">
                         <option value="Tanga" />
                         <option value="Mbanza Kongo" />
@@ -1027,19 +1048,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         <label className="block text-xs font-semibold text-slate-700 mb-1">
                           Nome da Sua Família *
                         </label>
-                        <div className="relative">
-                          <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                          <input
-                            type="text"
-                            list="auth-family-suggestions"
-                            value={familyName}
-                            onChange={(e) => setFamilyName(e.target.value)}
-                            placeholder="Ex: Ne Nkanga"
-                            maxLength={80}
-                            className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg"
-                            required
-                          />
-                        </div>
+                        <FamilyNameAutocomplete
+                          value={familyName}
+                          onChange={setFamilyName}
+                          suggestions={familyNameSuggestions}
+                          placeholder="Ex: Ne Nkanga"
+                          maxLength={80}
+                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                          required
+                        />
                       </div>
 
                       <div>
@@ -1094,11 +1111,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                               maxLength={140}
                               className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
                             />
-                            <input
-                              type="text"
-                              list="auth-family-suggestions"
+                            <FamilyNameAutocomplete
                               value={fatherFamilyName}
-                              onChange={(e) => setFatherFamilyName(e.target.value)}
+                              onChange={setFatherFamilyName}
+                              suggestions={familyNameSuggestions}
                               placeholder="Família do pai"
                               maxLength={80}
                               className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
@@ -1163,11 +1179,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                               maxLength={140}
                               className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
                             />
-                            <input
-                              type="text"
-                              list="auth-family-suggestions"
+                            <FamilyNameAutocomplete
                               value={motherFamilyName}
-                              onChange={(e) => setMotherFamilyName(e.target.value)}
+                              onChange={setMotherFamilyName}
+                              suggestions={familyNameSuggestions}
                               placeholder="Família da mãe"
                               maxLength={80}
                               className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"

@@ -55,13 +55,15 @@ import {
 } from '../lib/familyIntelligence';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { saveOfflineAuthCredential } from '../lib/offlineAuth';
+import { MentionTextarea } from './MentionTextarea';
 import {
   getInverseKinshipLabel,
   getKinshipRelationsForMember,
   getLineageBadgeClasses,
   getLineageShortLabel,
   getMemberSpouseIds,
-  inferLineageFromParents,
+  inferLineageFromAncestry,
+  isNkangaTangaOrigin,
 } from '../lib/lineage';
 import { ensureLinkedFamilyMemberForUser } from '../lib/memberProvisioning';
 import { cloneFileToMemory, uploadFamilyImage } from '../lib/mediaUpload';
@@ -72,6 +74,7 @@ import {
   normalizeUsernameInput,
 } from '../lib/usernameIndex';
 import { FamilyImage } from './FamilyImage';
+import { FamilyNameAutocomplete } from './FamilyNameAutocomplete';
 import { LocationCascadeSelect } from './LocationCascadeSelect';
 import {
   CustomFieldType,
@@ -872,18 +875,36 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
           if (relType === 'Cônjuge') {
             targetLineage = 'conjuge';
           } else if (relType === 'Filho(a)' && myMemberObj) {
-            targetLineage = inferLineageFromParents({
+            targetLineage = inferLineageFromAncestry({
+              mother: myMemberObj.gender === 'F' ? myMemberObj : undefined,
+              father: myMemberObj.gender === 'M' ? myMemberObj : undefined,
               fatherLineage: myMemberObj.gender === 'M' ? myMemberObj.lineageType : undefined,
               motherLineage: myMemberObj.gender === 'F' ? myMemberObj.lineageType : undefined,
-              hasFatherInFamily: myMemberObj.gender === 'M',
-              hasMotherInFamily: myMemberObj.gender === 'F',
+              motherFamilyName:
+                myMemberObj.gender === 'F'
+                  ? currentUser.familyName || settings.familyName
+                  : cleanRelMotherFamily,
+              motherVillage:
+                myMemberObj.gender === 'F'
+                  ? currentUser.village || 'Tanga'
+                  : cleanRelMotherVillage,
+              fatherFamilyName:
+                myMemberObj.gender === 'M'
+                  ? currentUser.familyName || settings.familyName
+                  : cleanRelFatherFamily,
+              fatherVillage:
+                myMemberObj.gender === 'M'
+                  ? currentUser.village || 'Tanga'
+                  : cleanRelFatherVillage,
+              allMembers: members,
               fallback: myMemberObj.lineageType || 'familia_materna',
             }).lineageType;
           } else if (relType === 'Irmão / Irmã' && myMemberObj) {
             targetLineage = myMemberObj.lineageType || 'familia_materna';
           } else if (relType === 'Pai' || relType === 'Mãe') {
-            const hasNkanga = normalizeText(cleanRelFamily).includes('nkanga');
-            targetLineage = hasNkanga ? 'familia_materna' : 'conjuge';
+            targetLineage = isNkangaTangaOrigin(cleanRelFamily, cleanRelVillage)
+              ? 'familia_materna'
+              : 'conjuge';
           }
 
           const now = serverTimestamp();
@@ -1496,13 +1517,12 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 Nome da Família *
               </label>
-              <input
-                type="text"
-                list="profile-family-suggestions"
+              <FamilyNameAutocomplete
                 value={familyName}
-                onChange={(e) => setFamilyName(e.target.value)}
+                onChange={setFamilyName}
+                suggestions={familySuggestions}
                 maxLength={FIELD_LIMITS.familyName}
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#155EEF]/30"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#155EEF]/30"
                 required
               />
             </div>
@@ -1649,11 +1669,10 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Nome da Família do Pai
                 </label>
-                <input
-                  type="text"
-                  list="profile-family-suggestions"
+                <FamilyNameAutocomplete
                   value={fatherFamilyName}
-                  onChange={(e) => setFatherFamilyName(e.target.value)}
+                  onChange={setFatherFamilyName}
+                  suggestions={familySuggestions}
                   placeholder="Ex: Ne Nkanga"
                   maxLength={FIELD_LIMITS.familyName}
                   className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
@@ -1780,11 +1799,10 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Nome da Família da Mãe
                 </label>
-                <input
-                  type="text"
-                  list="profile-family-suggestions"
+                <FamilyNameAutocomplete
                   value={motherFamilyName}
-                  onChange={(e) => setMotherFamilyName(e.target.value)}
+                  onChange={setMotherFamilyName}
+                  suggestions={familySuggestions}
                   placeholder="Ex: Ne Nkanga"
                   maxLength={FIELD_LIMITS.familyName}
                   className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
@@ -1929,12 +1947,14 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Biografia Familiar (Nota Biográfica)
                 </label>
-                <textarea
+                <MentionTextarea
                   rows={3}
                   value={biography}
-                  onChange={(e) => setBiography(e.target.value)}
+                  onValueChange={setBiography}
+                  members={members}
+                  directory={directory}
                   maxLength={FIELD_LIMITS.biography}
-                  placeholder="Resumo biográfico, função na família, feitos e legado reconhecido..."
+                  placeholder="Resumo biográfico, função na família, feitos e @nome de familiares..."
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                 />
               </div>
@@ -1943,12 +1963,14 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Minha Autobiografia (História de Vida)
                 </label>
-                <textarea
+                <MentionTextarea
                   rows={4}
                   value={autobiography}
-                  onChange={(e) => setAutobiography(e.target.value)}
+                  onValueChange={setAutobiography}
+                  members={members}
+                  directory={directory}
                   maxLength={FIELD_LIMITS.autobiography}
-                  placeholder="Escreva na primeira pessoa a sua trajetória, infância, memórias familiares e mensagem às gerações..."
+                  placeholder="Escreva na primeira pessoa a sua trajetória e use @nome para citar familiares..."
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                 />
               </div>
@@ -2259,11 +2281,10 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Família do Familiar
                 </label>
-                <input
-                  type="text"
-                  list="profile-family-suggestions"
+                <FamilyNameAutocomplete
                   value={relFamilyName}
-                  onChange={(e) => setRelFamilyName(e.target.value)}
+                  onChange={setRelFamilyName}
+                  suggestions={familySuggestions}
                   maxLength={FIELD_LIMITS.familyName}
                   className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
                 />

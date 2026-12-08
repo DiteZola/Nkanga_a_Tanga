@@ -55,6 +55,7 @@ import {
   sanitizeField,
 } from '../lib/antiDuplication';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { MentionTextarea } from './MentionTextarea';
 import {
   getInverseKinshipLabel,
   getKinshipRelationsForMember,
@@ -62,11 +63,12 @@ import {
   getLineageShortLabel,
   getMemberSpouseIds,
   getMemberSpouses,
-  inferLineageFromParents,
+  inferLineageFromAncestry,
   KINSHIP_DEGREE_PRESETS,
   LINEAGE_DEFINITIONS,
 } from '../lib/lineage';
 import { FamilyImage } from './FamilyImage';
+import { FamilyNameAutocomplete } from './FamilyNameAutocomplete';
 import { LocationCascadeSelect } from './LocationCascadeSelect';
 import { openOrDownloadFamilyMedia } from '../lib/mediaResolver';
 import { cloneFileToMemory, uploadFamilyImage } from '../lib/mediaUpload';
@@ -498,21 +500,33 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     [motherId, motherNameInput, members, membersById]
   );
 
-  // Automatic Lineage Classification based on selected/matched Mother/Father or manual link
+  // Automatic Lineage Classification based on Mother/Father/Grandparents/Great-Grandparents or manual link
   const recognizedLineage = useMemo(() => {
-    const selectedFather = matchedFatherByName;
-    const selectedMother = matchedMotherByName;
-    if (selectedFather || selectedMother) {
-      return inferLineageFromParents({
-        motherLineage: selectedMother?.lineageType,
-        fatherLineage: selectedFather?.lineageType,
-        hasMotherInFamily: Boolean(selectedMother),
-        hasFatherInFamily: Boolean(selectedFather),
-        fallback: manualLineageType,
-      });
-    }
-    return LINEAGE_DEFINITIONS[manualLineageType];
-  }, [matchedFatherByName, matchedMotherByName, manualLineageType]);
+    return inferLineageFromAncestry({
+      mother: matchedMotherByName,
+      father: matchedFatherByName,
+      motherLineage: matchedMotherByName?.lineageType,
+      fatherLineage: matchedFatherByName?.lineageType,
+      motherFamilyName,
+      motherVillage,
+      fatherFamilyName,
+      fatherVillage,
+      hasMotherInFamily: Boolean(matchedMotherByName),
+      hasFatherInFamily: Boolean(matchedFatherByName),
+      allMembers: members,
+      isSpouse: manualLineageType === 'conjuge',
+      fallback: manualLineageType,
+    });
+  }, [
+    matchedFatherByName,
+    matchedMotherByName,
+    motherFamilyName,
+    motherVillage,
+    fatherFamilyName,
+    fatherVillage,
+    members,
+    manualLineageType,
+  ]);
 
   // Kinship relations for currently viewed member
   const selectedMemberKinship = useMemo(() => {
@@ -628,7 +642,9 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
           (identifiedMember.linkedUid &&
             d.scope === 'self' &&
             d.uploadedByUid === identifiedMember.linkedUid) ||
-          (d.targetMemberName && normalizeText(d.targetMemberName) === normName)
+          (d.targetMemberName && normalizeText(d.targetMemberName) === normName) ||
+          (normName.length >= 4 &&
+            normalizeText(`${d.title} ${d.summary || ''}`).includes(`@${normName}`))
       )
       .sort((a, b) => a.docDate.localeCompare(b.docDate));
   }, [identifiedMember, memberDocuments]);
@@ -911,6 +927,37 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       const isCollaborativeDeceasedEdit =
         !canFullMemberEdit && !isOwnLinkedEdit && selectedMember.vitalStatus === 'deceased';
 
+      const editMatchedFather = selectedMember.fatherId
+        ? membersById.get(selectedMember.fatherId)
+        : findExactMemberMatchByName(editFatherName, members, 'M', selectedMember.id);
+      const editMatchedMother = selectedMember.motherId
+        ? membersById.get(selectedMember.motherId)
+        : findExactMemberMatchByName(editMotherName, members, 'F', selectedMember.id);
+
+      const recalculatedLineage =
+        !isCollaborativeDeceasedEdit &&
+        canFullMemberEdit &&
+        (editMatchedFather ||
+          editMatchedMother ||
+          editFatherFamilyName.trim() ||
+          editMotherFamilyName.trim())
+          ? inferLineageFromAncestry({
+              mother: editMatchedMother,
+              father: editMatchedFather,
+              motherLineage: editMatchedMother?.lineageType,
+              fatherLineage: editMatchedFather?.lineageType,
+              motherFamilyName: editMotherFamilyName,
+              motherVillage: editMotherVillage,
+              fatherFamilyName: editFatherFamilyName,
+              fatherVillage: editFatherVillage,
+              hasMotherInFamily: Boolean(editMatchedMother),
+              hasFatherInFamily: Boolean(editMatchedFather),
+              allMembers: members,
+              isSpouse: selectedMember.lineageType === 'conjuge',
+              fallback: selectedMember.lineageType || 'familia_materna',
+            }).lineageType
+          : selectedMember.lineageType;
+
       const patch: Record<string, unknown> = isCollaborativeDeceasedEdit
         ? {
             vitalStatus: 'deceased',
@@ -939,6 +986,13 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   vitalStatus: editVitalStatus,
                   platformAccessStatus:
                     editVitalStatus === 'deceased' ? 'offline_no_phone' : editAccessStatus,
+                  ...(recalculatedLineage ? { lineageType: recalculatedLineage } : {}),
+                  ...(editMatchedFather && !selectedMember.fatherId
+                    ? { fatherId: editMatchedFather.id }
+                    : {}),
+                  ...(editMatchedMother && !selectedMember.motherId
+                    ? { motherId: editMatchedMother.id }
+                    : {}),
                   ...(editVitalStatus === 'deceased' && editDeathDate.trim()
                     ? { deathDate: editDeathDate.trim().slice(0, 16) }
                     : {}),
@@ -1062,6 +1116,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
               autobiography: (patch.autobiography as string) || selectedMember.autobiography,
               customFields: cleanCustom,
               vitalStatus: canFullMemberEdit ? editVitalStatus : selectedMember.vitalStatus,
+              lineageType: canFullMemberEdit ? recalculatedLineage : selectedMember.lineageType,
               deathDate: (patch.deathDate as string) || selectedMember.deathDate,
               deathPlace: (patch.deathPlace as string) || selectedMember.deathPlace,
               platformAccessStatus: canFullMemberEdit
@@ -3119,14 +3174,13 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Nome da Família *
                 </label>
-                <input
-                  type="text"
-                  list="members-family-suggestions"
+                <FamilyNameAutocomplete
                   value={memberFamilyName}
-                  onChange={(e) => setMemberFamilyName(e.target.value)}
+                  onChange={setMemberFamilyName}
+                  suggestions={familyNameSuggestions}
                   maxLength={FIELD_LIMITS.familyName}
                   placeholder="Ex: Ne Nkanga"
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#155EEF]/30"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#155EEF]/30"
                   required
                 />
               </div>
@@ -3293,15 +3347,17 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white disabled:bg-slate-100"
                   >
                     <option value="familia_materna">
-                      Mãe é Família Ne Nkanga (Família Ne Nkanga)
+                      Mãe é Família Nkanga – Aldeia Tanga (Família)
                     </option>
                     <option value="filho_paterno">
-                      Pai é Família Ne Nkanga (Filho/a da Família)
+                      Pai é Família Nkanga – Aldeia Tanga (Filho/a da Família)
                     </option>
                     <option value="neto_geracao">
-                      Pai é Filho da Família (Neto/a — Gerações Seguintes)
+                      Pai ou Mãe é Filho(a) Nkanga – Aldeia Tanga (Neto/a · Avós/Bisavós)
                     </option>
                     <option value="conjuge">Cônjuge / Agregado Familiar</option>
+                    <option value="amigo">Amigo da Família (Sem linhagem Nkanga)</option>
+                    <option value="convidado">Convidado (Sem linhagem Nkanga)</option>
                   </select>
                 </div>
 
@@ -3449,11 +3505,10 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       <label className="block text-xs font-semibold text-slate-700 mb-1">
                         Família do Pai
                       </label>
-                      <input
-                        type="text"
-                        list="members-family-suggestions"
+                      <FamilyNameAutocomplete
                         value={fatherFamilyName}
-                        onChange={(e) => setFatherFamilyName(e.target.value)}
+                        onChange={setFatherFamilyName}
+                        suggestions={familyNameSuggestions}
                         placeholder="Ex: Ne Nkanga"
                         maxLength={FIELD_LIMITS.familyName}
                         className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
@@ -3588,11 +3643,10 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       <label className="block text-xs font-semibold text-slate-700 mb-1">
                         Família da Mãe
                       </label>
-                      <input
-                        type="text"
-                        list="members-family-suggestions"
+                      <FamilyNameAutocomplete
                         value={motherFamilyName}
-                        onChange={(e) => setMotherFamilyName(e.target.value)}
+                        onChange={setMotherFamilyName}
+                        suggestions={familyNameSuggestions}
                         placeholder="Ex: Ne Nkanga"
                         maxLength={FIELD_LIMITS.familyName}
                         className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
@@ -3855,12 +3909,14 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
                     Biografia / Memória Familiar
                   </label>
-                  <textarea
+                  <MentionTextarea
                     rows={2}
                     value={biography}
-                    onChange={(e) => setBiography(e.target.value)}
+                    onValueChange={setBiography}
+                    members={members}
+                    directory={directory}
                     maxLength={FIELD_LIMITS.biography}
-                    placeholder="História de vida, feitos ou memórias descritas pela família..."
+                    placeholder="História de vida ou memórias (escreva @nome para identificar familiares)..."
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   />
                 </div>
@@ -3868,12 +3924,14 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
                     Autobiografia (Opcional)
                   </label>
-                  <textarea
+                  <MentionTextarea
                     rows={2}
                     value={autobiography}
-                    onChange={(e) => setAutobiography(e.target.value)}
+                    onValueChange={setAutobiography}
+                    members={members}
+                    directory={directory}
                     maxLength={FIELD_LIMITS.autobiography}
-                    placeholder="Relato escrito na primeira pessoa pelo próprio membro..."
+                    placeholder="Relato na primeira pessoa (escreva @nome para identificar familiares)..."
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   />
                 </div>
@@ -4607,13 +4665,12 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       <label className="block font-semibold text-slate-700 mb-1">
                         Nome da Família
                       </label>
-                      <input
-                        type="text"
-                        list="members-family-suggestions"
+                      <FamilyNameAutocomplete
                         value={editFamilyName}
-                        onChange={(e) => setEditFamilyName(e.target.value)}
+                        onChange={setEditFamilyName}
+                        suggestions={familyNameSuggestions}
                         maxLength={FIELD_LIMITS.familyName}
-                        className="w-full px-2.5 py-2 border border-slate-300 rounded-lg"
+                        className="w-full px-2.5 py-2 border border-slate-300 rounded-lg bg-white"
                       />
                     </div>
                     {/* Pai no Editar */}
@@ -4660,11 +4717,10 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                           maxLength={FIELD_LIMITS.fullName}
                           className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg"
                         />
-                        <input
-                          type="text"
-                          list="members-family-suggestions"
+                        <FamilyNameAutocomplete
                           value={editFatherFamilyName}
-                          onChange={(e) => setEditFatherFamilyName(e.target.value)}
+                          onChange={setEditFatherFamilyName}
+                          suggestions={familyNameSuggestions}
                           placeholder="Família do pai"
                           maxLength={FIELD_LIMITS.familyName}
                           className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg"
@@ -4739,11 +4795,10 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                           maxLength={FIELD_LIMITS.fullName}
                           className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg"
                         />
-                        <input
-                          type="text"
-                          list="members-family-suggestions"
+                        <FamilyNameAutocomplete
                           value={editMotherFamilyName}
-                          onChange={(e) => setEditMotherFamilyName(e.target.value)}
+                          onChange={setEditMotherFamilyName}
+                          suggestions={familyNameSuggestions}
                           placeholder="Família da mãe"
                           maxLength={FIELD_LIMITS.familyName}
                           className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg"
@@ -4859,11 +4914,14 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                     </div>
                     <div className="col-span-2">
                       <label className="block font-semibold text-slate-700 mb-1">Biografia</label>
-                      <textarea
+                      <MentionTextarea
                         rows={2}
                         value={editBiography}
-                        onChange={(e) => setEditBiography(e.target.value)}
+                        onValueChange={setEditBiography}
+                        members={members}
+                        directory={directory}
                         maxLength={FIELD_LIMITS.biography}
+                        placeholder="Biografia (use @nome para identificar familiares)..."
                         className="w-full px-2.5 py-2 border border-slate-300 rounded-lg"
                       />
                     </div>
@@ -4871,11 +4929,14 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       <label className="block font-semibold text-slate-700 mb-1">
                         Autobiografia
                       </label>
-                      <textarea
+                      <MentionTextarea
                         rows={2}
                         value={editAutobiography}
-                        onChange={(e) => setEditAutobiography(e.target.value)}
+                        onValueChange={setEditAutobiography}
+                        members={members}
+                        directory={directory}
                         maxLength={FIELD_LIMITS.autobiography}
+                        placeholder="Autobiografia (use @nome para identificar familiares)..."
                         className="w-full px-2.5 py-2 border border-slate-300 rounded-lg"
                       />
                     </div>

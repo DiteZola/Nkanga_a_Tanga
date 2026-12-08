@@ -6,7 +6,7 @@ import {
   sanitizeField,
 } from './antiDuplication';
 import { db } from './firebase';
-import { LINEAGE_DEFINITIONS, inferLineageFromParents } from './lineage';
+import { LINEAGE_DEFINITIONS, inferLineageFromAncestry } from './lineage';
 import {
   FAMILY_ID,
   FamilyMember,
@@ -141,15 +141,18 @@ export async function ensureLinkedFamilyMemberForUser(
 
   const resolvedLineage =
     user.lineageType ||
-    (matchedFather || matchedMother
-      ? inferLineageFromParents({
-          fatherLineage: matchedFather?.lineageType,
-          motherLineage: matchedMother?.lineageType,
-          hasFatherInFamily: Boolean(matchedFather),
-          hasMotherInFamily: Boolean(matchedMother),
-          fallback: 'familia_materna',
-        }).lineageType
-      : 'familia_materna');
+    inferLineageFromAncestry({
+      mother: matchedMother,
+      father: matchedFather,
+      fatherLineage: matchedFather?.lineageType,
+      motherLineage: matchedMother?.lineageType,
+      motherFamilyName: user.motherFamilyName,
+      motherVillage: user.motherVillage,
+      fatherFamilyName: user.fatherFamilyName,
+      fatherVillage: user.fatherVillage,
+      allMembers: existingMembers,
+      fallback: 'familia_materna',
+    }).lineageType;
 
   const cleanCountry = sanitizeField(user.country || settings.country || 'Angola', 80) || 'Angola';
   const residesInAngola = cleanCountry.trim().toLowerCase() === 'angola';

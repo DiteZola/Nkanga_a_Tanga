@@ -1,9 +1,12 @@
+import { collection, getDocs, limit, query, where } from 'firebase/firestore';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
   Contribution,
   EventAttendance,
+  EventComment,
   Expense,
+  FAMILY_ID,
   FamilyDocument,
   FamilyEnterprise,
   FamilyEvent,
@@ -19,9 +22,11 @@ import {
 import { normalizeText } from './antiDuplication';
 import { defaultEmblemImg, resolveBundledAssetPath } from './defaultAssets';
 import { organizeMembersByGeneration } from './familyIntelligence';
+import { db } from './firebase';
 import { getKinshipRelationsForMember, getLineageShortLabel, getMemberSpouses } from './lineage';
 import { calculateLoanMetrics, formatInterestRateLabel } from './loanInterest';
 import { isFsMediaUrl, resolveFamilyMediaUrl } from './mediaResolver';
+import { readOfflineSnapshot, writeOfflineSnapshot } from './offlineCache';
 
 interface LoadedPdfImage {
   dataUrl: string;
@@ -516,6 +521,23 @@ export async function generateMembersPDF(
   doc.save(`Familia_Ne_Nkanga_Membros_${new Date().toISOString().slice(0, 10)}.pdf`);
 }
 
+function extractTimestampMillis(ts: unknown): number {
+  if (!ts) return 0;
+  if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+  if (typeof ts === 'string') {
+    const parsed = Date.parse(ts);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  if (typeof ts === 'object' && ts !== null && 'seconds' in ts) {
+    const sec = Number((ts as { seconds?: unknown }).seconds);
+    if (Number.isFinite(sec)) return sec * 1000;
+  }
+  if (ts instanceof Date && !Number.isNaN(ts.getTime())) {
+    return ts.getTime();
+  }
+  return 0;
+}
+
 function extractTimestampIsoDate(ts: unknown, fallback = ''): string {
   if (!ts) return fallback;
   if (typeof ts === 'string' && /^\d{4}-\d{2}-\d{2}/.test(ts)) {
@@ -533,10 +555,77 @@ function extractTimestampIsoDate(ts: unknown, fallback = ''): string {
   return fallback;
 }
 
+function formatCommentDateLabel(ts: unknown): string {
+  const ms = extractTimestampMillis(ts);
+  if (!ms) return '';
+  return new Date(ms).toLocaleDateString('pt-PT', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  });
+}
+
 function compareDateAsc(a?: string, b?: string): number {
   const da = (a || '9999-99-99').trim();
   const db = (b || '9999-99-99').trim();
   return da.localeCompare(db);
+}
+
+async function fetchEventCommentsMap(
+  events: FamilyEvent[],
+  providedMap?: Record<string, EventComment[]>
+): Promise<Record<string, EventComment[]>> {
+  const result: Record<string, EventComment[]> = {};
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine;
+
+  const sortAsc = (list: EventComment[]) =>
+    [...list].sort(
+      (a, b) => extractTimestampMillis(a.createdAt) - extractTimestampMillis(b.createdAt)
+    );
+
+  // Process in small batches of 8 to respect client/network concurrency
+  for (let i = 0; i < events.length; i += 8) {
+    const batch = events.slice(i, i + 8);
+    await Promise.all(
+      batch.map(async (ev) => {
+        const provided = providedMap?.[ev.id];
+        if (provided && provided.length > 0) {
+          const sorted = sortAsc(provided);
+          result[ev.id] = sorted;
+          writeOfflineSnapshot(`eventComments_${ev.id}`, sorted);
+          return;
+        }
+
+        const cached = readOfflineSnapshot<EventComment[]>(`eventComments_${ev.id}`) || [];
+        if (!isOnline || ev.commentsCount === 0) {
+          result[ev.id] = sortAsc(cached);
+          return;
+        }
+
+        try {
+          const snap = await getDocs(
+            query(
+              collection(db, 'events', ev.id, 'comments'),
+              where('familyId', '==', FAMILY_ID),
+              limit(100)
+            )
+          );
+          const list = sortAsc(
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<EventComment, 'id'>),
+            }))
+          );
+          result[ev.id] = list;
+          writeOfflineSnapshot(`eventComments_${ev.id}`, list);
+        } catch {
+          result[ev.id] = sortAsc(cached);
+        }
+      })
+    );
+  }
+
+  return result;
 }
 
 function ensurePageSpace(doc: jsPDF, currentY: number, neededHeight: number): number {
@@ -1022,16 +1111,17 @@ export async function generateMemberLineagePDF(
   const normMemberName = normalizeText(member.fullName);
   const normCode = normalizeText(member.memberCode);
 
-  // Stories linked to this member
+  // Stories linked to this member (explicitly or via @mention / text match)
   const memberStories = [...(options.stories || [])]
     .filter((s) => {
       const idMatch = (s.relatedMemberIds || []).includes(member.id);
       const nameMatch = (s.relatedMemberNames || []).some(
         (n) => normalizeText(n) === normMemberName
       );
+      const textHay = normalizeText(`${s.title} ${s.body} ${s.narrator || ''}`);
       const bodyMatch =
         normMemberName.length >= 4 &&
-        normalizeText(`${s.title} ${s.body} ${s.narrator || ''}`).includes(normMemberName);
+        (textHay.includes(`@${normMemberName}`) || textHay.includes(normMemberName));
       return idMatch || nameMatch || bodyMatch;
     })
     .sort((a, b) => compareDateAsc(a.eraOrDate, b.eraOrDate));
@@ -1059,7 +1149,9 @@ export async function generateMemberLineagePDF(
     .filter(
       (d) =>
         d.targetMemberId === member.id ||
-        (member.linkedUid && d.uploadedByUid === member.linkedUid && d.scope === 'self')
+        (member.linkedUid && d.uploadedByUid === member.linkedUid && d.scope === 'self') ||
+        (normMemberName.length >= 4 &&
+          normalizeText(`${d.title} ${d.summary || ''}`).includes(`@${normMemberName}`))
     )
     .sort((a, b) => compareDateAsc(a.docDate, b.docDate));
 
@@ -1248,11 +1340,15 @@ export async function generateMemberLineagePDF(
     }
   }
 
-  if (approvedPhotos.length > 0) {
+  const orderedApprovedPhotos = [...approvedPhotos].sort((a, b) =>
+    compareDateAsc(a.date, b.date)
+  );
+
+  if (orderedApprovedPhotos.length > 0) {
     await renderOfficialPhotoGallerySection(
       doc,
-      'Fotografias Aprovadas para o Documento Oficial & Descrições',
-      approvedPhotos,
+      'Fotografias Aprovadas para o Documento Oficial & Descrições (Mais Antigo -> Mais Novo)',
+      orderedApprovedPhotos,
       y
     );
   }
@@ -1440,299 +1536,148 @@ export async function generateTreasuryPDF(
 
 export interface HistoryPdfOptions {
   members?: FamilyMember[];
+  posts?: SocialPost[];
   stories?: FamilyStory[];
   memberDocuments?: MemberUploadedDocument[];
   kinshipAssertions?: KinshipAssertion[];
-}
-
-export async function generateHistoryEventsPDF(
-  events: FamilyEvent[],
-  documents: FamilyDocument[],
-  settings: FamilySettings,
-  options: HistoryPdfOptions = {}
-) {
-  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-  let y = await addDocumentHeader(
-    doc,
-    'Arquivo Histórico, Eventos, Crónicas & Biografias',
-    `Memória Cronológica da Família ${settings.familyName} — Aldeia ${settings.village} (Mais Antigo -> Mais Recente)`,
-    settings,
-    'history'
-  );
-
-  const allMembers = options.members || [];
-  const byId = new Map(allMembers.map((m) => [m.id, m]));
-  const byNormName = new Map(
-    allMembers.map((m) => [m.normalizedName || normalizeText(m.fullName), m])
-  );
-  const findMember = (id?: string, name?: string) => {
-    if (id && byId.has(id)) return byId.get(id);
-    if (name) return byNormName.get(normalizeText(name));
-    return undefined;
-  };
-  const avatarMap = await preloadMemberAvatarMap(allMembers);
-  const generationGroups = organizeMembersByGeneration(allMembers);
-
-  const sortedEvents = [...events].sort((a, b) => compareDateAsc(a.date, b.date));
-  const sortedStories = [...(options.stories || [])].sort((a, b) =>
-    compareDateAsc(a.eraOrDate, b.eraOrDate)
-  );
-
-  autoTable(doc, {
-    startY: y,
-    head: [['Data', 'Estado / Tipo', 'Acontecimento / Evento', 'Local', 'Resumo']],
-    body: sortedEvents.map((ev) => [
-      ev.date,
-      `${ev.isHistorical ? 'História' : ev.eventStatus === 'planned' ? 'Planeado' : 'Realizado'} · ${ev.eventType}`,
-      ev.title,
-      ev.location,
-      ev.summary,
-    ]),
-    styles: { fontSize: 8.4, cellPadding: 2.6 },
-    columnStyles: { 4: { cellWidth: 64 } },
-    headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255] },
-    margin: { left: 14, right: 14, bottom: 20 },
-  });
-  y = getLastTableY(doc, y);
-
-  if (sortedStories.length > 0) {
-    autoTable(doc, {
-      startY: y,
-      head: [['Época / Data', 'Título da História', 'Categoria / Narrador', 'Narrativa']],
-      body: sortedStories.map((s) => [
-        s.eraOrDate,
-        s.title,
-        [s.category, s.narrator, s.village || s.location].filter(Boolean).join(' · '),
-        s.body,
-      ]),
-      styles: { fontSize: 8.2, cellPadding: 2.6 },
-      columnStyles: { 0: { cellWidth: 22 }, 3: { cellWidth: 74 } },
-      headStyles: { fillColor: [88, 28, 135], textColor: [255, 255, 255] },
-      margin: { left: 14, right: 14, bottom: 20 },
-    });
-    y = getLastTableY(doc, y);
-  }
-
-  if (generationGroups.length > 0) {
-    for (const group of generationGroups) {
-      y = ensurePageSpace(doc, y, 26);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(10);
-      doc.setTextColor(...DEEP_NAVY);
-      doc.text(`${group.label} (${group.members.length})`, 14, y);
-      y += 3.5;
-
-      autoTable(doc, {
-        startY: y,
-        head: [['Foto', 'Membro da Família', 'Linhagem', 'Nascimento', 'Residência']],
-        body: group.members.map((m) => [
-          '',
-          `${m.fullName} (${m.memberCode})`,
-          getLineageShortLabel(m.lineageType),
-          m.birthDate || '—',
-          `${m.provinceOrCity}, ${m.country}`,
-        ]),
-        styles: { fontSize: 8.2, cellPadding: 2.4, valign: 'middle', minCellHeight: 12 },
-        columnStyles: { 0: { cellWidth: 14, halign: 'center' } },
-        headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
-        margin: { left: 14, right: 14, bottom: 20 },
-        didDrawCell: (data) => {
-          if (data.section === 'body' && data.column.index === 0) {
-            const rowMember = group.members[data.row.index];
-            if (rowMember) {
-              drawPdfAvatarCell(
-                doc,
-                avatarMap.get(rowMember.id),
-                rowMember.fullName,
-                data.cell.x,
-                data.cell.y,
-                data.cell.width,
-                data.cell.height,
-                9.5
-              );
-            }
-          }
-        },
-      });
-      y = getLastTableY(doc, y);
-    }
-  }
-
-  const sortedDocs = [...documents].sort((a, b) => compareDateAsc(a.issueDate, b.issueDate));
-  if (sortedDocs.length > 0) {
-    autoTable(doc, {
-      startY: y,
-      head: [['Emissão', 'Ref.', 'Título do Documento', 'Categoria', 'Autor']],
-      body: sortedDocs.map((d) => [
-        d.issueDate,
-        d.referenceCode || '—',
-        d.title,
-        d.category,
-        d.authorName,
-      ]),
-      styles: { fontSize: 8.4, cellPadding: 2.6 },
-      headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
-      margin: { left: 14, right: 14, bottom: 20 },
-    });
-    y = getLastTableY(doc, y);
-  }
-
-  const familyUploadedDocs = [...(options.memberDocuments || [])]
-    .filter((d) => d.scope === 'family')
-    .sort((a, b) => compareDateAsc(a.docDate, b.docDate));
-  if (familyUploadedDocs.length > 0) {
-    autoTable(doc, {
-      startY: y,
-      head: [['Data', 'Documento / Comprovativo Carregado', 'Categoria', 'Formato', 'Carregado Por']],
-      body: familyUploadedDocs.map((d) => [
-        d.docDate,
-        d.title,
-        d.category,
-        d.fileType === 'pdf' ? 'PDF' : 'Imagem',
-        d.uploadedByName,
-      ]),
-      styles: { fontSize: 8.3, cellPadding: 2.5 },
-      headStyles: { fillColor: ROYAL_BLUE, textColor: [255, 255, 255] },
-      margin: { left: 14, right: 14, bottom: 20 },
-    });
-    y = getLastTableY(doc, y);
-  }
-
-  const bioMembers = [...allMembers]
-    .filter(
-      (m) =>
-        Boolean(m.biography?.trim()) ||
-        Boolean(m.autobiography?.trim()) ||
-        (m.customFields && m.customFields.length > 0)
-    )
-    .sort((a, b) => a.generation - b.generation || compareDateAsc(a.birthDate, b.birthDate));
-
-  if (bioMembers.length > 0) {
-    autoTable(doc, {
-      startY: y,
-      head: [['Foto', 'Membro (Geração / Nasc.)', 'Biografia / Autobiografia', 'Campos Extra']],
-      body: bioMembers.map((m) => [
-        '',
-        `${m.fullName}\n(${m.generation}ª Ger. · ${m.birthDate || '—'})`,
-        [
-          m.biography?.trim() ? `Biografia: ${m.biography.trim()}` : null,
-          m.autobiography?.trim() ? `Autobiografia: ${m.autobiography.trim()}` : null,
-        ]
-          .filter(Boolean)
-          .join('\n'),
-        (m.customFields || []).map((cf) => `${cf.label}: ${cf.value}`).join(' · ') || '—',
-      ]),
-      styles: { fontSize: 8, cellPadding: 2.5, valign: 'middle', minCellHeight: 12 },
-      columnStyles: {
-        0: { cellWidth: 14, halign: 'center' },
-        2: { cellWidth: 80 },
-      },
-      headStyles: { fillColor: GOLD_ACCENT, textColor: [15, 23, 42] },
-      margin: { left: 14, right: 14, bottom: 20 },
-      didDrawCell: (data) => {
-        if (data.section === 'body' && data.column.index === 0) {
-          const rowMember = bioMembers[data.row.index];
-          if (rowMember) {
-            drawPdfAvatarCell(
-              doc,
-              avatarMap.get(rowMember.id),
-              rowMember.fullName,
-              data.cell.x,
-              data.cell.y,
-              data.cell.width,
-              data.cell.height,
-              9.5
-            );
-          }
-        }
-      },
-    });
-    y = getLastTableY(doc, y);
-  }
-
-  if (options.kinshipAssertions && options.kinshipAssertions.length > 0) {
-    autoTable(doc, {
-      startY: y,
-      head: [['Foto', 'Membro', 'Grau de Parentesco', 'Familiar Identificado', 'Observações']],
-      body: options.kinshipAssertions.map((k) => [
-        '',
-        k.fromMemberName,
-        k.relationLabel,
-        k.toMemberName,
-        k.notes || '—',
-      ]),
-      styles: { fontSize: 8.2, cellPadding: 2.5, valign: 'middle', minCellHeight: 12 },
-      columnStyles: { 0: { cellWidth: 14, halign: 'center' } },
-      headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
-      margin: { left: 14, right: 14, bottom: 20 },
-      didDrawCell: (data) => {
-        if (data.section === 'body' && data.column.index === 0) {
-          const k = options.kinshipAssertions?.[data.row.index];
-          if (k) {
-            const m = findMember(k.fromMemberId, k.fromMemberName);
-            drawPdfAvatarCell(
-              doc,
-              m ? avatarMap.get(m.id) : null,
-              k.fromMemberName,
-              data.cell.x,
-              data.cell.y,
-              data.cell.width,
-              data.cell.height,
-              9.5
-            );
-          }
-        }
-      },
-    });
-  }
-
-  addFooters(doc, settings);
-  doc.save(`Historico_Eventos_Ne_Nkanga_${new Date().toISOString().slice(0, 10)}.pdf`);
+  eventCommentsByEvent?: Record<string, EventComment[]>;
 }
 
 export interface OfficialElderDossierOptions {
   stories?: FamilyStory[];
   memberDocuments?: MemberUploadedDocument[];
   kinshipAssertions?: KinshipAssertion[];
+  eventCommentsByEvent?: Record<string, EventComment[]>;
 }
 
-export async function generateOfficialElderDossierPDF(
-  members: FamilyMember[],
-  posts: SocialPost[],
+async function renderPhotoGridPairs(
+  doc: jsPDF,
+  items: { photo: LoadedPdfImage; caption: string }[],
+  startY: number
+): Promise<number> {
+  if (items.length === 0) return startY;
+  let y = startY;
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const colWidth = 87;
+  const colGap = 8;
+  const maxImgH = 48;
+  const cardHeight = maxImgH + 15;
+
+  for (let i = 0; i < items.length; i += 2) {
+    if (y + cardHeight > pageHeight - 20) {
+      doc.addPage();
+      y = 20;
+    }
+
+    const rowPair = items.slice(i, i + 2);
+    rowPair.forEach(({ photo, caption }, colIdx) => {
+      const x = 14 + colIdx * (colWidth + colGap);
+      const ratio = photo.width / Math.max(1, photo.height);
+      let drawW = colWidth - 4;
+      let drawH = drawW / ratio;
+      if (drawH > maxImgH - 2) {
+        drawH = maxImgH - 2;
+        drawW = drawH * ratio;
+      }
+      const offsetX = x + (colWidth - drawW) / 2;
+      const offsetY = y + 2 + (maxImgH - drawH) / 2;
+
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(203, 213, 225);
+      doc.roundedRect(x, y, colWidth, cardHeight, 2, 2, 'FD');
+      doc.addImage(photo.dataUrl, 'JPEG', offsetX, offsetY, drawW, drawH, undefined, 'SLOW');
+
+      const capLines = doc.splitTextToSize(caption, colWidth - 6).slice(0, 2);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.2);
+      doc.setTextColor(...DEEP_NAVY);
+      doc.text(capLines[0] || '', x + colWidth / 2, y + maxImgH + 5.2, { align: 'center' });
+      if (capLines[1]) {
+        doc.setFont('helvetica', 'normal');
+        doc.setTextColor(...TEXT_MUTED);
+        doc.text(capLines[1], x + colWidth / 2, y + maxImgH + 9.2, { align: 'center' });
+      }
+    });
+
+    y += cardHeight + 5;
+  }
+
+  return y;
+}
+
+function writeWrappedParagraphLines(
+  doc: jsPDF,
+  lines: string[],
+  x: number,
+  startY: number,
+  lineHeight = 4.6
+): number {
+  let y = startY;
+  const pageHeight = doc.internal.pageSize.getHeight();
+  for (const line of lines) {
+    if (y > pageHeight - 20) {
+      doc.addPage();
+      y = 20;
+    }
+    doc.text(line, x, y);
+    y += lineHeight;
+  }
+  return y;
+}
+
+async function buildUnifiedHistoricalOfficialPDF(
   events: FamilyEvent[],
   documents: FamilyDocument[],
   settings: FamilySettings,
-  options: OfficialElderDossierOptions = {}
+  options: {
+    posts?: SocialPost[];
+    stories?: FamilyStory[];
+    memberDocuments?: MemberUploadedDocument[];
+    eventCommentsByEvent?: Record<string, EventComment[]>;
+  },
+  outputFilename: string
 ) {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   let y = await addDocumentHeader(
     doc,
-    'Dossier Geral Oficial da Família Ne Nkanga',
-    'Compilação completa: Gerações, Histórias, Todos Eventos, Biografias & Fotos Oficiais Aprovadas',
+    'Dossiê Histórico & Oficial da Família Ne Nkanga',
+    'Cronologia Oficial: Eventos (Títulos, Descrições, Comentários & Fotos), Histórias & Atas (Mais Antigo -> Mais Novo)',
     settings,
     'dossier'
   );
 
-  const byId = new Map(members.map((m) => [m.id, m]));
-  const byNormName = new Map(
-    members.map((m) => [m.normalizedName || normalizeText(m.fullName), m])
+  const sortedEvents = [...events].sort((a, b) => compareDateAsc(a.date, b.date));
+  const sortedStories = [...(options.stories || [])].sort((a, b) =>
+    compareDateAsc(a.eraOrDate, b.eraOrDate)
   );
-  const findMember = (id?: string, name?: string) => {
-    if (id && byId.has(id)) return byId.get(id);
-    if (name) return byNormName.get(normalizeText(name));
-    return undefined;
-  };
+  const approvedDocs = [...documents]
+    .filter((d) => d.approvedByElders !== false)
+    .sort((a, b) => compareDateAsc(a.issueDate, b.issueDate));
+  const approvedMemberDocs = [...(options.memberDocuments || [])]
+    .filter((d) => d.scope === 'family' || d.approvedForOfficialDoc === true)
+    .sort((a, b) => compareDateAsc(a.docDate, b.docDate));
+  const approvedPosts = [...(options.posts || [])]
+    .filter((p) => p.approvedForOfficialDoc)
+    .sort((a, b) =>
+      compareDateAsc(extractTimestampIsoDate(a.createdAt), extractTimestampIsoDate(b.createdAt))
+    );
 
-  const avatarMap = await preloadMemberAvatarMap(members);
-  const generationGroups = organizeMembersByGeneration(members);
-  const stories = options.stories || [];
+  // Fetch all event comments (oldest -> newest) + preload photos in parallel
+  const eventCommentsMap = await fetchEventCommentsMap(
+    sortedEvents,
+    options.eventCommentsByEvent
+  );
+  const totalCommentsCount = Object.values(eventCommentsMap).reduce(
+    (sum, list) => sum + list.length,
+    0
+  );
 
-  // Executive Dossier Summary Box
+  // Executive Historical Archive Summary Cards (Distinct from Member Dossiers)
   const dossierStats = [
-    { label: 'Membros', val: String(members.length) },
-    { label: 'Histórias', val: String(stories.length) },
-    { label: 'Eventos Totais', val: String(events.length) },
-    { label: 'Atas & Docs', val: String(documents.length) },
+    { label: 'Eventos Cronológicos', val: String(sortedEvents.length) },
+    { label: 'Comentários em Eventos', val: String(totalCommentsCount) },
+    { label: 'Histórias & Crónicas', val: String(sortedStories.length) },
+    { label: 'Atas & Documentos', val: String(approvedDocs.length + approvedMemberDocs.length) },
   ];
   const statW = 43;
   dossierStats.forEach((st, idx) => {
@@ -1741,7 +1686,7 @@ export async function generateOfficialElderDossierPDF(
     doc.setDrawColor(245, 158, 11);
     doc.roundedRect(sx, y, statW, 15, 2, 2, 'FD');
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.5);
+    doc.setFontSize(7.4);
     doc.setTextColor(...TEXT_MUTED);
     doc.text(st.label, sx + 3.5, y + 5.5);
     doc.setFont('helvetica', 'bold');
@@ -1751,262 +1696,297 @@ export async function generateOfficialElderDossierPDF(
   });
   y += 22;
 
-  const sortedMembers = [...members].sort(
-    (a, b) => a.generation - b.generation || compareDateAsc(a.birthDate, b.birthDate)
+  // SECTION 1: Full Chronological Events (Oldest -> Newest) with Title, Description, Comments, Photos
+  y = ensurePageSpace(doc, y, 22);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11.5);
+  doc.setTextColor(...DEEP_NAVY);
+  doc.text(
+    `1. Cronologia de Eventos & Acontecimentos (Mais Antigo -> Mais Novo · ${sortedEvents.length})`,
+    14,
+    y
   );
-  const approvedPosts = [...posts]
-    .filter((p) => p.approvedForOfficialDoc)
-    .sort((a, b) =>
-      compareDateAsc(extractTimestampIsoDate(a.createdAt), extractTimestampIsoDate(b.createdAt))
-    );
-  const allEventsSorted = [...events].sort((a, b) => compareDateAsc(a.date, b.date));
-  const sortedStories = [...stories].sort((a, b) => compareDateAsc(a.eraOrDate, b.eraOrDate));
-  const approvedDocs = [...documents]
-    .filter((d) => d.approvedByElders !== false)
-    .sort((a, b) => compareDateAsc(a.issueDate, b.issueDate));
-  const approvedMemberDocs = [...(options.memberDocuments || [])]
-    .filter((d) => d.approvedForOfficialDoc === true || d.scope === 'family')
-    .sort((a, b) => compareDateAsc(a.docDate, b.docDate));
+  y += 6;
 
-  for (const group of generationGroups) {
-    y = ensurePageSpace(doc, y, 26);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10);
-    doc.setTextColor(...DEEP_NAVY);
-    doc.text(`${group.label} (${group.members.length} membros)`, 14, y);
-    y += 3.5;
+  if (sortedEvents.length === 0) {
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(9);
+    doc.setTextColor(...TEXT_MUTED);
+    doc.text('Nenhum evento ou marco histórico registado até ao momento.', 14, y);
+    y += 8;
+  } else {
+    for (let idx = 0; idx < sortedEvents.length; idx++) {
+      const ev = sortedEvents[idx];
+      const evComments = eventCommentsMap[ev.id] || [];
+      const evStatusLabel = ev.isHistorical
+        ? 'Marco Histórico'
+        : ev.eventStatus === 'planned'
+        ? 'Planeado'
+        : 'Realizado';
 
-    autoTable(doc, {
-      startY: y,
-      head: [['Código', 'Foto', 'Membro Registado', 'Linhagem', 'Residência', 'Estado']],
-      body: group.members.map((m) => [
-        m.memberCode,
-        '',
-        m.fullName,
-        getLineageShortLabel(m.lineageType),
-        `${m.provinceOrCity}, ${m.country}`,
-        m.vitalStatus === 'alive' ? 'Vivo' : 'Em Memória',
-      ]),
-      styles: { fontSize: 8.2, cellPadding: 2.5, valign: 'middle', minCellHeight: 12 },
-      columnStyles: {
-        0: { cellWidth: 22, fontStyle: 'bold' },
-        1: { cellWidth: 14, halign: 'center' },
-      },
-      headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
-      margin: { left: 14, right: 14, bottom: 20 },
-      didDrawCell: (data) => {
-        if (data.section === 'body' && data.column.index === 1) {
-          const rowMember = group.members[data.row.index];
-          if (rowMember) {
-            drawPdfAvatarCell(
-              doc,
-              avatarMap.get(rowMember.id),
-              rowMember.fullName,
-              data.cell.x,
-              data.cell.y,
-              data.cell.width,
-              data.cell.height,
-              9.5
-            );
-          }
+      y = ensurePageSpace(doc, y, 36);
+
+      // Event Banner Header Bar
+      const bannerColor: [number, number, number] = ev.isHistorical ? DEEP_NAVY : ROYAL_BLUE;
+      doc.setFillColor(...bannerColor);
+      doc.roundedRect(14, y, 182, 8.2, 1.5, 1.5, 'F');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.2);
+      doc.setTextColor(255, 255, 255);
+      const metaBanner = `Evento #${idx + 1}  ·  ${ev.date}  ·  ${evStatusLabel} · ${ev.eventType}  ·  ${ev.location}`;
+      doc.text(metaBanner.slice(0, 108), 17, y + 5.5);
+      y += 12.5;
+
+      // Event Title
+      const titleLines = doc.splitTextToSize(ev.title, 180);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(11);
+      doc.setTextColor(...TEXT_DARK);
+      y = writeWrappedParagraphLines(doc, titleLines, 14, y, 5);
+      y += 1;
+
+      // Full Event Description
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(9.2);
+      doc.setTextColor(...TEXT_DARK);
+      const summaryLines = doc.splitTextToSize(
+        ev.summary?.trim() || 'Sem descrição adicional registada.',
+        178
+      );
+      y = writeWrappedParagraphLines(doc, summaryLines, 14, y, 4.5);
+      y += 2.5;
+
+      // Event Comments (Oldest -> Newest)
+      y = ensurePageSpace(doc, y, 14);
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(226, 232, 240);
+      doc.roundedRect(14, y, 182, 7, 1.2, 1.2, 'FD');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.2);
+      doc.setTextColor(...DEEP_NAVY);
+      doc.text(`Comentários do Evento (${evComments.length})`, 17, y + 4.8);
+      y += 10.5;
+
+      if (evComments.length === 0) {
+        doc.setFont('helvetica', 'italic');
+        doc.setFontSize(8.2);
+        doc.setTextColor(...TEXT_MUTED);
+        doc.text('Sem comentários registados neste evento.', 17, y);
+        y += 5.5;
+      } else {
+        for (let cIdx = 0; cIdx < evComments.length; cIdx++) {
+          const c = evComments[cIdx];
+          const dateStr = formatCommentDateLabel(c.createdAt);
+          const authorPrefix = `${cIdx + 1}. ${c.authorName}${dateStr ? ` (${dateStr})` : ''}: `;
+          const commentLines = doc.splitTextToSize(`${authorPrefix}${c.text}`, 174);
+          y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.2 + 3));
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(8.4);
+          doc.setTextColor(...TEXT_DARK);
+          y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4.1);
+          y += 1;
         }
-      },
-    });
-    y = getLastTableY(doc, y);
+        y += 1.5;
+      }
+
+      // Event Photographs (Rendered inline with Captions)
+      if (ev.imageUrls && ev.imageUrls.length > 0) {
+        const loadedImgs = await Promise.all(
+          ev.imageUrls.map((url) => fetchImageAsJpegDataUrl(url).catch(() => null))
+        );
+        const readyPhotos = loadedImgs
+          .map((photo, pIdx) =>
+            photo
+              ? {
+                  photo,
+                  caption:
+                    ev.photoCaptions?.[pIdx]?.trim() ||
+                    `Fotografia ${pIdx + 1} · ${ev.title} (${ev.date})`,
+                }
+              : null
+          )
+          .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
+
+        if (readyPhotos.length > 0) {
+          y = ensurePageSpace(doc, y, 16);
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(8.5);
+          doc.setTextColor(...ROYAL_BLUE);
+          doc.text(`Fotografias do Evento (${readyPhotos.length}):`, 14, y);
+          y += 4;
+          y = await renderPhotoGridPairs(doc, readyPhotos, y);
+        }
+      }
+
+      // Subtle Divider Between Chronological Events
+      doc.setDrawColor(226, 232, 240);
+      doc.line(14, y, 196, y);
+      y += 6;
+    }
   }
 
-  // Family Stories (Chronological)
+  // SECTION 2: Family Stories & Oral Memory (Oldest -> Newest) with Narrative & Photos
   if (sortedStories.length > 0) {
     y = ensurePageSpace(doc, y, 26);
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10.5);
+    doc.setFontSize(11.5);
     doc.setTextColor(...DEEP_NAVY);
-    doc.text(`Histórias & Memória Oral da Família (${sortedStories.length})`, 14, y);
-    y += 4;
-    autoTable(doc, {
-      startY: y,
-      head: [['Época / Data', 'Título & Categoria', 'Narrador / Local', 'Narrativa Completa']],
-      body: sortedStories.map((s) => [
+    doc.text(
+      `2. Histórias & Memória Oral da Família (Mais Antigo -> Mais Novo · ${sortedStories.length})`,
+      14,
+      y
+    );
+    y += 6;
+
+    for (let sIdx = 0; sIdx < sortedStories.length; sIdx++) {
+      const s = sortedStories[sIdx];
+      y = ensurePageSpace(doc, y, 30);
+
+      doc.setFillColor(88, 28, 135);
+      doc.roundedRect(14, y, 182, 8, 1.5, 1.5, 'F');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.2);
+      doc.setTextColor(255, 255, 255);
+      const storyMeta = [
+        `História #${sIdx + 1}`,
         s.eraOrDate,
-        `${s.title}\n(${s.category})`,
-        [s.narrator ? `Narr.: ${s.narrator}` : null, s.village || s.location]
-          .filter(Boolean)
-          .join(' · ') || '—',
-        s.body,
-      ]),
-      styles: { fontSize: 8.2, cellPadding: 2.6 },
-      columnStyles: { 0: { cellWidth: 22 }, 3: { cellWidth: 74 } },
-      headStyles: { fillColor: [88, 28, 135], textColor: [255, 255, 255] },
-      margin: { left: 14, right: 14, bottom: 20 },
-    });
-    y = getLastTableY(doc, y);
+        s.category,
+        s.narrator ? `Narr.: ${s.narrator}` : null,
+        s.village || s.location,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      doc.text(storyMeta.slice(0, 108), 17, y + 5.3);
+      y += 12;
+
+      const sTitleLines = doc.splitTextToSize(s.title, 180);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10.8);
+      doc.setTextColor(...TEXT_DARK);
+      y = writeWrappedParagraphLines(doc, sTitleLines, 14, y, 5);
+
+      if (s.relatedMemberNames && s.relatedMemberNames.length > 0) {
+        doc.setFont('helvetica', 'italic');
+        doc.setFontSize(8.2);
+        doc.setTextColor(88, 28, 135);
+        const relLines = doc.splitTextToSize(
+          `Membros citados: ${s.relatedMemberNames.join(', ')}`,
+          178
+        );
+        y = writeWrappedParagraphLines(doc, relLines, 14, y, 4.1);
+      }
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(9.2);
+      doc.setTextColor(...TEXT_DARK);
+      const bodyLines = doc.splitTextToSize(s.body || '', 178);
+      y = writeWrappedParagraphLines(doc, bodyLines, 14, y + 1, 4.5);
+      y += 3;
+
+      if (s.photos && s.photos.length > 0) {
+        const loadedStoryImgs = await Promise.all(
+          s.photos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
+        );
+        const readyStoryPhotos = loadedStoryImgs
+          .map((photo, pIdx) =>
+            photo
+              ? {
+                  photo,
+                  caption: s.photos?.[pIdx]?.caption?.trim() || `${s.title} (${s.eraOrDate})`,
+                }
+              : null
+          )
+          .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
+        if (readyStoryPhotos.length > 0) {
+          y = await renderPhotoGridPairs(doc, readyStoryPhotos, y);
+        }
+      }
+
+      doc.setDrawColor(226, 232, 240);
+      doc.line(14, y, 196, y);
+      y += 6;
+    }
   }
 
-  // ALL Events (Planned + Completed + Historical)
-  if (allEventsSorted.length > 0) {
+  // SECTION 3: Official Minutes & Family Uploaded Documents (Oldest -> Newest)
+  if (approvedDocs.length > 0 || approvedMemberDocs.length > 0) {
+    y = ensurePageSpace(doc, y, 26);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11.5);
+    doc.setTextColor(...DEEP_NAVY);
+    doc.text('3. Atas, Estatutos & Documentos Familiares (Mais Antigo -> Mais Novo)', 14, y);
+    y += 5;
+
+    if (approvedDocs.length > 0) {
+      autoTable(doc, {
+        startY: y,
+        head: [['Emissão', 'Ref.', 'Documento / Ata', 'Categoria', 'Resumo', 'Autor']],
+        body: approvedDocs.map((d) => [
+          d.issueDate,
+          d.referenceCode || '—',
+          d.title,
+          d.category,
+          d.summary || '—',
+          d.authorName,
+        ]),
+        styles: { fontSize: 8.2, cellPadding: 2.5 },
+        columnStyles: { 4: { cellWidth: 60 } },
+        headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
+        margin: { left: 14, right: 14, bottom: 20 },
+      });
+      y = getLastTableY(doc, y);
+    }
+
+    if (approvedMemberDocs.length > 0) {
+      autoTable(doc, {
+        startY: y,
+        head: [['Data', 'Documento / Comprovativo', 'Categoria', 'Resumo / Notas', 'Carregado Por']],
+        body: approvedMemberDocs.map((d) => [
+          d.docDate,
+          d.title,
+          d.category,
+          d.summary || (d.scope === 'family' ? 'Arquivo da Família' : d.targetMemberName || 'Pessoal'),
+          d.uploadedByName,
+        ]),
+        styles: { fontSize: 8.2, cellPadding: 2.5 },
+        columnStyles: { 3: { cellWidth: 58 } },
+        headStyles: { fillColor: ROYAL_BLUE, textColor: [255, 255, 255] },
+        margin: { left: 14, right: 14, bottom: 20 },
+      });
+      y = getLastTableY(doc, y);
+    }
+  }
+
+  // SECTION 4: Approved Official Posts (Oldest -> Newest)
+  if (approvedPosts.length > 0) {
     y = ensurePageSpace(doc, y, 24);
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10.5);
+    doc.setFontSize(11.5);
     doc.setTextColor(...DEEP_NAVY);
-    doc.text(`Todos os Eventos & Marcos Históricos (${allEventsSorted.length})`, 14, y);
+    doc.text(
+      `4. Publicações Aprovadas para Registo Oficial (Mais Antigo -> Mais Novo · ${approvedPosts.length})`,
+      14,
+      y
+    );
     y += 4;
     autoTable(doc, {
       startY: y,
-      head: [['Data', 'Estado / Tipo', 'Título do Evento', 'Local', 'Síntese']],
-      body: allEventsSorted.map((ev) => [
-        ev.date,
-        `${ev.isHistorical ? 'História' : ev.eventStatus === 'planned' ? 'Planeado' : 'Realizado'} · ${ev.eventType}`,
-        ev.title,
-        ev.location,
-        ev.summary,
-      ]),
-      styles: { fontSize: 8.3, cellPadding: 2.6 },
-      columnStyles: { 4: { cellWidth: 64 } },
-      headStyles: { fillColor: ROYAL_BLUE, textColor: [255, 255, 255] },
-      margin: { left: 14, right: 14, bottom: 20 },
-    });
-    y = getLastTableY(doc, y);
-  }
-
-  const bioMembers = sortedMembers.filter(
-    (m) =>
-      Boolean(m.biography?.trim()) ||
-      Boolean(m.autobiography?.trim()) ||
-      (m.customFields && m.customFields.length > 0)
-  );
-  if (bioMembers.length > 0) {
-    autoTable(doc, {
-      startY: y,
-      head: [['Foto', 'Membro', 'Biografia / Autobiografia', 'Campos Personalizados']],
-      body: bioMembers.map((m) => [
-        '',
-        `${m.fullName} (${m.memberCode})`,
-        [
-          m.biography?.trim() ? `Bio: ${m.biography.trim()}` : null,
-          m.autobiography?.trim() ? `Auto: ${m.autobiography.trim()}` : null,
-        ]
-          .filter(Boolean)
-          .join('\n'),
-        (m.customFields || []).map((cf) => `${cf.label}: ${cf.value}`).join(' · ') || '—',
-      ]),
-      styles: { fontSize: 8, cellPadding: 2.4, valign: 'middle', minCellHeight: 12 },
-      columnStyles: {
-        0: { cellWidth: 14, halign: 'center' },
-        2: { cellWidth: 78 },
-      },
-      headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
-      margin: { left: 14, right: 14, bottom: 20 },
-      didDrawCell: (data) => {
-        if (data.section === 'body' && data.column.index === 0) {
-          const rowMember = bioMembers[data.row.index];
-          if (rowMember) {
-            drawPdfAvatarCell(
-              doc,
-              avatarMap.get(rowMember.id),
-              rowMember.fullName,
-              data.cell.x,
-              data.cell.y,
-              data.cell.width,
-              data.cell.height,
-              9.5
-            );
-          }
-        }
-      },
-    });
-    y = getLastTableY(doc, y);
-  }
-
-  if (approvedPosts.length > 0) {
-    autoTable(doc, {
-      startY: y,
-      head: [['Autor', 'Publicação Aprovada para Registo Oficial', 'Reações / Coment.']],
+      head: [['Data', 'Autor', 'Publicação Aprovada', 'Reações / Coment.']],
       body: approvedPosts.map((p) => [
+        extractTimestampIsoDate(p.createdAt, '—'),
         p.authorName,
-        p.content,
+        p.title ? `${p.title}\n${p.content}` : p.content,
         `${p.reactionsCount} reações · ${p.commentsCount} coment.`,
       ]),
-      styles: { fontSize: 8.5, cellPadding: 2.6 },
-      columnStyles: { 1: { cellWidth: 96 } },
+      styles: { fontSize: 8.4, cellPadding: 2.6 },
+      columnStyles: { 0: { cellWidth: 22 }, 2: { cellWidth: 88 } },
       headStyles: { fillColor: GOLD_ACCENT, textColor: [15, 23, 42] },
       margin: { left: 14, right: 14, bottom: 20 },
     });
     y = getLastTableY(doc, y);
   }
 
-  if (approvedDocs.length > 0) {
-    autoTable(doc, {
-      startY: y,
-      head: [['Emissão', 'Ref.', 'Documento / Ata Oficial', 'Categoria']],
-      body: approvedDocs.map((d) => [
-        d.issueDate,
-        d.referenceCode || '—',
-        d.title,
-        d.category,
-      ]),
-      styles: { fontSize: 8.5, cellPadding: 2.6 },
-      headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
-      margin: { left: 14, right: 14, bottom: 20 },
-    });
-    y = getLastTableY(doc, y);
-  }
-
-  if (approvedMemberDocs.length > 0) {
-    autoTable(doc, {
-      startY: y,
-      head: [['Data', 'Arquivo Familiar Anexado', 'Categoria', 'Âmbito', 'Carregado Por']],
-      body: approvedMemberDocs.map((d) => [
-        d.docDate,
-        d.title,
-        d.category,
-        d.scope === 'family' ? 'Família' : d.targetMemberName || 'Pessoal',
-        d.uploadedByName,
-      ]),
-      styles: { fontSize: 8.2, cellPadding: 2.5 },
-      headStyles: { fillColor: ROYAL_BLUE, textColor: [255, 255, 255] },
-      margin: { left: 14, right: 14, bottom: 20 },
-    });
-    y = getLastTableY(doc, y);
-  }
-
-  if (options.kinshipAssertions && options.kinshipAssertions.length > 0) {
-    autoTable(doc, {
-      startY: y,
-      head: [['Foto', 'Membro', 'Relação de Parentesco', 'Familiar Identificado', 'Notas']],
-      body: options.kinshipAssertions.map((k) => [
-        '',
-        k.fromMemberName,
-        k.relationLabel,
-        k.toMemberName,
-        k.notes || '—',
-      ]),
-      styles: { fontSize: 8.2, cellPadding: 2.5, valign: 'middle', minCellHeight: 12 },
-      columnStyles: { 0: { cellWidth: 14, halign: 'center' } },
-      headStyles: { fillColor: GOLD_ACCENT, textColor: [15, 23, 42] },
-      margin: { left: 14, right: 14, bottom: 20 },
-      didDrawCell: (data) => {
-        if (data.section === 'body' && data.column.index === 0) {
-          const k = options.kinshipAssertions?.[data.row.index];
-          if (k) {
-            const m = findMember(k.fromMemberId, k.fromMemberName);
-            drawPdfAvatarCell(
-              doc,
-              m ? avatarMap.get(m.id) : null,
-              k.fromMemberName,
-              data.cell.x,
-              data.cell.y,
-              data.cell.width,
-              data.cell.height,
-              9.5
-            );
-          }
-        }
-      },
-    });
-    y = getLastTableY(doc, y);
-  }
-
-  // Approved Official Photographs & Captions from Stories, Posts, Events, and Family Uploads
+  // SECTION 5: Approved Official Photo Gallery Index (Oldest -> Newest)
   const officialGallery: ApprovedPhotoGalleryItem[] = [];
   for (const s of sortedStories) {
     if (s.approvedForOfficialDoc !== false) {
@@ -2031,7 +2011,7 @@ export async function generateOfficialElderDossierPDF(
       });
     });
   }
-  for (const ev of allEventsSorted) {
+  for (const ev of sortedEvents) {
     if (ev.approvedForOfficialDoc !== false && ev.imageUrls?.length) {
       ev.imageUrls.forEach((url, idx) => {
         officialGallery.push({
@@ -2054,17 +2034,63 @@ export async function generateOfficialElderDossierPDF(
     }
   }
 
-  if (officialGallery.length > 0) {
+  const orderedGallery = [...officialGallery].sort((a, b) =>
+    compareDateAsc(a.date, b.date)
+  );
+
+  if (orderedGallery.length > 0) {
     await renderOfficialPhotoGallerySection(
       doc,
-      'Galeria Fotográfica Oficial Aprovada & Descrições',
-      officialGallery,
+      '5. Galeria Fotográfica Oficial Aprovada & Descrições (Mais Antigo -> Mais Novo)',
+      orderedGallery,
       y
     );
   }
 
   addFooters(doc, settings);
-  doc.save(`Dossier_Geral_Familia_Ne_Nkanga_${new Date().toISOString().slice(0, 10)}.pdf`);
+  doc.save(outputFilename);
+}
+
+export async function generateHistoryEventsPDF(
+  events: FamilyEvent[],
+  documents: FamilyDocument[],
+  settings: FamilySettings,
+  options: HistoryPdfOptions = {}
+) {
+  await buildUnifiedHistoricalOfficialPDF(
+    events,
+    documents,
+    settings,
+    {
+      posts: options.posts,
+      stories: options.stories,
+      memberDocuments: options.memberDocuments,
+      eventCommentsByEvent: options.eventCommentsByEvent,
+    },
+    `Dossier_Historico_Ne_Nkanga_${new Date().toISOString().slice(0, 10)}.pdf`
+  );
+}
+
+export async function generateOfficialElderDossierPDF(
+  _members: FamilyMember[],
+  posts: SocialPost[],
+  events: FamilyEvent[],
+  documents: FamilyDocument[],
+  settings: FamilySettings,
+  options: OfficialElderDossierOptions = {}
+) {
+  await buildUnifiedHistoricalOfficialPDF(
+    events,
+    documents,
+    settings,
+    {
+      posts,
+      stories: options.stories,
+      memberDocuments: options.memberDocuments,
+      eventCommentsByEvent: options.eventCommentsByEvent,
+    },
+    `Dossier_Oficial_Familia_Ne_Nkanga_${new Date().toISOString().slice(0, 10)}.pdf`
+  );
 }
 
 export async function generateSingleStoryPDF(
@@ -2279,14 +2305,16 @@ export async function generateEventReportPDF(
     'event'
   );
 
-  const [avatarResults, eventPhotoResults] = await Promise.all([
+  const [avatarResults, eventPhotoResults, eventCommentsMap] = await Promise.all([
     Promise.all(
       attendances.map((att) =>
         att.photoUrl ? fetchImageAsJpegDataUrl(att.photoUrl, 240) : Promise.resolve(null)
       )
     ),
     Promise.all((event.imageUrls || []).map((url) => fetchImageAsJpegDataUrl(url))),
+    fetchEventCommentsMap([event]),
   ]);
+  const eventComments = eventCommentsMap[event.id] || [];
 
   const summaryLines = doc.splitTextToSize(event.summary || 'Sem descrição adicional.', 170);
   const infoBoxHeight = Math.max(36, 26 + summaryLines.length * 4.4);
@@ -2403,15 +2431,17 @@ export async function generateEventReportPDF(
   if (eventContributions.length > 0 || eventExpenses.length > 0) {
     const revSum = eventContributions.reduce((acc, c) => acc + c.amountAOA, 0);
     const expSum = eventExpenses.reduce((acc, e) => acc + e.amountAOA, 0);
+    const sortedContribs = [...eventContributions].sort((a, b) => compareDateAsc(a.date, b.date));
+    const sortedExps = [...eventExpenses].sort((a, b) => compareDateAsc(a.date, b.date));
     const rows = [
-      ...eventContributions.map((c) => [
+      ...sortedContribs.map((c) => [
         c.date,
         'Receita / Contrib.',
         `${c.memberName} (${c.category})`,
         `+${formatAOA(c.amountAOA)}`,
         c.status === 'confirmed' ? 'Confirmado' : 'Pendente',
       ]),
-      ...eventExpenses.map((e) => [
+      ...sortedExps.map((e) => [
         e.date,
         'Despesa',
         `${e.title} (${e.beneficiary})`,
@@ -2420,6 +2450,7 @@ export async function generateEventReportPDF(
       ]),
     ];
 
+    y = ensurePageSpace(doc, y, 24);
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(11);
     doc.setTextColor(...DEEP_NAVY);
@@ -2435,9 +2466,32 @@ export async function generateEventReportPDF(
       body: rows,
       styles: { fontSize: 8.5, cellPadding: 2.4 },
       headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
-      margin: { left: 14, right: 14 },
+      margin: { left: 14, right: 14, bottom: 20 },
     });
-    y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 10;
+    y = getLastTableY(doc, y);
+  }
+
+  if (eventComments.length > 0) {
+    y = ensurePageSpace(doc, y, 22);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    doc.setTextColor(...DEEP_NAVY);
+    doc.text(`Comentários & Testemunhos no Evento (Mais Antigo -> Mais Novo · ${eventComments.length})`, 14, y);
+    y += 4;
+    autoTable(doc, {
+      startY: y,
+      head: [['Data', 'Autor', 'Comentário']],
+      body: eventComments.map((c) => [
+        formatCommentDateLabel(c.createdAt) || '—',
+        c.authorName,
+        c.text,
+      ]),
+      styles: { fontSize: 8.4, cellPadding: 2.5 },
+      columnStyles: { 0: { cellWidth: 24 }, 1: { cellWidth: 44, fontStyle: 'bold' } },
+      headStyles: { fillColor: ROYAL_BLUE, textColor: [255, 255, 255] },
+      margin: { left: 14, right: 14, bottom: 20 },
+    });
+    y = getLastTableY(doc, y);
   }
 
   const validPhotos = eventPhotoResults

@@ -1,5 +1,9 @@
 import { normalizeText } from './antiDuplication';
-import { getMemberSpouses, inferLineageFromParents } from './lineage';
+import {
+  getMemberSpouses,
+  inferLineageFromAncestry,
+  isNkangaTangaOrigin,
+} from './lineage';
 import {
   FamilyEvent,
   FamilyMember,
@@ -110,6 +114,35 @@ export function getGenerationLabel(gen: number): string {
   return `${gen}ª Geração — Descendentes`;
 }
 
+const KNOWN_FAMILY_NAMES_CACHE_KEY = 'nkanga_known_family_names_v1';
+
+export function cacheKnownFamilyNames(names: string[]): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const clean = Array.from(
+      new Set(names.map((n) => n.trim()).filter((n) => n.length >= 2))
+    ).slice(0, 200);
+    if (clean.length > 0) {
+      window.localStorage.setItem(KNOWN_FAMILY_NAMES_CACHE_KEY, JSON.stringify(clean));
+    }
+  } catch {
+    // Ignore storage quota/private mode errors
+  }
+}
+
+export function readCachedFamilyNames(): string[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(KNOWN_FAMILY_NAMES_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === 'string' && item.trim().length >= 2);
+  } catch {
+    return [];
+  }
+}
+
 export function extractUniqueFamilyNames(
   members: FamilyMember[],
   directory: MemberDirectoryEntry[] = [],
@@ -125,6 +158,7 @@ export function extractUniqueFamilyNames(
 
   push(settings?.familyName || 'Ne Nkanga');
   push('Ne Nkanga');
+  push('Nkanga');
   for (const m of members) {
     push(m.familyName);
     push(m.fatherFamilyName);
@@ -132,6 +166,9 @@ export function extractUniqueFamilyNames(
   }
   for (const d of directory) {
     push(d.familyName);
+  }
+  for (const cached of readCachedFamilyNames()) {
+    push(cached);
   }
   return Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
 }
@@ -405,21 +442,40 @@ export function analyzeFamilyIntelligence(
       }
     }
 
-    // 4. Lineage consistency check when parents are linked
+    // 4. Lineage consistency check when parents or parent origins are filled
     const fatherObj = m.fatherId ? memberById.get(m.fatherId) : undefined;
     const motherObj = m.motherId ? memberById.get(m.motherId) : undefined;
-    if (fatherObj || motherObj) {
-      const hasMotherNkanga =
+    if (
+      fatherObj ||
+      motherObj ||
+      m.motherFamilyName ||
+      m.fatherFamilyName
+    ) {
+      const hasMotherNkangaTanga =
         motherObj?.lineageType === 'familia_materna' ||
-        normalizeText(m.motherFamilyName || '').includes('nkanga');
-      const hasFatherNkanga =
+        isNkangaTangaOrigin(
+          m.motherFamilyName || motherObj?.familyName,
+          m.motherVillage || motherObj?.originVillage
+        );
+      const hasFatherNkangaTanga =
         fatherObj?.lineageType === 'familia_materna' ||
-        normalizeText(m.fatherFamilyName || '').includes('nkanga');
-      const expected = inferLineageFromParents({
+        isNkangaTangaOrigin(
+          m.fatherFamilyName || fatherObj?.familyName,
+          m.fatherVillage || fatherObj?.originVillage
+        );
+      const expected = inferLineageFromAncestry({
+        father: fatherObj,
+        mother: motherObj,
         fatherLineage: fatherObj?.lineageType,
         motherLineage: motherObj?.lineageType,
-        hasFatherInFamily: hasFatherNkanga,
-        hasMotherInFamily: hasMotherNkanga,
+        motherFamilyName: m.motherFamilyName,
+        motherVillage: m.motherVillage,
+        fatherFamilyName: m.fatherFamilyName,
+        fatherVillage: m.fatherVillage,
+        hasFatherInFamily: hasFatherNkangaTanga,
+        hasMotherInFamily: hasMotherNkangaTanga,
+        allMembers: members,
+        isSpouse: m.lineageType === 'conjuge',
         fallback: m.lineageType || 'familia_materna',
       }).lineageType;
       const current = m.lineageType || 'familia_materna';
@@ -430,10 +486,12 @@ export function analyzeFamilyIntelligence(
           suggestedLineage: expected,
           reason:
             expected === 'familia_materna'
-              ? 'Mãe pertencente à linhagem Ne Nkanga (regra matrilinear)'
+              ? 'Mãe pertencente à Família Nkanga da Aldeia Tanga (Família)'
               : expected === 'filho_paterno'
-              ? 'Pai pertencente à Família Ne Nkanga (Filho da Família)'
-              : 'Descendente por linha paterna de geração seguinte (Neto)',
+              ? 'Pai pertencente à Família Nkanga da Aldeia Tanga (Filho da Família)'
+              : expected === 'neto_geracao'
+              ? 'Pai ou mãe é Filho(a)/descendente da Família Nkanga da Aldeia Tanga (Neto)'
+              : 'Sem ligação parental directa à Família Nkanga – Aldeia Tanga',
         });
       }
     }

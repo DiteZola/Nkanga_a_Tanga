@@ -48,6 +48,7 @@ import {
   cloneFileToMemory,
   uploadFamilyImage,
 } from '../lib/mediaUpload';
+import { writeOfflineSnapshot } from '../lib/offlineCache';
 import { fastCommit } from '../lib/offlineSyncQueue';
 import {
   formatAOA,
@@ -56,6 +57,7 @@ import {
 } from '../lib/pdfGenerator';
 import { AnimatedCommentTicker } from './AnimatedCommentTicker';
 import { FamilyImage } from './FamilyImage';
+import { MentionTextarea } from './MentionTextarea';
 import { PhotoGalleryGrid } from './PhotoGalleryGrid';
 import {
   Contribution,
@@ -79,12 +81,14 @@ import {
   MAX_POST_IMAGES,
   MemberDirectoryEntry,
   MemberUploadedDocument,
+  SocialPost,
   UserRole,
 } from '../types/family';
 
 interface EventsHistoryModuleProps {
   events: FamilyEvent[];
   documents: FamilyDocument[];
+  posts?: SocialPost[];
   stories?: FamilyStory[];
   members?: FamilyMember[];
   directory?: MemberDirectoryEntry[];
@@ -123,6 +127,7 @@ interface QuickAttendeeOption {
 export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
   events,
   documents,
+  posts = [],
   stories = [],
   members = [],
   directory = [],
@@ -301,10 +306,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
       if (filter === 'upcoming') return !ev.isHistorical;
       return true;
     });
-    if (filter === 'planned') {
-      return list.sort((a, b) => a.date.localeCompare(b.date));
-    }
-    return list.sort((a, b) => b.date.localeCompare(a.date));
+    return list.sort((a, b) => a.date.localeCompare(b.date));
   }, [events, filter]);
 
   const directoryByUid = useMemo(() => {
@@ -315,11 +317,11 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
     return map;
   }, [directory]);
 
-  // Preload comments for events that have comments (planned or historical) for animated rotation
+  // Preload comments for events that have comments (planned or historical) for animated rotation & offline PDF
   useEffect(() => {
     const withComments = events
       .filter((ev) => (ev.commentsCount || 0) > 0)
-      .slice(0, 20);
+      .slice(0, 25);
     if (withComments.length === 0) return;
 
     let cancelled = false;
@@ -330,7 +332,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
             query(
               collection(db, 'events', ev.id, 'comments'),
               where('familyId', '==', FAMILY_ID),
-              limit(15)
+              limit(100)
             )
           );
           if (cancelled) return;
@@ -344,6 +346,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
               const tb = (b.createdAt as { seconds?: number })?.seconds || 0;
               return ta - tb;
             });
+          writeOfflineSnapshot(`eventComments_${ev.id}`, list);
           setPreviewCommentsByEvent((prev) => ({ ...prev, [ev.id]: list }));
         } catch {
           // Ignore offline transient read errors
@@ -379,6 +382,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
             const tb = (b.createdAt as { seconds?: number })?.seconds || 0;
             return ta - tb;
           });
+        writeOfflineSnapshot(`eventComments_${commentsEvent.id}`, list);
         setEventComments(list);
         setPreviewCommentsByEvent((prev) => ({ ...prev, [commentsEvent.id]: list }));
       },
@@ -1076,9 +1080,11 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                 if (canDownloadProtectedFiles) {
                   void generateHistoryEventsPDF(events, documents, settings, {
                     members,
+                    posts,
                     stories,
                     memberDocuments,
                     kinshipAssertions,
+                    eventCommentsByEvent: previewCommentsByEvent,
                   });
                 } else {
                   onRequestFileAccess();
@@ -1302,11 +1308,14 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
             <label className="block text-xs font-semibold text-slate-700 mb-1">
               Descrição / Informações do Evento *
             </label>
-            <textarea
+            <MentionTextarea
               rows={3}
               value={summary}
-              onChange={(e) => setSummary(e.target.value)}
+              onValueChange={setSummary}
+              members={members}
+              directory={directory}
               maxLength={1200}
+              placeholder="Descreva o evento e escreva @nome para identificar membros..."
               className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
               required
             />
@@ -1813,11 +1822,14 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Descrição / Informações *
                 </label>
-                <textarea
+                <MentionTextarea
                   rows={4}
                   value={editSummary}
-                  onChange={(e) => setEditSummary(e.target.value)}
+                  onValueChange={setEditSummary}
+                  members={members}
+                  directory={directory}
                   maxLength={1200}
+                  placeholder="Descrição do evento (escreva @nome para identificar membros)..."
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   required
                 />
@@ -2569,17 +2581,23 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
 
             <form
               onSubmit={(e) => void handleAddEventComment(e)}
-              className="pt-3 border-t border-slate-200 flex items-center gap-2 bg-white sticky bottom-0"
+              className="pt-3 border-t border-slate-200 flex items-start gap-2 bg-white sticky bottom-0"
             >
-              <input
-                type="text"
-                value={eventCommentInput}
-                onChange={(e) => setEventCommentInput(e.target.value)}
-                maxLength={FIELD_LIMITS.commentText}
-                placeholder="Escrever comentário sobre este evento..."
-                className="flex-1 min-w-0 px-3 py-2 text-xs border border-slate-300 rounded-lg"
-                required
-              />
+              <div className="flex-1 min-w-0">
+                <MentionTextarea
+                  singleLine
+                  dropdownPlacement="above"
+                  showMentionButton={false}
+                  value={eventCommentInput}
+                  onValueChange={setEventCommentInput}
+                  members={members}
+                  directory={directory}
+                  maxLength={FIELD_LIMITS.commentText}
+                  placeholder="Escrever comentário (@nome para identificar)..."
+                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                  required
+                />
+              </div>
               <button
                 type="submit"
                 disabled={savingEventComment || !eventCommentInput.trim()}

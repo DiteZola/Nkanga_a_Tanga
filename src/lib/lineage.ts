@@ -8,6 +8,28 @@ export interface LineageClassification {
   description: string;
 }
 
+function normalizeOriginWord(raw?: string): string {
+  return (raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+export function isNkangaOrigin(familyName?: string): boolean {
+  const norm = normalizeOriginWord(familyName);
+  return norm.includes('nkanga');
+}
+
+export function isTangaVillage(village?: string): boolean {
+  const norm = normalizeOriginWord(village);
+  return norm.includes('tanga');
+}
+
+export function isNkangaTangaOrigin(familyName?: string, village?: string): boolean {
+  return isNkangaOrigin(familyName) && isTangaVillage(village);
+}
+
 export const LINEAGE_DEFINITIONS: Record<LineageType, LineageClassification> = {
   familia_materna: {
     lineageType: 'familia_materna',
@@ -15,7 +37,7 @@ export const LINEAGE_DEFINITIONS: Record<LineageType, LineageClassification> = {
     label: 'Família Ne Nkanga (Linhagem Materna)',
     shortLabel: 'Família Ne Nkanga',
     description:
-      'Mãe pertencente à Família Ne Nkanga – Aldeia Tanga. Integra o tronco principal da família.',
+      'A mãe é da Família Nkanga da Aldeia Tanga. Integra diretamente a Família.',
   },
   filho_paterno: {
     lineageType: 'filho_paterno',
@@ -23,7 +45,7 @@ export const LINEAGE_DEFINITIONS: Record<LineageType, LineageClassification> = {
     label: 'Filho(a) da Família (Ramo Paterno)',
     shortLabel: 'Filho(a) da Família',
     description:
-      'Pai pertencente à Família Ne Nkanga (mãe de outra linhagem). Reconhecido como Filho(a) da casa.',
+      'O pai é da Família Nkanga da Aldeia Tanga (e a mãe de outra família/aldeia).',
   },
   neto_geracao: {
     lineageType: 'neto_geracao',
@@ -31,7 +53,7 @@ export const LINEAGE_DEFINITIONS: Record<LineageType, LineageClassification> = {
     label: 'Neto(a) / Gerações Seguintes',
     shortLabel: 'Neto(a) / Geração',
     description:
-      'Descendente cujo pai é Filho da Família Ne Nkanga. Reconhecido como Neto(a) até às próximas gerações.',
+      'O pai ou a mãe é Filho(a) da Família Nkanga da Aldeia Tanga (inclui avós e bisavós Nkanga de Tanga).',
   },
   conjuge: {
     lineageType: 'conjuge',
@@ -46,7 +68,7 @@ export const LINEAGE_DEFINITIONS: Record<LineageType, LineageClassification> = {
     label: 'Amigo da Família',
     shortLabel: 'Amigo',
     description:
-      'Amigo próximo com acesso à rede social e chat, sem acesso aos ficheiros e finanças internas.',
+      'Sem linhagem Nkanga (Aldeia Tanga). Pode ver e reagir às publicações e enviar publicações para aprovação.',
   },
   convidado: {
     lineageType: 'convidado',
@@ -54,7 +76,7 @@ export const LINEAGE_DEFINITIONS: Record<LineageType, LineageClassification> = {
     label: 'Convidado',
     shortLabel: 'Convidado',
     description:
-      'Visitante convidado para comunicações e eventos comunitários, com acesso restrito aos dados da família.',
+      'Sem linhagem Nkanga (Aldeia Tanga). Pode ver e reagir às publicações e enviar publicações para aprovação.',
   },
 };
 
@@ -84,6 +106,125 @@ export function classifyFromRegistrationLink(link: OriginLinkInput): LineageClas
   }
 }
 
+function memberHasNkangaTangaSelfOrigin(member: FamilyMember): boolean {
+  if (member.lineageType === 'familia_materna') return true;
+  if (isNkangaTangaOrigin(member.familyName, member.originVillage)) return true;
+  if (isNkangaTangaOrigin(member.motherFamilyName, member.motherVillage)) return true;
+  return false;
+}
+
+export function ancestorHasNkangaTangaLink(
+  member: FamilyMember | undefined,
+  membersById: Map<string, FamilyMember>,
+  maxDepth = 4,
+  visited = new Set<string>()
+): boolean {
+  if (!member || maxDepth <= 0 || visited.has(member.id)) return false;
+  visited.add(member.id);
+
+  if (
+    member.lineageType === 'familia_materna' ||
+    member.lineageType === 'filho_paterno' ||
+    member.lineageType === 'neto_geracao' ||
+    isNkangaTangaOrigin(member.familyName, member.originVillage) ||
+    isNkangaTangaOrigin(member.fatherFamilyName, member.fatherVillage) ||
+    isNkangaTangaOrigin(member.motherFamilyName, member.motherVillage)
+  ) {
+    return true;
+  }
+
+  const father = member.fatherId ? membersById.get(member.fatherId) : undefined;
+  const mother = member.motherId ? membersById.get(member.motherId) : undefined;
+  return (
+    ancestorHasNkangaTangaLink(father, membersById, maxDepth - 1, visited) ||
+    ancestorHasNkangaTangaLink(mother, membersById, maxDepth - 1, visited)
+  );
+}
+
+export function inferLineageFromAncestry(params: {
+  mother?: FamilyMember;
+  father?: FamilyMember;
+  motherLineage?: LineageType;
+  fatherLineage?: LineageType;
+  motherFamilyName?: string;
+  motherVillage?: string;
+  fatherFamilyName?: string;
+  fatherVillage?: string;
+  hasMotherInFamily?: boolean;
+  hasFatherInFamily?: boolean;
+  grandparentOrAncestorInNkangaTanga?: boolean;
+  isSpouse?: boolean;
+  allMembers?: FamilyMember[];
+  fallback?: LineageType;
+}): LineageClassification {
+  const {
+    mother,
+    father,
+    motherLineage,
+    fatherLineage,
+    motherFamilyName,
+    motherVillage,
+    fatherFamilyName,
+    fatherVillage,
+    hasMotherInFamily,
+    hasFatherInFamily,
+    grandparentOrAncestorInNkangaTanga,
+    isSpouse,
+    allMembers,
+    fallback,
+  } = params;
+
+  const effMotherLineage = mother?.lineageType || motherLineage;
+  const effFatherLineage = father?.lineageType || fatherLineage;
+  const motherIsNkangaTanga =
+    effMotherLineage === 'familia_materna' ||
+    (mother ? memberHasNkangaTangaSelfOrigin(mother) : false) ||
+    isNkangaTangaOrigin(motherFamilyName, motherVillage) ||
+    Boolean(hasMotherInFamily && !effMotherLineage);
+
+  if (motherIsNkangaTanga) {
+    return LINEAGE_DEFINITIONS.familia_materna;
+  }
+
+  const fatherIsNkangaTanga =
+    effFatherLineage === 'familia_materna' ||
+    (father ? memberHasNkangaTangaSelfOrigin(father) : false) ||
+    isNkangaTangaOrigin(fatherFamilyName, fatherVillage) ||
+    Boolean(hasFatherInFamily && !effFatherLineage);
+
+  if (fatherIsNkangaTanga) {
+    return LINEAGE_DEFINITIONS.filho_paterno;
+  }
+
+  // Neto: pai OU mãe é filho(a) ou neto(a) da Família Nkanga da Aldeia Tanga,
+  // ou há avós/bisavós Nkanga da Aldeia Tanga na árvore
+  if (
+    effFatherLineage === 'filho_paterno' ||
+    effFatherLineage === 'neto_geracao' ||
+    effMotherLineage === 'filho_paterno' ||
+    effMotherLineage === 'neto_geracao' ||
+    grandparentOrAncestorInNkangaTanga
+  ) {
+    return LINEAGE_DEFINITIONS.neto_geracao;
+  }
+
+  if (allMembers && allMembers.length > 0 && (mother || father)) {
+    const byId = new Map(allMembers.map((m) => [m.id, m]));
+    if (
+      ancestorHasNkangaTangaLink(mother, byId, 4) ||
+      ancestorHasNkangaTangaLink(father, byId, 4)
+    ) {
+      return LINEAGE_DEFINITIONS.neto_geracao;
+    }
+  }
+
+  if (isSpouse || fallback === 'conjuge') {
+    return LINEAGE_DEFINITIONS.conjuge;
+  }
+
+  return LINEAGE_DEFINITIONS[fallback || 'amigo'];
+}
+
 export function inferLineageFromParents(params: {
   motherLineage?: LineageType;
   fatherLineage?: LineageType;
@@ -91,25 +232,7 @@ export function inferLineageFromParents(params: {
   hasFatherInFamily?: boolean;
   fallback?: LineageType;
 }): LineageClassification {
-  const { motherLineage, fatherLineage, hasMotherInFamily, hasFatherInFamily, fallback } = params;
-
-  if (motherLineage === 'familia_materna' || (hasMotherInFamily && !motherLineage)) {
-    return LINEAGE_DEFINITIONS.familia_materna;
-  }
-  if (fatherLineage === 'familia_materna' || (hasFatherInFamily && !fatherLineage)) {
-    return LINEAGE_DEFINITIONS.filho_paterno;
-  }
-  if (fatherLineage === 'filho_paterno' || fatherLineage === 'neto_geracao') {
-    return LINEAGE_DEFINITIONS.neto_geracao;
-  }
-  if (motherLineage === 'filho_paterno') {
-    return LINEAGE_DEFINITIONS.neto_geracao;
-  }
-  if (motherLineage === 'neto_geracao') {
-    return LINEAGE_DEFINITIONS.neto_geracao;
-  }
-
-  return LINEAGE_DEFINITIONS[fallback || 'familia_materna'];
+  return inferLineageFromAncestry(params);
 }
 
 export function getLineageBadgeClasses(lineage?: LineageType): string {

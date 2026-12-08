@@ -206,6 +206,7 @@ export interface SocialPost {
   authorRole: UserRole;
   authorLocation?: string;
   title?: string;
+  referenceDate?: string;
   content: string;
   imageUrl?: string;
   imageUrls?: string[];
@@ -221,7 +222,34 @@ export interface SocialPost {
   commentsCount: number;
   approvedForHome: boolean;
   approvedForOfficialDoc: boolean;
+  moderationStatus?: 'pending' | 'approved' | 'rejected';
   approvedBy?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PendingPost {
+  id: string;
+  familyId: typeof FAMILY_ID;
+  authorUid: string;
+  authorName: string;
+  authorRole: UserRole;
+  authorLocation?: string;
+  title?: string;
+  referenceDate?: string;
+  content: string;
+  imageUrl?: string;
+  imageUrls?: string[];
+  photoCaptions?: string[];
+  imageSizeBytes?: number;
+  mentionedNames?: string[];
+  mentionedMemberIds?: string[];
+  mentionedUids?: string[];
+  relatedToSelf?: boolean;
+  relatedMemberIds?: string[];
+  relatedMemberNames?: string[];
+  moderationStatus: 'pending' | 'rejected';
+  rejectionReason?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
