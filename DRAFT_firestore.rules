@@ -68,7 +68,8 @@ service cloud.firestore {
     function isFamilyCoreMember() {
       return isAdmin() || isElder() || (
         isActiveMember() &&
-        (!('profileCategory' in userDoc()) || userDoc().profileCategory == 'familia')
+        (!('profileCategory' in userDoc()) || userDoc().profileCategory == 'familia') &&
+        (!('lineageType' in userDoc()) || !(userDoc().lineageType in ['amigo', 'convidado']))
       );
     }
 
@@ -357,11 +358,11 @@ service cloud.firestore {
     function isValidSocialPost(data) {
       return data.keys().hasAll(['familyId', 'authorUid', 'authorName', 'authorRole', 'content', 'reactionsCount', 'commentsCount', 'approvedForHome', 'approvedForOfficialDoc', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly([
-          'familyId', 'authorUid', 'authorName', 'authorRole', 'authorLocation', 'title', 'content',
+          'familyId', 'authorUid', 'authorName', 'authorRole', 'authorLocation', 'title', 'referenceDate', 'content',
           'imageUrl', 'imageUrls', 'photoCaptions', 'imageSizeBytes',
           'mentionedNames', 'mentionedMemberIds', 'mentionedUids',
           'relatedToSelf', 'relatedMemberIds', 'relatedMemberNames',
-          'reactionsCount', 'commentsCount', 'approvedForHome', 'approvedForOfficialDoc', 'approvedBy', 'createdAt', 'updatedAt'
+          'reactionsCount', 'commentsCount', 'approvedForHome', 'approvedForOfficialDoc', 'approvedBy', 'moderationStatus', 'createdAt', 'updatedAt'
         ]) &&
         data.familyId == 'ne-nkanga' &&
         isValidId(data.authorUid) &&
@@ -369,6 +370,7 @@ service cloud.firestore {
         data.authorRole in ['super_admin', 'elder', 'treasurer', 'secretary', 'member'] &&
         isOptionalString(data, 'authorLocation', 100) &&
         isOptionalString(data, 'title', 160) &&
+        isOptionalString(data, 'referenceDate', 20) &&
         data.content is string && data.content.size() >= 1 && data.content.size() <= 2000 &&
         isOptionalString(data, 'imageUrl', 400) &&
         isValidImageUrls(data) &&
@@ -385,6 +387,39 @@ service cloud.firestore {
         data.approvedForHome is bool &&
         data.approvedForOfficialDoc is bool &&
         isOptionalString(data, 'approvedBy', 128) &&
+        (!('moderationStatus' in data) || data.moderationStatus in ['pending', 'approved', 'rejected']) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPendingPost(data) {
+      return data.keys().hasAll(['familyId', 'authorUid', 'authorName', 'authorRole', 'content', 'moderationStatus', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'familyId', 'authorUid', 'authorName', 'authorRole', 'authorLocation', 'title', 'referenceDate', 'content',
+          'imageUrl', 'imageUrls', 'photoCaptions', 'imageSizeBytes',
+          'mentionedNames', 'mentionedMemberIds', 'mentionedUids',
+          'relatedToSelf', 'relatedMemberIds', 'relatedMemberNames',
+          'moderationStatus', 'createdAt', 'updatedAt'
+        ]) &&
+        data.familyId == 'ne-nkanga' &&
+        isValidId(data.authorUid) &&
+        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 120 &&
+        data.authorRole in ['super_admin', 'elder', 'treasurer', 'secretary', 'member'] &&
+        isOptionalString(data, 'authorLocation', 100) &&
+        isOptionalString(data, 'title', 160) &&
+        isOptionalString(data, 'referenceDate', 20) &&
+        data.content is string && data.content.size() >= 1 && data.content.size() <= 2000 &&
+        isOptionalString(data, 'imageUrl', 400) &&
+        isValidImageUrls(data) &&
+        isValidStringList(data, 'photoCaptions', 8, 220) &&
+        isOptionalInt(data, 'imageSizeBytes', 0, 125829120) &&
+        isValidStringList(data, 'mentionedNames', 20, 140) &&
+        isValidStringList(data, 'mentionedMemberIds', 20, 128) &&
+        isValidStringList(data, 'mentionedUids', 20, 128) &&
+        isOptionalBool(data, 'relatedToSelf') &&
+        isValidStringList(data, 'relatedMemberIds', 25, 128) &&
+        isValidStringList(data, 'relatedMemberNames', 25, 140) &&
+        data.moderationStatus in ['pending', 'approved', 'rejected'] &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1031,9 +1066,10 @@ service cloud.firestore {
           (
             isOwner(uid) &&
             (incoming().email == existing().email || incoming().email == request.auth.token.email) &&
+            (!('lineageType' in incoming()) || incoming().lineageType == existing().lineageType || !(incoming().lineageType in ['amigo', 'convidado'])) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'username', 'displayName', 'email', 'familyName', 'fatherFamilyName', 'motherFamilyName',
-              'village', 'fatherName', 'motherName', 'fatherVillage', 'motherVillage',
+              'lineageType', 'village', 'fatherName', 'motherName', 'fatherVillage', 'motherVillage',
               'fatherCountry', 'fatherProvince', 'fatherMunicipality', 'fatherPhotoUrl',
               'motherCountry', 'motherProvince', 'motherMunicipality', 'motherPhotoUrl',
               'country', 'provinceOrCity', 'municipality', 'phone', 'address', 'birthDate', 'gender',
@@ -1151,13 +1187,25 @@ service cloud.firestore {
     match /posts/{postId} {
       allow get: if isActiveMember() && isValidId(postId) && (resource == null || existing().familyId == 'ne-nkanga');
       allow list: if isActiveMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isActiveMember() && isValidId(postId) &&
+      allow create: if isValidId(postId) &&
         isValidSocialPost(incoming()) &&
-        incoming().authorUid == request.auth.uid &&
         incoming().approvedForHome == false &&
         incoming().approvedForOfficialDoc == false &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time && (
+          (
+            isFamilyCoreMember() &&
+            incoming().authorUid == request.auth.uid &&
+            (!('moderationStatus' in incoming()) || incoming().moderationStatus == 'approved')
+          ) ||
+          (
+            isElder() &&
+            exists(/databases/$(database)/documents/pendingPosts/$(postId)) &&
+            get(/databases/$(database)/documents/pendingPosts/$(postId)).data.authorUid == incoming().authorUid &&
+            incoming().approvedBy == request.auth.uid &&
+            incoming().moderationStatus == 'approved'
+          )
+        );
       allow update: if isActiveMember() && isValidId(postId) &&
         isValidSocialPost(incoming()) &&
         incoming().familyId == existing().familyId &&
@@ -1166,16 +1214,21 @@ service cloud.firestore {
         incoming().updatedAt == request.time && (
           isElder() ||
           (
+            isFamilyCoreMember() &&
             existing().authorUid == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'content', 'imageUrl', 'imageUrls', 'photoCaptions', 'imageSizeBytes',
+              'title', 'referenceDate', 'content', 'imageUrl', 'imageUrls', 'photoCaptions', 'imageSizeBytes',
               'mentionedNames', 'mentionedMemberIds', 'mentionedUids',
               'relatedToSelf', 'relatedMemberIds', 'relatedMemberNames', 'updatedAt'
             ])
           ) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['reactionsCount', 'commentsCount', 'updatedAt'])
+          (
+            isFamilyCoreMember() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['reactionsCount', 'commentsCount', 'updatedAt'])
+          ) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['reactionsCount', 'updatedAt'])
         );
-      allow delete: if isElder() || (isActiveMember() && existing().authorUid == request.auth.uid);
+      allow delete: if isElder() || (isFamilyCoreMember() && existing().authorUid == request.auth.uid);
 
       match /comments/{commentId} {
         allow get: if isActiveMember() && isValidId(postId) && isValidId(commentId) &&
@@ -1184,7 +1237,7 @@ service cloud.firestore {
         allow list: if isActiveMember() && isValidId(postId) &&
           exists(/databases/$(database)/documents/posts/$(postId)) &&
           existing().familyId == 'ne-nkanga';
-        allow create: if isActiveMember() && isValidId(postId) && isValidId(commentId) &&
+        allow create: if isFamilyCoreMember() && isValidId(postId) && isValidId(commentId) &&
           exists(/databases/$(database)/documents/posts/$(postId)) &&
           isValidPostComment(incoming()) &&
           incoming().postId == postId &&
@@ -1196,7 +1249,7 @@ service cloud.firestore {
           incoming().authorUid == existing().authorUid &&
           incoming().createdAt == existing().createdAt &&
           incoming().diff(existing()).affectedKeys().hasOnly(['approvedForHome']);
-        allow delete: if isElder() || (isActiveMember() && existing().authorUid == request.auth.uid);
+        allow delete: if isElder() || (isFamilyCoreMember() && existing().authorUid == request.auth.uid);
       }
 
       match /reactions/{uid} {
@@ -1215,18 +1268,40 @@ service cloud.firestore {
       }
     }
 
+    match /pendingPosts/{postId} {
+      allow get: if isValidId(postId) && (
+        isElder() ||
+        (isActiveMember() && (resource == null || existing().authorUid == request.auth.uid))
+      );
+      allow list: if (isElder() && existing().familyId == 'ne-nkanga') ||
+        (isActiveMember() && existing().familyId == 'ne-nkanga' && existing().authorUid == request.auth.uid);
+      allow create: if isActiveMember() && isValidId(postId) &&
+        isValidPendingPost(incoming()) &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().moderationStatus == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isElder() && isValidId(postId) &&
+        isValidPendingPost(incoming()) &&
+        incoming().familyId == existing().familyId &&
+        incoming().authorUid == existing().authorUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isElder() || (isActiveMember() && existing().authorUid == request.auth.uid);
+    }
+
     match /conversations/{convId} {
-      allow get: if isActiveMember() && isValidId(convId) &&
+      allow get: if isFamilyCoreMember() && isValidId(convId) &&
         (resource == null || (existing().familyId == 'ne-nkanga' && request.auth.uid in existing().participants));
-      allow list: if isActiveMember() && existing().familyId == 'ne-nkanga' &&
+      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga' &&
         request.auth.uid in existing().participants;
-      allow create: if isActiveMember() && isValidId(convId) &&
+      allow create: if isFamilyCoreMember() && isValidId(convId) &&
         isValidConversation(incoming()) &&
         request.auth.uid in incoming().participants &&
         incoming().lastSenderUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isActiveMember() && isValidId(convId) &&
+      allow update: if isFamilyCoreMember() && isValidId(convId) &&
         isValidConversation(incoming()) &&
         request.auth.uid in existing().participants &&
         incoming().participants == existing().participants &&
@@ -1237,19 +1312,19 @@ service cloud.firestore {
       allow delete: if false;
 
       match /messages/{msgId} {
-        allow get: if isActiveMember() && isValidId(convId) && isValidId(msgId) &&
+        allow get: if isFamilyCoreMember() && isValidId(convId) && isValidId(msgId) &&
           request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants;
-        allow list: if isActiveMember() && isValidId(convId) &&
+        allow list: if isFamilyCoreMember() && isValidId(convId) &&
           existing().familyId == 'ne-nkanga' &&
           request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants;
-        allow create: if isActiveMember() && isValidId(convId) && isValidId(msgId) &&
+        allow create: if isFamilyCoreMember() && isValidId(convId) && isValidId(msgId) &&
           request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants &&
           isValidChatMessage(incoming()) &&
           incoming().convId == convId &&
           incoming().senderUid == request.auth.uid &&
           incoming().createdAt == request.time;
         allow update: if false;
-        allow delete: if isActiveMember() && existing().senderUid == request.auth.uid;
+        allow delete: if isFamilyCoreMember() && existing().senderUid == request.auth.uid;
       }
     }
 
@@ -1323,13 +1398,13 @@ service cloud.firestore {
 
     match /memberContacts/{memberId} {
       allow get: if isFamilyCoreMember() && isValidId(memberId) &&
-        (resource == null ? isSecretary() : (isSecretary() || existing().ownerUid == request.auth.uid));
+        (resource == null || isSecretary() || existing().ownerUid == request.auth.uid);
       allow list: if isFamilyCoreMember() &&
         (isSecretary() || existing().ownerUid == request.auth.uid);
       allow create: if isFamilyCoreMember() && isValidId(memberId) &&
         isValidMemberContact(incoming()) &&
         incoming().memberId == memberId &&
-        incoming().ownerUid == request.auth.uid &&
+        (incoming().ownerUid == request.auth.uid || isSecretary()) &&
         incoming().updatedAt == request.time;
       allow update: if isFamilyCoreMember() && isValidId(memberId) &&
         isValidMemberContact(incoming()) &&
@@ -1399,12 +1474,8 @@ service cloud.firestore {
     }
 
     match /loans/{loanId} {
-      allow get: if isValidId(loanId) && (
-        (isFamilyCoreMember() && (resource == null || existing().familyId == 'ne-nkanga')) ||
-        (isActiveMember() && resource != null && existing().familyId == 'ne-nkanga' && 'debtorUid' in existing() && existing().debtorUid == request.auth.uid)
-      );
-      allow list: if (isFamilyCoreMember() && existing().familyId == 'ne-nkanga') ||
-        (isActiveMember() && existing().familyId == 'ne-nkanga' && 'debtorUid' in existing() && existing().debtorUid == request.auth.uid);
+      allow get: if isFamilyCoreMember() && isValidId(loanId) && (resource == null || existing().familyId == 'ne-nkanga');
+      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
       allow create: if isTreasurer() && isValidId(loanId) &&
         isValidFamilyLoan(incoming()) &&
         incoming().recordedBy == request.auth.uid &&
@@ -1428,26 +1499,12 @@ service cloud.firestore {
       allow delete: if isAdmin();
 
       match /settlements/{settlementId} {
-        allow get: if isValidId(loanId) && isValidId(settlementId) &&
+        allow get: if isFamilyCoreMember() && isValidId(loanId) && isValidId(settlementId) &&
           exists(/databases/$(database)/documents/loans/$(loanId)) &&
-          (resource == null ? isFamilyCoreMember() : existing().familyId == 'ne-nkanga') && (
-            isFamilyCoreMember() ||
-            (
-              isActiveMember() &&
-              'debtorUid' in get(/databases/$(database)/documents/loans/$(loanId)).data &&
-              get(/databases/$(database)/documents/loans/$(loanId)).data.debtorUid == request.auth.uid
-            )
-          );
-        allow list: if isValidId(loanId) &&
+          (resource == null || existing().familyId == 'ne-nkanga');
+        allow list: if isFamilyCoreMember() && isValidId(loanId) &&
           exists(/databases/$(database)/documents/loans/$(loanId)) &&
-          existing().familyId == 'ne-nkanga' && (
-            isFamilyCoreMember() ||
-            (
-              isActiveMember() &&
-              'debtorUid' in get(/databases/$(database)/documents/loans/$(loanId)).data &&
-              get(/databases/$(database)/documents/loans/$(loanId)).data.debtorUid == request.auth.uid
-            )
-          );
+          existing().familyId == 'ne-nkanga';
         allow create: if isTreasurer() && isValidId(loanId) && isValidId(settlementId) &&
           exists(/databases/$(database)/documents/loans/$(loanId)) &&
           isValidLoanSettlement(incoming()) &&
@@ -1632,7 +1689,7 @@ service cloud.firestore {
     match /securityAuditLogs/{logId} {
       allow get: if isElder() && isValidId(logId) && (resource == null || existing().familyId == 'ne-nkanga');
       allow list: if isElder() && existing().familyId == 'ne-nkanga';
-      allow create: if isElder() && isValidId(logId) &&
+      allow create: if isActiveMember() && isValidId(logId) &&
         isValidSecurityAuditLog(incoming()) &&
         incoming().actorUid == request.auth.uid &&
         incoming().createdAt == request.time;
@@ -1695,21 +1752,14 @@ service cloud.firestore {
     }
 
     match /memberDocuments/{docId} {
-      allow get: if isValidId(docId) && (
-        (isFamilyCoreMember() && (resource == null || existing().familyId == 'ne-nkanga')) ||
-        (isActiveMember() && resource != null && existing().familyId == 'ne-nkanga' && existing().uploadedByUid == request.auth.uid)
-      );
-      allow list: if existing().familyId == 'ne-nkanga' && (
-        isFamilyCoreMember() ||
-        (isActiveMember() && existing().uploadedByUid == request.auth.uid)
-      );
-      allow create: if isActiveMember() && isValidId(docId) &&
+      allow get: if isFamilyCoreMember() && isValidId(docId) && (resource == null || existing().familyId == 'ne-nkanga');
+      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
+      allow create: if isFamilyCoreMember() && isValidId(docId) &&
         isValidMemberUploadedDocument(incoming()) &&
         incoming().uploadedByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        (isFamilyCoreMember() || incoming().scope == 'self');
-      allow update: if isActiveMember() && isValidId(docId) &&
+        incoming().updatedAt == request.time;
+      allow update: if isFamilyCoreMember() && isValidId(docId) &&
         isValidMemberUploadedDocument(incoming()) &&
         incoming().familyId == existing().familyId &&
         incoming().uploadedByUid == existing().uploadedByUid &&
@@ -1723,7 +1773,7 @@ service cloud.firestore {
             ])
           )
         );
-      allow delete: if isElder() || (isActiveMember() && existing().uploadedByUid == request.auth.uid);
+      allow delete: if isElder() || (isFamilyCoreMember() && existing().uploadedByUid == request.auth.uid);
     }
 
     match /kinshipAssertions/{assertionId} {

@@ -214,21 +214,20 @@ export const HeaderGlobalSearch: React.FC<HeaderGlobalSearchProps> = ({
           });
         }
       }
-    }
-
-    for (const udoc of memberDocuments) {
-      const hay = normalizeText(
-        `${udoc.title} ${udoc.category} ${udoc.summary || ''} ${udoc.targetMemberName || ''} ${udoc.uploadedByName}`
-      );
-      if (hay.includes(q)) {
-        items.push({
-          key: `udoc_${udoc.id}`,
-          category: 'Documento',
-          title: udoc.title,
-          subtitle: `${udoc.category} · ${udoc.targetMemberName || (udoc.scope === 'family' ? 'Família' : udoc.uploadedByName)} · ${udoc.docDate}`,
-          section: 'documentos',
-          icon: FileText,
-        });
+      for (const udoc of memberDocuments) {
+        const hay = normalizeText(
+          `${udoc.title} ${udoc.category} ${udoc.summary || ''} ${udoc.targetMemberName || ''} ${udoc.uploadedByName}`
+        );
+        if (hay.includes(q)) {
+          items.push({
+            key: `udoc_${udoc.id}`,
+            category: 'Documento',
+            title: udoc.title,
+            subtitle: `${udoc.category} · ${udoc.targetMemberName || (udoc.scope === 'family' ? 'Família' : udoc.uploadedByName)} · ${udoc.docDate}`,
+            section: 'documentos',
+            icon: FileText,
+          });
+        }
       }
     }
 

@@ -115,6 +115,22 @@ export function getGenerationLabel(gen: number): string {
 }
 
 const KNOWN_FAMILY_NAMES_CACHE_KEY = 'nkanga_known_family_names_v1';
+const KNOWN_VILLAGES_CACHE_KEY = 'nkanga_known_villages_v1';
+const KNOWN_PERSONS_CACHE_KEY = 'nkanga_known_persons_v1';
+
+export interface CachedPersonEntry {
+  fullName: string;
+  familyName: string;
+  originVillage: string;
+  gender: 'M' | 'F';
+  country: string;
+  provinceOrCity: string;
+  fatherName?: string;
+  motherName?: string;
+  generation: number;
+  lineageType: LineageType;
+  vitalStatus: 'alive' | 'deceased';
+}
 
 export function cacheKnownFamilyNames(names: string[]): void {
   try {
@@ -138,6 +154,84 @@ export function readCachedFamilyNames(): string[] {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed.filter((item): item is string => typeof item === 'string' && item.trim().length >= 2);
+  } catch {
+    return [];
+  }
+}
+
+export function cacheKnownVillages(villages: string[]): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const clean = Array.from(
+      new Set(villages.map((v) => v.trim()).filter((v) => v.length >= 2))
+    ).slice(0, 200);
+    if (clean.length > 0) {
+      window.localStorage.setItem(KNOWN_VILLAGES_CACHE_KEY, JSON.stringify(clean));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function readCachedVillages(): string[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(KNOWN_VILLAGES_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === 'string' && item.trim().length >= 2);
+  } catch {
+    return [];
+  }
+}
+
+export function cacheKnownPersonEntries(entries: CachedPersonEntry[]): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const dedup = new Map<string, CachedPersonEntry>();
+    for (const e of entries) {
+      const cleanName = (e.fullName || '').trim();
+      if (cleanName.length < 3) continue;
+      const key = normalizeText(cleanName);
+      if (!dedup.has(key)) {
+        dedup.set(key, {
+          fullName: cleanName.slice(0, 120),
+          familyName: (e.familyName || 'Ne Nkanga').trim().slice(0, 80),
+          originVillage: (e.originVillage || 'Tanga').trim().slice(0, 80),
+          gender: e.gender === 'F' ? 'F' : 'M',
+          country: (e.country || 'Angola').trim().slice(0, 80),
+          provinceOrCity: (e.provinceOrCity || 'Luanda').trim().slice(0, 100),
+          ...(e.fatherName ? { fatherName: e.fatherName.trim().slice(0, 120) } : {}),
+          ...(e.motherName ? { motherName: e.motherName.trim().slice(0, 120) } : {}),
+          generation: e.generation || 2,
+          lineageType: e.lineageType || 'familia_materna',
+          vitalStatus: e.vitalStatus === 'deceased' ? 'deceased' : 'alive',
+        });
+      }
+    }
+    const serialized = Array.from(dedup.values()).slice(0, 300);
+    if (serialized.length > 0) {
+      window.localStorage.setItem(KNOWN_PERSONS_CACHE_KEY, JSON.stringify(serialized));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function readCachedPersonEntries(): CachedPersonEntry[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(KNOWN_PERSONS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is CachedPersonEntry =>
+        Boolean(item) &&
+        typeof item.fullName === 'string' &&
+        item.fullName.trim().length >= 3
+    );
   } catch {
     return [];
   }
@@ -195,6 +289,9 @@ export function extractUniqueVillages(
   }
   for (const d of directory) {
     push(d.village);
+  }
+  for (const cached of readCachedVillages()) {
+    push(cached);
   }
   return Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
 }
@@ -269,6 +366,35 @@ export function suggestMatchingMembers(
     });
   }
 
+  // Fallback to non-PII cached registered people when pre-login or offline
+  if (members.length === 0) {
+    for (const c of readCachedPersonEntries()) {
+      const norm = normalizeText(c.fullName);
+      if (!norm || results.has(norm)) continue;
+      const matchText =
+        !q ||
+        norm.includes(q) ||
+        normalizeText(c.familyName).includes(q) ||
+        normalizeText(c.originVillage).includes(q);
+      if (!matchText) continue;
+
+      results.set(norm, {
+        fullName: c.fullName,
+        familyName: c.familyName,
+        originVillage: c.originVillage,
+        gender: c.gender,
+        birthDate: '',
+        country: c.country,
+        provinceOrCity: c.provinceOrCity,
+        ...(c.fatherName ? { fatherName: c.fatherName } : {}),
+        ...(c.motherName ? { motherName: c.motherName } : {}),
+        generation: c.generation,
+        lineageType: c.lineageType,
+        vitalStatus: c.vitalStatus,
+      });
+    }
+  }
+
   return Array.from(results.values())
     .sort((a, b) => {
       if (q) {
@@ -278,7 +404,7 @@ export function suggestMatchingMembers(
       }
       return a.fullName.localeCompare(b.fullName);
     })
-    .slice(0, 10);
+    .slice(0, 12);
 }
 
 export function findExactMemberMatchByName(

@@ -24,18 +24,25 @@ import {
   Camera,
   CheckCircle2,
   Clock,
+  Database,
+  Download,
+  FileJson,
   FileLock2,
+  FileSpreadsheet,
   KeyRound,
   MailCheck,
   MapPin,
   Phone,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Shield,
   ShieldAlert,
   Trash2,
   Unlock,
+  Upload,
   UserCheck,
   Users,
   XCircle,
@@ -46,6 +53,15 @@ import {
   normalizeText,
   sanitizeField,
 } from '../lib/antiDuplication';
+import {
+  exportAuditLogsExcel,
+  exportAuditLogsJson,
+  exportSystemBackupExcel,
+  exportSystemBackupJson,
+  parseBackupFile,
+  ParsedBackupPreview,
+  restoreBackupToFirestore,
+} from '../lib/backupRestore';
 import { defaultEmblemImg, defaultHeroImg } from '../lib/defaultAssets';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
@@ -163,6 +179,17 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [lineageOverrides, setLineageOverrides] = useState<Record<string, LineageType>>({});
   const [auditLogs, setAuditLogs] = useState<SecurityAuditLog[]>([]);
+  const [auditSearch, setAuditSearch] = useState('');
+  const [auditActionFilter, setAuditActionFilter] = useState<string>('all');
+  const [auditRoleFilter, setAuditRoleFilter] = useState<string>('all');
+  const [refreshingAudit, setRefreshingAudit] = useState(false);
+
+  const [exportingBackup, setExportingBackup] = useState<'excel' | 'json' | null>(null);
+  const [backupPreview, setBackupPreview] = useState<ParsedBackupPreview | null>(null);
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const [backupNotice, setBackupNotice] = useState<string | null>(null);
+  const [backupError, setBackupError] = useState<string | null>(null);
+
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [confirmDeleteUid, setConfirmDeleteUid] = useState<string | null>(null);
   const [deletingUid, setDeletingUid] = useState<string | null>(null);
@@ -195,6 +222,43 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
     setDefaultLoanInterestPeriod(settings.defaultLoanInterestPeriod || 'monthly');
   }, [settings]);
 
+  const fetchLatestAuditLogs = async () => {
+    setRefreshingAudit(true);
+    try {
+      const auditSnap = await getDocs(
+        query(
+          collection(db, 'securityAuditLogs'),
+          where('familyId', '==', FAMILY_ID),
+          orderBy('createdAt', 'desc'),
+          limit(250)
+        )
+      ).catch(() =>
+        getDocs(
+          query(
+            collection(db, 'securityAuditLogs'),
+            where('familyId', '==', FAMILY_ID),
+            limit(250)
+          )
+        )
+      );
+      const list = auditSnap.docs
+        .map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<SecurityAuditLog, 'id'>),
+        }))
+        .sort((a, b) => {
+          const sa = (a.createdAt as { seconds?: number } | undefined)?.seconds || 0;
+          const sb = (b.createdAt as { seconds?: number } | undefined)?.seconds || 0;
+          return sb - sa;
+        });
+      setAuditLogs(list);
+    } catch {
+      // Non-blocking
+    } finally {
+      setRefreshingAudit(false);
+    }
+  };
+
   useEffect(() => {
     if (!isElderOrAdmin) return;
     let cancelled = false;
@@ -208,26 +272,31 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
               collection(db, 'securityAuditLogs'),
               where('familyId', '==', FAMILY_ID),
               orderBy('createdAt', 'desc'),
-              limit(30)
+              limit(250)
             )
           ).catch(() =>
             getDocs(
               query(
                 collection(db, 'securityAuditLogs'),
                 where('familyId', '==', FAMILY_ID),
-                limit(30)
+                limit(250)
               )
             )
           ),
         ]);
         if (!cancelled) {
           setUsersList(usersSnap.docs.slice(0, 150).map((d) => d.data() as UserAccount));
-          setAuditLogs(
-            auditSnap.docs.map((d) => ({
+          const sortedLogs = auditSnap.docs
+            .map((d) => ({
               id: d.id,
               ...(d.data() as Omit<SecurityAuditLog, 'id'>),
             }))
-          );
+            .sort((a, b) => {
+              const sa = (a.createdAt as { seconds?: number } | undefined)?.seconds || 0;
+              const sb = (b.createdAt as { seconds?: number } | undefined)?.seconds || 0;
+              return sb - sa;
+            });
+          setAuditLogs(sortedLogs);
         }
       } catch (error) {
         handleFirestoreError(error, OperationType.LIST, 'users');
@@ -264,10 +333,84 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
           targetId,
           details,
         },
-        ...prev.slice(0, 29),
+        ...prev.slice(0, 249),
       ]);
     } catch {
       // Non-blocking log
+    }
+  };
+
+  const handleExportBackup = async (format: 'excel' | 'json') => {
+    if (!isElderOrAdmin) return;
+    setExportingBackup(format);
+    setBackupError(null);
+    setBackupNotice(null);
+    try {
+      const actor = {
+        uid: currentUserAccount.uid,
+        displayName: currentUserAccount.displayName,
+        role: currentUserAccount.role,
+      };
+      const result =
+        format === 'excel'
+          ? await exportSystemBackupExcel(settings, actor)
+          : await exportSystemBackupJson(settings, actor);
+      setBackupNotice(
+        `Cópia de segurança ${format === 'excel' ? 'Excel (.xlsx)' : 'JSON'} exportada (${result.totalRecords} registos): ${result.filename}`
+      );
+      void fetchLatestAuditLogs();
+    } catch (err) {
+      setBackupError(
+        err instanceof Error ? err.message : 'Erro ao exportar cópia de segurança.'
+      );
+    } finally {
+      setExportingBackup(null);
+    }
+  };
+
+  const handleSelectBackupRestoreFile = async (file: File) => {
+    setBackupError(null);
+    setBackupNotice(null);
+    try {
+      const parsed = await parseBackupFile(file);
+      if (parsed.totalRecords === 0) {
+        setBackupError('O ficheiro selecionado não contém registos válidos para restaurar.');
+        setBackupPreview(null);
+        return;
+      }
+      setBackupPreview(parsed);
+    } catch (err) {
+      setBackupPreview(null);
+      setBackupError(
+        err instanceof Error ? err.message : 'Não foi possível ler o ficheiro de backup.'
+      );
+    }
+  };
+
+  const handleConfirmRestoreBackup = async () => {
+    if (!isElderOrAdmin || !backupPreview) return;
+    setRestoringBackup(true);
+    setBackupError(null);
+    setBackupNotice(null);
+    try {
+      const result = await restoreBackupToFirestore(backupPreview, {
+        uid: currentUserAccount.uid,
+        displayName: currentUserAccount.displayName,
+        role: currentUserAccount.role,
+      });
+      setBackupNotice(
+        `Restauração concluída com sucesso! ${result.restoredCount} registos gravados e sincronizados no Firebase.`
+      );
+      setBackupPreview(null);
+      void fetchLatestAuditLogs();
+    } catch (err) {
+      setBackupError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao restaurar os dados para o Firebase. Verifique as permissões e ligação.'
+      );
+    } finally {
+      setRestoringBackup(false);
     }
   };
 
@@ -1069,6 +1212,25 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
       diasporaCount,
     };
   }, [members, usersList]);
+
+  const auditActionTypes = useMemo(
+    () =>
+      Array.from(new Set(auditLogs.map((l) => l.action).filter(Boolean))).sort((a, b) =>
+        a.localeCompare(b)
+      ),
+    [auditLogs]
+  );
+
+  const filteredAuditLogs = useMemo(() => {
+    const q = normalizeText(auditSearch);
+    return auditLogs.filter((l) => {
+      if (auditActionFilter !== 'all' && l.action !== auditActionFilter) return false;
+      if (auditRoleFilter !== 'all' && l.actorRole !== auditRoleFilter) return false;
+      if (!q) return true;
+      const hay = normalizeText(`${l.action} ${l.details} ${l.actorName} ${l.actorRole} ${l.targetId || ''}`);
+      return hay.includes(q);
+    });
+  }, [auditLogs, auditSearch, auditActionFilter, auditRoleFilter]);
 
   return (
     <div className="space-y-6">
@@ -1913,39 +2075,264 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
         </div>
       )}
 
-      {/* Security & Protection Audit Log (Super Admin & Elders) */}
+      {/* Comprehensive Backup & Restore (Excel .xlsx & JSON) — Super Admin & Elders */}
       {isElderOrAdmin && (
         <div className="bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden">
-          <div className="px-5 py-4 bg-[#F2F6FC] border-b border-[#DCE6F5] flex items-center justify-between">
+          <div className="px-5 py-4 bg-[#F2F6FC] border-b border-[#DCE6F5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Database className="w-4 h-4 text-[#155EEF]" />
+              <div>
+                <h2 className="text-sm font-bold text-[#0A2E6E]">
+                  Backup & Restauro Completo do Sistema (Excel & JSON)
+                </h2>
+                <p className="text-[11px] text-slate-600">
+                  Exporte e restaure membros, parentescos, eventos, histórias, tesouraria, publicações e documentos.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={exportingBackup !== null}
+                onClick={() => void handleExportBackup('excel')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-700 text-white text-xs font-bold hover:bg-emerald-800 disabled:opacity-50"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>
+                  {exportingBackup === 'excel' ? 'A exportar Excel...' : 'Exportar Excel (.xlsx)'}
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={exportingBackup !== null}
+                onClick={() => void handleExportBackup('json')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF] disabled:opacity-50"
+              >
+                <FileJson className="w-3.5 h-3.5 text-[#F4B400]" />
+                <span>
+                  {exportingBackup === 'json' ? 'A exportar JSON...' : 'Exportar JSON'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="p-5 space-y-4">
+            {backupNotice && (
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-800 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>{backupNotice}</span>
+              </div>
+            )}
+            {backupError && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-red-700">
+                {backupError}
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl border border-dashed border-[#155EEF]/40 bg-[#F8FAFF]">
+              <div className="text-xs text-slate-700 space-y-0.5">
+                <p className="font-bold text-[#0A2E6E]">
+                  Restaurar a partir de ficheiro Excel (.xlsx) ou JSON
+                </p>
+                <p className="text-slate-500">
+                  Os registos existentes com o mesmo identificador são atualizados e os restantes repostos no Firebase.
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-white border border-[#155EEF] text-[#0A2E6E] text-xs font-bold hover:bg-blue-50 cursor-pointer shrink-0">
+                <Upload className="w-3.5 h-3.5 text-[#155EEF]" />
+                <span>Selecionar Backup (.xlsx / .json)</span>
+                <input
+                  type="file"
+                  accept=".xlsx,.xls,.json"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = '';
+                    if (f) void handleSelectBackupRestoreFile(f);
+                  }}
+                />
+              </label>
+            </div>
+
+            {backupPreview && (
+              <div className="p-4 rounded-xl bg-[#FFF8E6] border border-[#F4B400]/60 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-extrabold text-[#0A2E6E]">
+                      Pré-visualização do Ficheiro ({backupPreview.sourceFormat.toUpperCase()}) ·{' '}
+                      {backupPreview.totalRecords} registos encontrados
+                    </p>
+                    {backupPreview.exportedAt && (
+                      <p className="text-[11px] text-slate-600">
+                        Exportado em {new Date(backupPreview.exportedAt).toLocaleString('pt-PT')}
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setBackupPreview(null)}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={restoringBackup}
+                      onClick={() => void handleConfirmRestoreBackup()}
+                      className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF] disabled:opacity-50"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#F4B400]" />
+                      <span>
+                        {restoringBackup
+                          ? 'A restaurar no Firebase...'
+                          : 'Confirmar Restauro Completo'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {backupPreview.counts.map((c) => (
+                    <span
+                      key={c.collection}
+                      className="px-2.5 py-1 rounded-md bg-white border border-amber-200 text-[11px] font-semibold text-[#0A2E6E]"
+                    >
+                      {c.label}: <strong>{c.count}</strong>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Comprehensive System Audit Log (Super Admin & Elders) */}
+      {isElderOrAdmin && (
+        <div className="bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden">
+          <div className="px-5 py-4 bg-[#F2F6FC] border-b border-[#DCE6F5] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <ShieldAlert className="w-4 h-4 text-[#0A2E6E]" />
-              <h2 className="text-sm font-bold text-[#0A2E6E]">
-                Registo Imutável de Auditoria & Segurança
-              </h2>
+              <div>
+                <h2 className="text-sm font-bold text-[#0A2E6E]">
+                  Auditoria Completa de Ações do Sistema (Admin & Mais Velhos)
+                </h2>
+                <p className="text-[11px] text-slate-600">
+                  Registo imutável de cadastros, aprovações, finanças, documentos, histórias, eventos e exportações ({filteredAuditLogs.length} de {auditLogs.length}).
+                </p>
+              </div>
             </div>
-            <span className="text-xs text-slate-500">Últimos {auditLogs.length} eventos</span>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={refreshingAudit}
+                onClick={() => void fetchLatestAuditLogs()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#DCE6F5] text-xs font-bold text-[#0A2E6E] hover:bg-blue-50 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshingAudit ? 'animate-spin' : ''}`} />
+                <span>Atualizar</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => exportAuditLogsExcel(filteredAuditLogs)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-bold hover:bg-emerald-800"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Excel</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => exportAuditLogsJson(filteredAuditLogs)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF]"
+              >
+                <Download className="w-3.5 h-3.5 text-[#F4B400]" />
+                <span>JSON</span>
+              </button>
+            </div>
           </div>
-          {auditLogs.length === 0 ? (
-            <div className="p-6 text-sm text-slate-500">
-              Sem ações administrativas registadas nesta sessão ainda.
+
+          <div className="p-4 border-b border-slate-100 bg-slate-50/70 grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={auditSearch}
+                onChange={(e) => setAuditSearch(e.target.value)}
+                placeholder="Pesquisar ação, utilizador ou detalhe..."
+                className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+              />
+            </div>
+            <select
+              value={auditActionFilter}
+              onChange={(e) => setAuditActionFilter(e.target.value)}
+              aria-label="Filtrar por tipo de ação"
+              className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="all">Todas as Ações ({auditActionTypes.length})</option>
+              {auditActionTypes.map((act) => (
+                <option key={act} value={act}>
+                  {act}
+                </option>
+              ))}
+            </select>
+            <select
+              value={auditRoleFilter}
+              onChange={(e) => setAuditRoleFilter(e.target.value)}
+              aria-label="Filtrar por cargo"
+              className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="all">Todos os Perfis / Cargos</option>
+              <option value="super_admin">Administrador Geral</option>
+              <option value="elder">Mais Velhos da Família</option>
+              <option value="treasurer">Tesouraria</option>
+              <option value="secretary">Secretariado</option>
+              <option value="member">Membro Familiar</option>
+            </select>
+          </div>
+
+          {filteredAuditLogs.length === 0 ? (
+            <div className="p-6 text-sm text-slate-500 text-center">
+              Nenhuma ação encontrada para os filtros selecionados.
             </div>
           ) : (
-            <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
-              {auditLogs.map((log) => (
-                <div key={log.id} className="px-5 py-3 flex items-start justify-between gap-3 text-xs">
-                  <div className="flex items-start gap-2.5">
-                    <Activity className="w-3.5 h-3.5 text-[#155EEF] mt-0.5 shrink-0" />
-                    <div>
-                      <span className="font-bold text-[#0A2E6E]">{log.action}</span>
-                      <span className="mx-1.5 text-slate-400">·</span>
-                      <span className="text-slate-700">{log.details}</span>
+            <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+              {filteredAuditLogs.map((log) => {
+                const sec = (log.createdAt as { seconds?: number } | undefined)?.seconds;
+                const timeStr = sec
+                  ? new Date(sec * 1000).toLocaleString('pt-PT', {
+                      day: '2-digit',
+                      month: '2-digit',
+                      year: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })
+                  : 'Sessão atual';
+                return (
+                  <div
+                    key={log.id}
+                    className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs hover:bg-slate-50"
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <Activity className="w-3.5 h-3.5 text-[#155EEF] mt-0.5 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="px-1.5 py-0.5 rounded bg-[#DCEEFF] text-[#0A2E6E] font-bold text-[10px]">
+                            {log.action}
+                          </span>
+                          <span className="text-[11px] text-slate-400 font-mono">{timeStr}</span>
+                        </div>
+                        <p className="text-slate-700 mt-0.5 break-words">{log.details}</p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 text-[11px] text-slate-500 pl-6 sm:pl-0">
+                      <span className="font-semibold text-[#0A2E6E]">{log.actorName}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                        {ROLE_LABELS[log.actorRole] || log.actorRole}
+                      </span>
                     </div>
                   </div>
-                  <span className="text-slate-500 whitespace-nowrap shrink-0">
-                    Por {log.actorName}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

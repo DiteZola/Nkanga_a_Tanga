@@ -65,9 +65,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
     ? NAV_ITEMS
     : NAV_ITEMS.filter(
         (item) =>
-          item.id !== 'membros' && (item.id !== 'caixa' || hasPersonalDebts)
-      ).map((item) =>
-        item.id === 'caixa' ? { ...item, label: 'Minhas Dívidas' } : item
+          item.id !== 'membros' &&
+          item.id !== 'caixa' &&
+          item.id !== 'historias' &&
+          item.id !== 'documentos'
       );
   const navContent = (
     <div className="flex flex-col h-full bg-gradient-to-b from-[#0A2E6E] to-[#082252] text-white w-64 shrink-0 select-none border-r border-[#155EEF]/25">

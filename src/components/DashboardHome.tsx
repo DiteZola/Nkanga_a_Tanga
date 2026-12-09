@@ -939,6 +939,14 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                             )}
                             <span aria-hidden="true">·</span>
                             <span className="tabular-nums">{formatPostDate(post.createdAt)}</span>
+                            {post.referenceDate && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono text-[11px] font-semibold text-[#155EEF] bg-[#DCEEFF]/60 px-1.5 py-0.5 rounded">
+                                  Ref.: {post.referenceDate}
+                                </span>
+                              </>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -1065,7 +1073,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                           </div>
                         )}
 
-                        {currentUser && (
+                        {currentUser && isCoreFamilyMember && (
                           <form
                             onSubmit={(e) => void handleSubmitFeedComment(e, post)}
                             className="flex items-center gap-2"

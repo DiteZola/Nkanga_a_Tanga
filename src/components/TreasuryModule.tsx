@@ -31,13 +31,16 @@ import {
   X,
 } from 'lucide-react';
 import { sanitizeField } from '../lib/antiDuplication';
+import { recordAuditLog } from '../lib/auditLogger';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   CalculatedLoanMetrics,
   calculateLoanMetrics,
   formatInterestRateLabel,
 } from '../lib/loanInterest';
-import { formatAOA, generateTreasuryPDF } from '../lib/pdfGenerator';
+import { formatAOA } from '../lib/pdfGenerator';
+import { PdfPreviewSourcePayload } from '../lib/pdfPreviewTypes';
+import { DocumentPreviewModal } from './DocumentPreviewModal';
 import {
   Contribution,
   ContributionCategory,
@@ -131,6 +134,8 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [pdfPreviewPayload, setPdfPreviewPayload] =
+    useState<PdfPreviewSourcePayload | null>(null);
 
   // Filters
   const [contribFilter, setContribFilter] = useState<'all' | 'events'>('all');
@@ -462,7 +467,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       const amountAOA = Math.round(numeric * RATES_TO_AOA[cCurrency]);
       const linkedEvent = cEventId ? events.find((ev) => ev.id === cEventId) : undefined;
       const now = serverTimestamp();
-      await addDoc(collection(db, 'contributions'), {
+      const contribRef = await addDoc(collection(db, 'contributions'), {
         familyId: FAMILY_ID,
         ...(cMemberId ? { memberId: cMemberId } : {}),
         memberName: cleanName,
@@ -486,6 +491,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         createdAt: now,
         updatedAt: now,
       });
+      void recordAuditLog(
+        { uid: currentUid, displayName: currentUserName, role: userRole },
+        'REGISTAR_CONTRIBUICAO',
+        `Contribuição de ${cleanName}: ${formatAOA(amountAOA)} (${cCategory})`,
+        contribRef.id
+      );
       setShowContribForm(false);
       setCMemberId('');
       setCMemberName('');
@@ -510,6 +521,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         status: 'confirmed',
         updatedAt: serverTimestamp(),
       });
+      void recordAuditLog(
+        { uid: currentUid, displayName: currentUserName, role: userRole },
+        'CONFIRMAR_CONTRIBUICAO',
+        `Contribuição confirmada: ${contrib.memberName} (${formatAOA(contrib.amountAOA)})`,
+        contrib.id
+      );
     } catch (error) {
       setActionError('Não foi possível confirmar a contribuição.');
       handleFirestoreError(error, OperationType.UPDATE, `contributions/${contrib.id}`);
@@ -532,7 +549,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     try {
       const linkedEvent = eEventId ? events.find((ev) => ev.id === eEventId) : undefined;
       const now = serverTimestamp();
-      await addDoc(collection(db, 'expenses'), {
+      const expRef = await addDoc(collection(db, 'expenses'), {
         familyId: FAMILY_ID,
         title: cleanTitle,
         category: eCategory,
@@ -551,6 +568,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         createdAt: now,
         updatedAt: now,
       });
+      void recordAuditLog(
+        { uid: currentUid, displayName: currentUserName, role: userRole },
+        'REGISTAR_DESPESA',
+        `Despesa registada: "${cleanTitle}" (${formatAOA(numeric)}) · Beneficiário: ${cleanBen}`,
+        expRef.id
+      );
       setShowExpenseForm(false);
       setETitle('');
       setEEventId('');
@@ -574,6 +597,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         status: 'paid',
         updatedAt: serverTimestamp(),
       });
+      void recordAuditLog(
+        { uid: currentUid, displayName: currentUserName, role: userRole },
+        'PAGAR_DESPESA',
+        `Despesa marcada como paga: "${expense.title}" (${formatAOA(expense.amountAOA)})`,
+        expense.id
+      );
     } catch (error) {
       setActionError('Não foi possível atualizar o estado do gasto.');
       handleFirestoreError(error, OperationType.UPDATE, `expenses/${expense.id}`);
@@ -986,6 +1015,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       }
 
       await batch.commit();
+      void recordAuditLog(
+        { uid: currentUid, displayName: currentUserName, role: userRole },
+        'LIQUIDACAO_EMPRESTIMO',
+        `Liquidação (${nextStatus}) de ${settlingLoan.partyName}: ${formatAOA(numericAmount)}`,
+        settlingLoan.id
+      );
       const closedLoanId = settlingLoan.id;
       setSettlingLoan(null);
       setActionSuccess(
@@ -1020,167 +1055,16 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
   if (!isCoreFamilyMember) {
     return (
-      <div className="space-y-6">
-        {myDebtorLoans.length > 0 ? (
-          <>
-            <div className="bg-white border border-[#DCE6F5] rounded-2xl p-6 space-y-4">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <h1 className="text-2xl font-bold text-[#0A2E6E]">
-                    As Minhas Dívidas & Empréstimos
-                  </h1>
-                  <p className="text-sm text-slate-600 mt-1">
-                    Consulte o capital emprestado, a taxa de juros aplicada pela família, juros acumulados e datas de liquidação.
-                  </p>
-                </div>
-                <div className="px-3 py-1.5 rounded-lg bg-[#F2F6FC] border border-[#DCE6F5] text-xs font-semibold text-[#0A2E6E]">
-                  Taxa padrão: {formatInterestRateLabel(defaultInterestRate, defaultInterestPeriod)}
-                </div>
-              </div>
-
-              <div className="space-y-4">
-                {myDebtorLoans.map((loan) => {
-                  const m =
-                    loanMetricsById.get(loan.id) ||
-                    calculateLoanMetrics(loan, defaultInterestRate, defaultInterestPeriod);
-                  const statusMeta = LOAN_STATUS_META[loan.status];
-                  const isExpanded = expandedLoanId === loan.id;
-                  const historyList = settlementsByLoan[loan.id] || [];
-
-                  return (
-                    <div
-                      key={loan.id}
-                      className="border border-slate-200 rounded-xl p-5 space-y-3 bg-[#FAFCFF]"
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              className={`px-2.5 py-0.5 rounded text-[11px] font-bold border ${statusMeta.badgeClass}`}
-                            >
-                              {statusMeta.label}
-                            </span>
-                            <span className="text-xs font-mono text-slate-600">
-                              Empréstimo em {loan.date}
-                            </span>
-                            {loan.dueDate && (
-                              <span className="text-xs text-slate-500">
-                                · Vencimento: <strong>{loan.dueDate}</strong>
-                              </span>
-                            )}
-                            {loan.settledDate && (
-                              <span className="text-xs text-emerald-700 font-semibold">
-                                · Liquidado em {loan.settledDate}
-                              </span>
-                            )}
-                          </div>
-                          <h3 className="text-base font-bold text-[#0A2E6E] mt-1">
-                            {loan.purpose}
-                          </h3>
-                          {loan.fundOrigin && (
-                            <p className="text-xs text-slate-500">
-                              Origem do valor: <strong>{loan.fundOrigin}</strong>
-                            </p>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => handleToggleLoanHistory(loan.id)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50"
-                        >
-                          <History className="w-3.5 h-3.5" />
-                          <span>Histórico de Pagamentos</span>
-                        </button>
-                      </div>
-
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-200 text-xs">
-                        <div>
-                          <span className="text-slate-500 block">Capital Inicial</span>
-                          <span className="font-mono font-bold text-slate-900">
-                            {formatAOA(loan.principalAOA)}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="text-slate-500 block">
-                            Juros Acumulados ({m.accumulatedInterestRatePct}%)
-                          </span>
-                          <span className="font-mono font-bold text-amber-700">
-                            +{formatAOA(m.accumulatedInterestAOA)} ({formatInterestRateLabel(m.ratePercent, m.period)})
-                          </span>
-                        </div>
-                        <div>
-                          <span className="text-slate-500 block">Total Liquidado</span>
-                          <span className="font-mono font-bold text-emerald-700">
-                            {formatAOA(loan.paidAmountAOA)}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="text-slate-500 block">Saldo Total c/ Juros</span>
-                          <span className="font-mono font-bold text-[#0A2E6E]">
-                            {formatAOA(m.remainingWithInterestAOA)}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
-                        <div
-                          className={`h-full rounded-full ${
-                            loan.status === 'settled' ? 'bg-emerald-600' : 'bg-[#155EEF]'
-                          }`}
-                          style={{ width: `${m.settlementProgressPct}%` }}
-                        />
-                      </div>
-
-                      {isExpanded && (
-                        <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-2">
-                          <div className="text-xs font-bold text-[#0A2E6E]">
-                            Liquidações Registadas
-                          </div>
-                          {loadingSettlementsFor === loan.id ? (
-                            <p className="text-xs text-slate-500">A carregar...</p>
-                          ) : historyList.length === 0 ? (
-                            <p className="text-xs text-slate-500">
-                              Ainda não existem liquidações registadas.
-                            </p>
-                          ) : (
-                            <div className="divide-y divide-slate-100 text-xs">
-                              {historyList.map((st) => (
-                                <div key={st.id} className="py-2 flex justify-between gap-2">
-                                  <div>
-                                    <span className="font-mono text-slate-600">{st.date}</span> ·{' '}
-                                    <strong>{st.paymentMethod}</strong>
-                                    {st.fundOrigin && (
-                                      <span className="text-slate-500"> · Origem: {st.fundOrigin}</span>
-                                    )}
-                                  </div>
-                                  <span className="font-mono font-bold text-emerald-700">
-                                    +{formatAOA(st.amountAOA)}
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </>
-        ) : (
-          <div className="bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center space-y-3 max-w-xl mx-auto">
-            <div className="w-12 h-12 rounded-full bg-[#DCEEFF] text-[#0A2E6E] flex items-center justify-center mx-auto">
-              <Lock className="w-6 h-6" />
-            </div>
-            <h2 className="text-lg font-bold text-[#0A2E6E]">
-              Área Financeira Exclusiva da Família
-            </h2>
-            <p className="text-sm text-slate-600 leading-relaxed">
-              O acesso à Caixa geral da Família é reservado aos membros de linhagem familiar. Caso tenha algum empréstimo associado à sua conta, os valores e juros aparecerão automaticamente aqui.
-            </p>
-          </div>
-        )}
+      <div className="bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center space-y-3 max-w-xl mx-auto">
+        <div className="w-12 h-12 rounded-full bg-[#DCEEFF] text-[#0A2E6E] flex items-center justify-center mx-auto">
+          <Lock className="w-6 h-6" />
+        </div>
+        <h2 className="text-lg font-bold text-[#0A2E6E]">
+          Área Financeira Restrita à Família
+        </h2>
+        <p className="text-sm text-slate-600 leading-relaxed">
+          O módulo de Caixa, Tesouraria e Dívidas da Família é reservado aos membros da linhagem Ne Nkanga (Família, Filho e Neto). O perfil de Amigo ou Convidado pode consultar e reagir às publicações da família.
+        </p>
       </div>
     );
   }
@@ -1201,7 +1085,14 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           type="button"
           onClick={() => {
             if (canDownloadProtectedFiles) {
-              void generateTreasuryPDF(contributions, expenses, enterprises, settings, loans);
+              setPdfPreviewPayload({
+                kind: 'treasury',
+                contributions,
+                expenses,
+                enterprises,
+                settings,
+                loans,
+              });
             } else {
               onRequestFileAccess();
             }
@@ -3102,6 +2993,16 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           </div>
         );
       })()}
+
+      <DocumentPreviewModal
+        payload={pdfPreviewPayload}
+        actor={{
+          uid: currentUid,
+          displayName: currentUserName,
+          role: userRole,
+        }}
+        onClose={() => setPdfPreviewPayload(null)}
+      />
     </div>
   );
 };

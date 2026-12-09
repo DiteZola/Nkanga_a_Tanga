@@ -40,6 +40,7 @@ import {
   X,
 } from 'lucide-react';
 import { normalizeText, sanitizeField } from '../lib/antiDuplication';
+import { recordAuditLog } from '../lib/auditLogger';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { getLineageBadgeClasses, getLineageShortLabel } from '../lib/lineage';
 import { markFsMediaPublic } from '../lib/mediaResolver';
@@ -62,6 +63,7 @@ import {
   MAX_IMAGE_UPLOAD_BYTES,
   MAX_POST_IMAGES,
   MemberDirectoryEntry,
+  PendingPost,
   PostComment,
   PostReaction,
   ReactionType,
@@ -74,6 +76,8 @@ interface SocialNetworkModuleProps {
   currentUser: UserAccount;
   directory: MemberDirectoryEntry[];
   members?: FamilyMember[];
+  isCoreFamilyMember?: boolean;
+  pendingPosts?: PendingPost[];
   focusPostId?: string | null;
   onClearFocusPost?: () => void;
   focusChatPeerUid?: string | null;
@@ -153,6 +157,8 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   currentUser,
   directory,
   members = [],
+  isCoreFamilyMember = true,
+  pendingPosts = [],
   focusPostId = null,
   onClearFocusPost,
   focusChatPeerUid = null,
@@ -169,6 +175,12 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   const [myReactions, setMyReactions] = useState<Record<string, PostReaction | null>>({});
 
   useEffect(() => {
+    if (!isCoreFamilyMember && tab === 'chat') {
+      setTab('feed');
+    }
+  }, [isCoreFamilyMember, tab]);
+
+  useEffect(() => {
     if (focusPostId) {
       setTab('feed');
       setExpandedPostId(focusPostId);
@@ -176,17 +188,20 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   }, [focusPostId]);
 
   useEffect(() => {
-    if (!focusChatPeerUid) return;
+    if (!focusChatPeerUid || !isCoreFamilyMember) return;
     setTab('chat');
     const peer = directory.find((m) => m.uid === focusChatPeerUid);
     if (peer) {
       setSelectedPeer(peer);
     }
     onClearFocusChatPeer?.();
-  }, [focusChatPeerUid, directory, onClearFocusChatPeer]);
+  }, [focusChatPeerUid, directory, onClearFocusChatPeer, isCoreFamilyMember]);
 
   // Compose Multi-Photo Post & @ Mentions
   const [postTitle, setPostTitle] = useState('');
+  const [postReferenceDate, setPostReferenceDate] = useState(
+    () => new Date().toISOString().slice(0, 10)
+  );
   const [postContent, setPostContent] = useState('');
   const [postCursorPos, setPostCursorPos] = useState<number | null>(null);
   const [showPostMentionMenu, setShowPostMentionMenu] = useState(false);
@@ -201,15 +216,18 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   const [postTagSearch, setPostTagSearch] = useState('');
   const [posting, setPosting] = useState(false);
   const [postError, setPostError] = useState<string | null>(null);
+  const [postFeedback, setPostFeedback] = useState<string | null>(null);
 
   // Inline Edit Post
   const [editingPostId, setEditingPostId] = useState<string | null>(null);
   const [editPostTitle, setEditPostTitle] = useState('');
+  const [editPostReferenceDate, setEditPostReferenceDate] = useState('');
   const [editPostContent, setEditPostContent] = useState('');
   const [editPostRelatedToSelf, setEditPostRelatedToSelf] = useState(false);
   const [editPostRelatedMemberIds, setEditPostRelatedMemberIds] = useState<string[]>([]);
   const [editTagSearch, setEditTagSearch] = useState('');
   const [savingPostEdit, setSavingPostEdit] = useState(false);
+  const [processingPendingId, setProcessingPendingId] = useState<string | null>(null);
 
   // Comment Input & @ Mentions
   const [commentInputs, setCommentInputs] = useState<Record<string, string>>({});
@@ -549,8 +567,12 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
     };
   }, [expandedPostId]);
 
-  // Subscribe to user's conversations
+  // Subscribe to user's conversations (Core Family Members only)
   useEffect(() => {
+    if (!isCoreFamilyMember) {
+      setConversations([]);
+      return;
+    }
     const q = query(
       collection(db, 'conversations'),
       where('familyId', '==', FAMILY_ID),
@@ -570,7 +592,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       (err) => handleFirestoreError(err, OperationType.LIST, 'conversations')
     );
     return unsub;
-  }, [currentUser.uid]);
+  }, [currentUser.uid, isCoreFamilyMember]);
 
   const activeConvId = useMemo(() => {
     if (!selectedPeer) return null;
@@ -682,6 +704,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   const handlePublishPost = async (e: React.FormEvent) => {
     e.preventDefault();
     setPostError(null);
+    setPostFeedback(null);
     if (!postContent.trim() && selectedFiles.length === 0) {
       setPostError('Escreva uma mensagem ou selecione pelo menos uma imagem para publicar.');
       return;
@@ -727,42 +750,78 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         sanitizeField(selectedPhotoCaptions[idx] || '', FIELD_LIMITS.photoCaption)
       );
       const hasAnyCaption = cleanCaptions.some((c) => c.length > 0);
+      const cleanReferenceDate = sanitizeField(postReferenceDate, 20);
 
-      await fastCommit(
-        'Nova publicação familiar',
-        `posts/${postId}`,
-        setDoc(doc(db, 'posts', postId), {
-          familyId: FAMILY_ID,
-          authorUid: currentUser.uid,
-          authorName: currentUser.displayName,
-          authorRole: currentUser.role,
-          ...(postLocation.trim()
-            ? { authorLocation: sanitizeField(postLocation, 100) }
-            : {}),
-          ...(postTitle.trim() ? { title: sanitizeField(postTitle, 160) } : {}),
-          content: cleanBody,
-          ...(mentionedNames.length > 0 ? { mentionedNames } : {}),
-          ...(mentionedMemberIds.length > 0 ? { mentionedMemberIds } : {}),
-          ...(mentionedUids.length > 0 ? { mentionedUids } : {}),
-          relatedToSelf: postRelatedToSelf,
-          ...(finalRelatedIds.length > 0 ? { relatedMemberIds: finalRelatedIds } : {}),
-          ...(finalRelatedNames.length > 0 ? { relatedMemberNames: finalRelatedNames } : {}),
-          ...(uploadedUrls.length > 0
-            ? {
-                imageUrl: uploadedUrls[0],
-                imageUrls: uploadedUrls,
-                ...(hasAnyCaption ? { photoCaptions: cleanCaptions } : {}),
-                imageSizeBytes: totalSizeBytes,
-              }
-            : {}),
-          reactionsCount: 0,
-          commentsCount: 0,
-          approvedForHome: false,
-          approvedForOfficialDoc: false,
-          createdAt: now,
-          updatedAt: now,
-        })
-      );
+      const basePayload = {
+        familyId: FAMILY_ID,
+        authorUid: currentUser.uid,
+        authorName: currentUser.displayName,
+        authorRole: currentUser.role,
+        ...(postLocation.trim()
+          ? { authorLocation: sanitizeField(postLocation, 100) }
+          : {}),
+        ...(postTitle.trim() ? { title: sanitizeField(postTitle, 160) } : {}),
+        ...(cleanReferenceDate ? { referenceDate: cleanReferenceDate } : {}),
+        content: cleanBody,
+        ...(mentionedNames.length > 0 ? { mentionedNames } : {}),
+        ...(mentionedMemberIds.length > 0 ? { mentionedMemberIds } : {}),
+        ...(mentionedUids.length > 0 ? { mentionedUids } : {}),
+        relatedToSelf: postRelatedToSelf,
+        ...(finalRelatedIds.length > 0 ? { relatedMemberIds: finalRelatedIds } : {}),
+        ...(finalRelatedNames.length > 0 ? { relatedMemberNames: finalRelatedNames } : {}),
+        ...(uploadedUrls.length > 0
+          ? {
+              imageUrl: uploadedUrls[0],
+              imageUrls: uploadedUrls,
+              ...(hasAnyCaption ? { photoCaptions: cleanCaptions } : {}),
+              imageSizeBytes: totalSizeBytes,
+            }
+          : {}),
+      };
+
+      if (!isCoreFamilyMember && !canModerate) {
+        await fastCommit(
+          'Submissão de publicação para aprovação',
+          `pendingPosts/${postId}`,
+          setDoc(doc(db, 'pendingPosts', postId), {
+            ...basePayload,
+            moderationStatus: 'pending',
+            createdAt: now,
+            updatedAt: now,
+          })
+        );
+        setPostFeedback(
+          'A sua publicação foi enviada e aguarda aprovação do Administrador ou Mais Velho da Família.'
+        );
+        void recordAuditLog(
+          { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+          'SUBMETER_PUBLICACAO_PENDENTE',
+          `Publicação submetida para moderação: ${postTitle || postContent.slice(0, 80)}`,
+          postId
+        );
+      } else {
+        await fastCommit(
+          'Nova publicação familiar',
+          `posts/${postId}`,
+          setDoc(doc(db, 'posts', postId), {
+            ...basePayload,
+            reactionsCount: 0,
+            commentsCount: 0,
+            approvedForHome: false,
+            approvedForOfficialDoc: false,
+            moderationStatus: 'approved',
+            createdAt: now,
+            updatedAt: now,
+          })
+        );
+        setPostFeedback('Publicação partilhada na Rede Familiar.');
+        void recordAuditLog(
+          { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+          'NOVA_PUBLICACAO',
+          `Nova publicação no mural: ${postTitle || postContent.slice(0, 80)}`,
+          postId
+        );
+      }
 
       setPostTitle('');
       setPostContent('');
@@ -833,6 +892,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   };
 
   const handleAddComment = async (post: SocialPost) => {
+    if (!isCoreFamilyMember && !canModerate) return;
     const text = (commentInputs[post.id] || '').trim();
     if (!text) return;
     try {
@@ -932,6 +992,12 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         batch.commit()
       );
       void markFsMediaPublic(postImages, nextApproved);
+      void recordAuditLog(
+        { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+        nextApproved ? 'APROVAR_DESTAQUE_INICIO' : 'REMOVER_DESTAQUE_INICIO',
+        `Publicação "${post.title || post.authorName}" ${nextApproved ? 'aprovada para página inicial' : 'removida da página inicial'}.`,
+        post.id
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `publicHighlights/${post.id}`);
     }
@@ -940,14 +1006,21 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   const handleToggleOfficialApproval = async (post: SocialPost) => {
     if (!canModerate) return;
     try {
+      const nextOfficial = !post.approvedForOfficialDoc;
       await fastCommit(
         'Documento oficial da família',
         `posts/${post.id}`,
         updateDoc(doc(db, 'posts', post.id), {
-          approvedForOfficialDoc: !post.approvedForOfficialDoc,
+          approvedForOfficialDoc: nextOfficial,
           approvedBy: currentUser.uid,
           updatedAt: serverTimestamp(),
         })
+      );
+      void recordAuditLog(
+        { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+        nextOfficial ? 'APROVAR_PUBLICACAO_DOSSIER' : 'REMOVER_PUBLICACAO_DOSSIER',
+        `Publicação "${post.title || post.authorName}" ${nextOfficial ? 'incluída no' : 'removida do'} Dossiê Oficial.`,
+        post.id
       );
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `posts/${post.id}`);
@@ -986,6 +1059,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         `posts/${post.id}`,
         updateDoc(doc(db, 'posts', post.id), {
           title: sanitizeField(editPostTitle, 160),
+          referenceDate: sanitizeField(editPostReferenceDate, 20),
           content: cleanBody,
           mentionedNames,
           mentionedMemberIds,
@@ -997,6 +1071,12 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         })
       );
       setEditingPostId(null);
+      void recordAuditLog(
+        { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+        'EDITAR_PUBLICACAO',
+        `Publicação editada: "${sanitizeField(editPostTitle, 100) || post.authorName}"`,
+        post.id
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `posts/${post.id}`);
     } finally {
@@ -1015,8 +1095,91 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       if (post.approvedForHome) {
         void deleteDoc(doc(db, 'publicHighlights', post.id)).catch(() => undefined);
       }
+      void recordAuditLog(
+        { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+        'ELIMINAR_PUBLICACAO',
+        `Publicação de ${post.authorName} removida (${post.title || post.content.slice(0, 60)}).`,
+        post.id
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `posts/${post.id}`);
+    }
+  };
+
+  const handleApprovePendingPost = async (pp: PendingPost) => {
+    if (!canModerate) return;
+    setProcessingPendingId(pp.id);
+    setPostError(null);
+    try {
+      const now = serverTimestamp();
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'posts', pp.id), {
+        familyId: FAMILY_ID,
+        authorUid: pp.authorUid,
+        authorName: pp.authorName,
+        authorRole: pp.authorRole,
+        ...(pp.authorLocation ? { authorLocation: pp.authorLocation } : {}),
+        ...(pp.title ? { title: pp.title } : {}),
+        ...(pp.referenceDate ? { referenceDate: pp.referenceDate } : {}),
+        content: pp.content,
+        ...(pp.imageUrl ? { imageUrl: pp.imageUrl } : {}),
+        ...(pp.imageUrls ? { imageUrls: pp.imageUrls } : {}),
+        ...(pp.photoCaptions ? { photoCaptions: pp.photoCaptions } : {}),
+        ...(pp.imageSizeBytes !== undefined ? { imageSizeBytes: pp.imageSizeBytes } : {}),
+        ...(pp.mentionedNames ? { mentionedNames: pp.mentionedNames } : {}),
+        ...(pp.mentionedMemberIds ? { mentionedMemberIds: pp.mentionedMemberIds } : {}),
+        ...(pp.mentionedUids ? { mentionedUids: pp.mentionedUids } : {}),
+        ...(pp.relatedToSelf !== undefined ? { relatedToSelf: pp.relatedToSelf } : {}),
+        ...(pp.relatedMemberIds ? { relatedMemberIds: pp.relatedMemberIds } : {}),
+        ...(pp.relatedMemberNames ? { relatedMemberNames: pp.relatedMemberNames } : {}),
+        reactionsCount: 0,
+        commentsCount: 0,
+        approvedForHome: false,
+        approvedForOfficialDoc: false,
+        approvedBy: currentUser.uid,
+        moderationStatus: 'approved',
+        createdAt: now,
+        updatedAt: now,
+      });
+      batch.delete(doc(db, 'pendingPosts', pp.id));
+      await fastCommit(
+        'Aprovação de publicação pendente',
+        `posts/${pp.id}`,
+        batch.commit()
+      );
+      void recordAuditLog(
+        { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+        'APROVAR_PUBLICACAO_PENDENTE',
+        `Publicação pendente de ${pp.authorName} aprovada no mural.`,
+        pp.id
+      );
+      setPostFeedback(`Publicação de ${pp.authorName} aprovada e publicada no mural.`);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `posts/${pp.id}`);
+    } finally {
+      setProcessingPendingId(null);
+    }
+  };
+
+  const handleRejectPendingPost = async (pp: PendingPost) => {
+    if (!canModerate && pp.authorUid !== currentUser.uid) return;
+    setProcessingPendingId(pp.id);
+    try {
+      await fastCommit(
+        'Remoção de publicação pendente',
+        `pendingPosts/${pp.id}`,
+        deleteDoc(doc(db, 'pendingPosts', pp.id))
+      );
+      void recordAuditLog(
+        { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+        'RECUSAR_PUBLICACAO_PENDENTE',
+        `Publicação pendente de ${pp.authorName} recusada/removida.`,
+        pp.id
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `pendingPosts/${pp.id}`);
+    } finally {
+      setProcessingPendingId(null);
     }
   };
 
@@ -1168,10 +1331,14 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-[#0A2E6E]">
-            Rede Social & Conversas da Família
+            {isCoreFamilyMember
+              ? 'Rede Social & Conversas da Família'
+              : 'Rede Social da Família (Amigos & Convidados)'}
           </h1>
           <p className="text-sm text-slate-600 mt-1">
-            Publique várias fotos por publicação (até 15 MB cada), reaja, comente e veja membros online no chat.
+            {isCoreFamilyMember
+              ? 'Publique várias fotos por publicação (até 15 MB cada), reaja, comente e veja membros online no chat.'
+              : 'Veja e reaja às publicações da família. As suas publicações são enviadas para aprovação do Administrador ou Mais Velho.'}
           </p>
         </div>
 
@@ -1185,15 +1352,17 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
           >
             Mural & Publicações ({posts.length})
           </button>
-          <button
-            type="button"
-            onClick={() => setTab('chat')}
-            className={`px-4 py-2 text-xs font-bold rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              tab === 'chat' ? 'bg-[#155EEF] text-white' : 'text-slate-600 hover:text-[#0A2E6E]'
-            }`}
-          >
-            Chat ({onlinePeersCount} online · {activeDirectoryPeers.length})
-          </button>
+          {isCoreFamilyMember && (
+            <button
+              type="button"
+              onClick={() => setTab('chat')}
+              className={`px-4 py-2 text-xs font-bold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                tab === 'chat' ? 'bg-[#155EEF] text-white' : 'text-slate-600 hover:text-[#0A2E6E]'
+              }`}
+            >
+              Chat ({onlinePeersCount} online · {activeDirectoryPeers.length})
+            </button>
+          )}
         </div>
       </div>
 
@@ -1208,14 +1377,29 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
               <div className="flex items-center gap-2 text-[#0A2E6E]">
                 <Sparkles className="w-4 h-4 text-[#F4B400]" />
-                <h2 className="text-base font-bold">Nova Publicação Familiar</h2>
+                <h2 className="text-base font-bold">
+                  {isCoreFamilyMember
+                    ? 'Nova Publicação Familiar'
+                    : 'Submeter Publicação p/ Aprovação'}
+                </h2>
               </div>
               <span className="text-xs text-slate-500">Até {MAX_POST_IMAGES} fotos · 15 MB</span>
             </div>
 
+            {!isCoreFamilyMember && (
+              <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                Como <strong>Amigo / Convidado</strong>, a sua publicação ficará visível no mural após aprovação do Administrador ou Mais Velho da Família.
+              </div>
+            )}
+
             {postError && (
               <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
                 {postError}
+              </div>
+            )}
+            {postFeedback && (
+              <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
+                {postFeedback}
               </div>
             )}
 
@@ -1297,17 +1481,30 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
               )}
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Local
-              </label>
-              <input
-                type="text"
-                value={postLocation}
-                onChange={(e) => setPostLocation(e.target.value)}
-                maxLength={100}
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Data do Acontecimento / Ref.
+                </label>
+                <input
+                  type="date"
+                  value={postReferenceDate}
+                  onChange={(e) => setPostReferenceDate(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Local
+                </label>
+                <input
+                  type="text"
+                  value={postLocation}
+                  onChange={(e) => setPostLocation(e.target.value)}
+                  maxLength={100}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
             </div>
 
             <div>
@@ -1519,6 +1716,122 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
               </div>
             </div>
 
+            {canModerate && pendingPosts.length > 0 && (
+              <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-amber-950">
+                    Publicações de Amigos / Convidados Aguardando Aprovação ({pendingPosts.length})
+                  </h3>
+                  <span className="text-[11px] font-semibold text-amber-800">
+                    Requer aprovação
+                  </span>
+                </div>
+                <div className="space-y-3">
+                  {pendingPosts.map((pp) => {
+                    const ppImages = pp.imageUrls?.length
+                      ? pp.imageUrls
+                      : pp.imageUrl
+                      ? [pp.imageUrl]
+                      : [];
+                    return (
+                      <div
+                        key={pp.id}
+                        className="bg-white border border-amber-200 rounded-xl p-3.5 space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div>
+                            <span className="font-bold text-[#0A2E6E]">{pp.authorName}</span>
+                            {pp.authorLocation && (
+                              <span className="text-slate-500"> · {pp.authorLocation}</span>
+                            )}
+                            {pp.referenceDate && (
+                              <span className="ml-2 font-mono text-[11px] text-[#155EEF]">
+                                Ref.: {pp.referenceDate}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={processingPendingId === pp.id}
+                              onClick={() => void handleApprovePendingPost(pp)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 disabled:opacity-50"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Aprovar e Publicar</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={processingPendingId === pp.id}
+                              onClick={() => void handleRejectPendingPost(pp)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100 disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Recusar</span>
+                            </button>
+                          </div>
+                        </div>
+                        {pp.title && (
+                          <p className="text-sm font-bold text-slate-900">{pp.title}</p>
+                        )}
+                        <p className="text-xs text-slate-700 whitespace-pre-line">{pp.content}</p>
+                        {ppImages.length > 0 && (
+                          <PhotoGalleryGrid
+                            photos={ppImages}
+                            captions={pp.photoCaptions}
+                            altPrefix={pp.title || pp.authorName}
+                            onPhotoClick={(idx) => {
+                              setLightboxImages(ppImages);
+                              setLightboxIdx(idx);
+                            }}
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {!canModerate &&
+              pendingPosts.some((pp) => pp.authorUid === currentUser.uid) && (
+                <div className="bg-blue-50 border border-[#DCE6F5] rounded-2xl p-4 space-y-2.5">
+                  <h3 className="text-xs font-bold text-[#0A2E6E]">
+                    As Suas Publicações Aguardando Aprovação (
+                    {pendingPosts.filter((pp) => pp.authorUid === currentUser.uid).length})
+                  </h3>
+                  <div className="space-y-2">
+                    {pendingPosts
+                      .filter((pp) => pp.authorUid === currentUser.uid)
+                      .map((pp) => (
+                        <div
+                          key={pp.id}
+                          className="bg-white border border-[#DCE6F5] rounded-xl p-3 flex items-start justify-between gap-3 text-xs"
+                        >
+                          <div className="min-w-0 space-y-1">
+                            {pp.title && (
+                              <p className="font-bold text-slate-900 truncate">{pp.title}</p>
+                            )}
+                            <p className="text-slate-600 line-clamp-2">{pp.content}</p>
+                            <span className="inline-block px-2 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-bold">
+                              Aguardando aprovação
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={processingPendingId === pp.id}
+                            onClick={() => void handleRejectPendingPost(pp)}
+                            aria-label="Cancelar submissão"
+                            className="p-1.5 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+
             {filteredPosts.map((post) => {
               const myReact = myReactions[post.id];
               const isExpanded = expandedPostId === post.id;
@@ -1578,6 +1891,11 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                             <Clock className="w-3 h-3" />
                             {formatRelativeOrDate(post.createdAt)}
                           </span>
+                          {post.referenceDate && (
+                            <span className="font-mono text-[11px] font-semibold text-[#155EEF] bg-[#DCEEFF]/70 px-1.5 py-0.5 rounded">
+                              Ref.: {post.referenceDate}
+                            </span>
+                          )}
                         </div>
                         {post.title && !isEditingThisPost && (
                           <h3 className="text-base font-bold text-slate-900 mt-1.5">
@@ -1597,6 +1915,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                             } else {
                               setEditingPostId(post.id);
                               setEditPostTitle(post.title || '');
+                              setEditPostReferenceDate(post.referenceDate || '');
                               setEditPostContent(post.content);
                               setEditPostRelatedToSelf(Boolean(post.relatedToSelf));
                               setEditPostRelatedMemberIds(post.relatedMemberIds || []);
@@ -1626,14 +1945,23 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                   <div className="px-5 pb-4 space-y-2.5">
                     {isEditingThisPost ? (
                       <div className="space-y-2.5 bg-[#F2F6FC] border border-[#DCE6F5] rounded-xl p-3">
-                        <input
-                          type="text"
-                          value={editPostTitle}
-                          onChange={(e) => setEditPostTitle(e.target.value)}
-                          maxLength={160}
-                          placeholder="Título (Opcional)"
-                          className="w-full px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg"
-                        />
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <input
+                            type="text"
+                            value={editPostTitle}
+                            onChange={(e) => setEditPostTitle(e.target.value)}
+                            maxLength={160}
+                            placeholder="Título (Opcional)"
+                            className="sm:col-span-2 px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg"
+                          />
+                          <input
+                            type="date"
+                            value={editPostReferenceDate}
+                            onChange={(e) => setEditPostReferenceDate(e.target.value)}
+                            aria-label="Data de referência"
+                            className="px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg"
+                          />
+                        </div>
                         <textarea
                           rows={3}
                           value={editPostContent}
@@ -1993,24 +2321,26 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                                   <p className="text-slate-700 mt-1 leading-relaxed">
                                     {renderTextWithMentions(c.text)}
                                   </p>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      const prefix = `@${c.authorName} `;
-                                      setCommentInputs((prev) => ({
-                                        ...prev,
-                                        [post.id]: prev[post.id]
-                                          ? `${prev[post.id].trimEnd()} ${prefix}`
-                                          : prefix,
-                                      }));
-                                      setActiveCommentPostId(post.id);
-                                      commentInputRefs.current[post.id]?.focus();
-                                    }}
-                                    className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[#155EEF] hover:underline"
-                                  >
-                                    <Reply className="w-3 h-3" />
-                                    <span>Responder</span>
-                                  </button>
+                                  {isCoreFamilyMember && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const prefix = `@${c.authorName} `;
+                                        setCommentInputs((prev) => ({
+                                          ...prev,
+                                          [post.id]: prev[post.id]
+                                            ? `${prev[post.id].trimEnd()} ${prefix}`
+                                            : prefix,
+                                        }));
+                                        setActiveCommentPostId(post.id);
+                                        commentInputRefs.current[post.id]?.focus();
+                                      }}
+                                      className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[#155EEF] hover:underline"
+                                    >
+                                      <Reply className="w-3 h-3" />
+                                      <span>Responder</span>
+                                    </button>
+                                  )}
                                 </div>
                               </div>
                               {(canModerate || c.authorUid === currentUser.uid) && (
@@ -2043,11 +2373,14 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                         })}
                         {postComments.length === 0 && (
                           <p className="text-xs text-slate-500">
-                            Seja o primeiro membro a comentar.
+                            {isCoreFamilyMember
+                              ? 'Seja o primeiro membro a comentar.'
+                              : 'Sem comentários nesta publicação.'}
                           </p>
                         )}
                       </div>
 
+                      {isCoreFamilyMember && (
                       <div className="relative">
                         <div className="flex gap-2">
                           <input
@@ -2128,6 +2461,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                             </div>
                           )}
                       </div>
+                      )}
                     </div>
                   )}
                 </article>

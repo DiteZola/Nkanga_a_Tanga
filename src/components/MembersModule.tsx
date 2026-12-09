@@ -69,10 +69,12 @@ import {
 } from '../lib/lineage';
 import { FamilyImage } from './FamilyImage';
 import { FamilyNameAutocomplete } from './FamilyNameAutocomplete';
+import { SmartSuggestInput, SmartSuggestOption } from './SmartSuggestInput';
 import { LocationCascadeSelect } from './LocationCascadeSelect';
 import { openOrDownloadFamilyMedia } from '../lib/mediaResolver';
 import { cloneFileToMemory, uploadFamilyImage } from '../lib/mediaUpload';
 import { fastCommit } from '../lib/offlineSyncQueue';
+import { recordAuditLog } from '../lib/auditLogger';
 import { isValidUsername, normalizeUsernameInput } from '../lib/usernameIndex';
 import {
   analyzeFamilyIntelligence,
@@ -82,11 +84,11 @@ import {
   GenerationConflict,
   LineageSuggestion,
   organizeMembersByGeneration,
-  suggestMatchingMembers,
   UnlinkedParentMatch,
   UnlinkedSpouseMatch,
 } from '../lib/familyIntelligence';
-import { generateMemberLineagePDF, generateMembersPDF } from '../lib/pdfGenerator';
+import { PdfPreviewSourcePayload } from '../lib/pdfPreviewTypes';
+import { DocumentPreviewModal } from './DocumentPreviewModal';
 import {
   CustomFieldType,
   CustomMemberField,
@@ -206,7 +208,6 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   // Registration Form State
   const [fullName, setFullName] = useState('');
   const [usernameInput, setUsernameInput] = useState('');
-  const [showNameSuggestions, setShowNameSuggestions] = useState(false);
   const [memberFamilyName, setMemberFamilyName] = useState(settings.familyName || 'Ne Nkanga');
   const [fatherFamilyName, setFatherFamilyName] = useState('');
   const [motherFamilyName, setMotherFamilyName] = useState(settings.familyName || 'Ne Nkanga');
@@ -230,7 +231,6 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const [fatherMunicipality, setFatherMunicipality] = useState('Nóqui');
   const [fatherPhotoFile, setFatherPhotoFile] = useState<File | null>(null);
   const [fatherPhotoPreview, setFatherPhotoPreview] = useState<string | null>(null);
-  const [showFatherSuggestions, setShowFatherSuggestions] = useState(false);
 
   const [motherId, setMotherId] = useState('');
   const [motherNameInput, setMotherNameInput] = useState('');
@@ -240,12 +240,10 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const [motherMunicipality, setMotherMunicipality] = useState('Nóqui');
   const [motherPhotoFile, setMotherPhotoFile] = useState<File | null>(null);
   const [motherPhotoPreview, setMotherPhotoPreview] = useState<string | null>(null);
-  const [showMotherSuggestions, setShowMotherSuggestions] = useState(false);
 
   const [spouseIds, setSpouseIds] = useState<string[]>([]);
   const [spouseNames, setSpouseNames] = useState<string[]>([]);
   const [spouseNameInput, setSpouseNameInput] = useState('');
-  const [showSpouseSuggestions, setShowSpouseSuggestions] = useState(false);
 
   const [residesInAngola, setResidesInAngola] = useState(true);
   const [country, setCountry] = useState('Angola');
@@ -265,6 +263,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const [editFamilyName, setEditFamilyName] = useState('');
   const [editFatherFamilyName, setEditFatherFamilyName] = useState('');
   const [editMotherFamilyName, setEditMotherFamilyName] = useState('');
+  const [editFatherId, setEditFatherId] = useState('');
   const [editFatherName, setEditFatherName] = useState('');
   const [editFatherVillage, setEditFatherVillage] = useState('');
   const [editFatherCountry, setEditFatherCountry] = useState('Angola');
@@ -272,6 +271,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const [editFatherMunicipality, setEditFatherMunicipality] = useState('');
   const [editFatherPhotoFile, setEditFatherPhotoFile] = useState<File | null>(null);
   const [editFatherPhotoPreview, setEditFatherPhotoPreview] = useState<string | null>(null);
+  const [editMotherId, setEditMotherId] = useState('');
   const [editMotherName, setEditMotherName] = useState('');
   const [editMotherVillage, setEditMotherVillage] = useState('');
   const [editMotherCountry, setEditMotherCountry] = useState('Angola');
@@ -302,7 +302,6 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
 
   // Persisted Kinship Tagging State
   const [kinSearchQuery, setKinSearchQuery] = useState('');
-  const [showKinSuggestions, setShowKinSuggestions] = useState(false);
   const [kinToMemberId, setKinToMemberId] = useState('');
   const [kinPresetLabel, setKinPresetLabel] = useState(KINSHIP_DEGREE_PRESETS[0].label);
   const [kinCustomLabel, setKinCustomLabel] = useState('');
@@ -340,6 +339,8 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
 
   // Tree focus state
   const [treeFocusId, setTreeFocusId] = useState<string | null>(null);
+  const [pdfPreviewPayload, setPdfPreviewPayload] =
+    useState<PdfPreviewSourcePayload | null>(null);
 
   // Cross-Platform Member Identification Search State
   const [idSearchQuery, setIdSearchQuery] = useState('');
@@ -352,8 +353,17 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     { event: FamilyEvent; attendance: EventAttendance }[]
   >([]);
 
+  const isCoreFamilyMember =
+    userRole === 'super_admin' ||
+    userRole === 'elder' ||
+    (currentUser?.profileCategory !== 'amigo' &&
+      currentUser?.profileCategory !== 'convidado' &&
+      currentUser?.lineageType !== 'amigo' &&
+      currentUser?.lineageType !== 'convidado');
+
   const canManageAll =
-    userRole === 'super_admin' || userRole === 'elder' || userRole === 'secretary';
+    isCoreFamilyMember &&
+    (userRole === 'super_admin' || userRole === 'elder' || userRole === 'secretary');
   const isElderOrAdmin = userRole === 'super_admin' || userRole === 'elder';
   const isOwnMemberRecord = (m?: FamilyMember | null) =>
     Boolean(
@@ -363,12 +373,19 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     );
   const canEditMemberProfile = (m?: FamilyMember | null) =>
     Boolean(
-      m &&
+      isCoreFamilyMember &&
+        m &&
         (canManageAll ||
           m.createdBy === currentUid ||
           m.linkedUid === currentUid ||
           m.vitalStatus === 'deceased')
     );
+
+  const auditActor = {
+    uid: currentUid,
+    displayName: currentUser?.displayName || 'Membro Familiar',
+    role: userRole,
+  };
 
   const pendingDeathReports = useMemo(
     () =>
@@ -422,40 +439,6 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     (c) => c.reason === 'document_exact' || c.reason === 'signature_exact'
   );
 
-  // Live Name Suggestions to prevent spelling mistakes & duplicate registration
-  const liveNameSuggestions = useMemo(() => {
-    const q = normalizeText(fullName);
-    if (q.length < 2) return [];
-    return members
-      .filter(
-        (m) =>
-          m.normalizedName.includes(q) ||
-          normalizeText(m.familyName || '').includes(q) ||
-          normalizeText(m.originVillage).includes(q)
-      )
-      .slice(0, 6);
-  }, [members, fullName]);
-
-  const fatherSuggestions = useMemo(() => {
-    const q = normalizeText(fatherNameInput);
-    const pool = members.filter((m) => m.gender === 'M');
-    if (!q) return pool.slice(0, 6);
-    return pool.filter((m) => m.normalizedName.includes(q)).slice(0, 6);
-  }, [members, fatherNameInput]);
-
-  const motherSuggestions = useMemo(() => {
-    const q = normalizeText(motherNameInput);
-    const pool = members.filter((m) => m.gender === 'F');
-    if (!q) return pool.slice(0, 6);
-    return pool.filter((m) => m.normalizedName.includes(q)).slice(0, 6);
-  }, [members, motherNameInput]);
-
-  const spouseSuggestions = useMemo(() => {
-    const q = normalizeText(spouseNameInput);
-    if (!q) return members.slice(0, 6);
-    return members.filter((m) => m.normalizedName.includes(q)).slice(0, 6);
-  }, [members, spouseNameInput]);
-
   const familyNameSuggestions = useMemo(
     () => extractUniqueFamilyNames(members, directory, settings),
     [members, directory, settings]
@@ -464,6 +447,91 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const villageSuggestions = useMemo(
     () => extractUniqueVillages(members, directory, settings),
     [members, directory, settings]
+  );
+
+  const villageSuggestOptions: SmartSuggestOption<string>[] = useMemo(
+    () =>
+      villageSuggestions.map((v) => ({
+        value: v,
+        label: v,
+        subtitle: 'Aldeia registada',
+        badge: normalizeText(v) === 'tanga' ? 'Origem' : undefined,
+      })),
+    [villageSuggestions]
+  );
+
+  type PersonSuggestItem = {
+    member?: FamilyMember;
+    directoryEntry?: MemberDirectoryEntry;
+    fullName: string;
+    familyName: string;
+    originVillage: string;
+    country?: string;
+    provinceOrCity?: string;
+    municipality?: string;
+    photoUrl?: string;
+    memberCode?: string;
+    gender?: 'M' | 'F';
+  };
+
+  const allRegisteredPersonOptions: SmartSuggestOption<PersonSuggestItem>[] = useMemo(() => {
+    const items: SmartSuggestOption<PersonSuggestItem>[] = [];
+    const seen = new Set<string>();
+    for (const m of members) {
+      const k = normalizeText(m.fullName);
+      if (k) seen.add(k);
+      items.push({
+        value: m.fullName,
+        label: m.fullName,
+        subtitle: `Fam. ${m.familyName || settings.familyName} · Aldeia ${m.originVillage}${m.birthDate ? ` · ${m.birthDate}` : ''}`,
+        badge: m.vitalStatus === 'deceased' ? `${m.memberCode} · Memória` : m.memberCode,
+        photoUrl: m.photoUrl,
+        data: {
+          member: m,
+          fullName: m.fullName,
+          familyName: m.familyName || settings.familyName,
+          originVillage: m.originVillage || 'Tanga',
+          country: m.country,
+          provinceOrCity: m.provinceOrCity,
+          municipality: m.municipality,
+          photoUrl: m.photoUrl,
+          memberCode: m.memberCode,
+          gender: m.gender,
+        },
+      });
+    }
+    for (const d of directory) {
+      const k = normalizeText(d.displayName);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      items.push({
+        value: d.displayName,
+        label: d.displayName,
+        subtitle: `Fam. ${d.familyName || settings.familyName} · Aldeia ${d.village || 'Tanga'}`,
+        badge: 'Conta ativa',
+        photoUrl: d.photoUrl,
+        data: {
+          directoryEntry: d,
+          fullName: d.displayName,
+          familyName: d.familyName || settings.familyName,
+          originVillage: d.village || 'Tanga',
+          country: d.country,
+          provinceOrCity: d.provinceOrCity,
+          photoUrl: d.photoUrl,
+        },
+      });
+    }
+    return items.sort((a, b) => a.value.localeCompare(b.value));
+  }, [members, directory, settings.familyName]);
+
+  const fatherPersonOptions = useMemo(
+    () => allRegisteredPersonOptions.filter((opt) => opt.data?.gender !== 'F'),
+    [allRegisteredPersonOptions]
+  );
+
+  const motherPersonOptions = useMemo(
+    () => allRegisteredPersonOptions.filter((opt) => opt.data?.gender !== 'M'),
+    [allRegisteredPersonOptions]
   );
 
   const generationGroups = useMemo(
@@ -773,6 +841,10 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const handleSaveKinshipAssertion = async (sourceMember: FamilyMember) => {
     setKinError(null);
     setKinSuccess(null);
+    if (!isCoreFamilyMember) {
+      setKinError('Contas de Amigo ou Convidado não têm permissão para registar parentesco.');
+      return;
+    }
     const target = membersById.get(kinToMemberId);
     if (!target || target.id === sourceMember.id) {
       setKinError('Selecione outro membro familiar distinto.');
@@ -787,13 +859,12 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
 
     setSavingKinship(true);
     try {
-      const kinId = `kin_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const reverseLabel = sanitizeField(
         getInverseKinshipLabel(cleanLabel),
         FIELD_LIMITS.relationLabel
       );
       const cleanNotes = sanitizeField(kinNotes, FIELD_LIMITS.notes);
-      await addDoc(collection(db, 'kinshipAssertions'), {
+      const docRef = await addDoc(collection(db, 'kinshipAssertions'), {
         familyId: FAMILY_ID,
         fromMemberId: sourceMember.id,
         fromMemberName: sanitizeField(sourceMember.fullName, FIELD_LIMITS.fullName),
@@ -803,13 +874,17 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         ...(reverseLabel ? { reverseRelationLabel: reverseLabel } : {}),
         ...(cleanNotes ? { notes: cleanNotes } : {}),
         createdByUid: currentUid,
-        createdByName: sanitizeField(currentUser?.displayName || 'Membro Familiar', 120),
+        createdByName: sanitizeField(currentUser?.displayName || 'Membro Familiar', 120) || 'Membro Familiar',
         createdAt: serverTimestamp(),
       });
-      void kinId;
+      void recordAuditLog(
+        auditActor,
+        'LINK_KINSHIP',
+        `Vínculo registado: ${target.fullName} como ${cleanLabel} de ${sourceMember.fullName}.`,
+        docRef.id
+      );
       setKinToMemberId('');
       setKinSearchQuery('');
-      setShowKinSuggestions(false);
       setKinCustomLabel('');
       setKinNotes('');
       setKinSuccess(
@@ -828,17 +903,25 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     if (!isElderOrAdmin && kin.createdByUid !== currentUid) return;
     try {
       await deleteDoc(doc(db, 'kinshipAssertions', kin.id));
+      void recordAuditLog(
+        auditActor,
+        'DELETE_KINSHIP',
+        `Ligação de parentesco removida entre ${kin.fromMemberName} e ${kin.toMemberName}.`,
+        kin.id
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `kinshipAssertions/${kin.id}`);
     }
   };
 
   const startEditMember = (member: FamilyMember) => {
+    if (!isCoreFamilyMember) return;
     const spousesInfo = getMemberSpouses(member, members);
     setEditUsername(member.username || '');
     setEditFamilyName(member.familyName || settings.familyName);
     setEditFatherFamilyName(member.fatherFamilyName || '');
     setEditMotherFamilyName(member.motherFamilyName || '');
+    setEditFatherId(member.fatherId || '');
     setEditFatherName(member.fatherName || '');
     setEditFatherVillage(member.fatherVillage || '');
     setEditFatherCountry(member.fatherCountry || 'Angola');
@@ -846,6 +929,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     setEditFatherMunicipality(member.fatherMunicipality || '');
     setEditFatherPhotoFile(null);
     setEditFatherPhotoPreview(member.fatherPhotoUrl || null);
+    setEditMotherId(member.motherId || '');
     setEditMotherName(member.motherName || '');
     setEditMotherVillage(member.motherVillage || '');
     setEditMotherCountry(member.motherCountry || 'Angola');
@@ -927,12 +1011,12 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       const isCollaborativeDeceasedEdit =
         !canFullMemberEdit && !isOwnLinkedEdit && selectedMember.vitalStatus === 'deceased';
 
-      const editMatchedFather = selectedMember.fatherId
-        ? membersById.get(selectedMember.fatherId)
-        : findExactMemberMatchByName(editFatherName, members, 'M', selectedMember.id);
-      const editMatchedMother = selectedMember.motherId
-        ? membersById.get(selectedMember.motherId)
-        : findExactMemberMatchByName(editMotherName, members, 'F', selectedMember.id);
+      const editMatchedFather =
+        (editFatherId ? membersById.get(editFatherId) : undefined) ||
+        findExactMemberMatchByName(editFatherName, members, 'M', selectedMember.id);
+      const editMatchedMother =
+        (editMotherId ? membersById.get(editMotherId) : undefined) ||
+        findExactMemberMatchByName(editMotherName, members, 'F', selectedMember.id);
 
       const recalculatedLineage =
         !isCollaborativeDeceasedEdit &&
@@ -987,18 +1071,19 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   platformAccessStatus:
                     editVitalStatus === 'deceased' ? 'offline_no_phone' : editAccessStatus,
                   ...(recalculatedLineage ? { lineageType: recalculatedLineage } : {}),
-                  ...(editMatchedFather && !selectedMember.fatherId
-                    ? { fatherId: editMatchedFather.id }
-                    : {}),
-                  ...(editMatchedMother && !selectedMember.motherId
-                    ? { motherId: editMatchedMother.id }
-                    : {}),
+                  ...(editMatchedFather ? { fatherId: editMatchedFather.id } : {}),
+                  ...(editMatchedMother ? { motherId: editMatchedMother.id } : {}),
                   ...(editVitalStatus === 'deceased' && editDeathDate.trim()
                     ? { deathDate: editDeathDate.trim().slice(0, 16) }
                     : {}),
                   ...(editVitalStatus === 'deceased' && editDeathPlace.trim()
                     ? { deathPlace: sanitizeField(editDeathPlace, 120) }
                     : {}),
+                }
+              : isOwnLinkedEdit
+              ? {
+                  ...(editMatchedFather ? { fatherId: editMatchedFather.id } : {}),
+                  ...(editMatchedMother ? { motherId: editMatchedMother.id } : {}),
                 }
               : {}),
             spouseIds: cleanSpouseIds,
@@ -1072,6 +1157,13 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         { toastOnSuccess: true }
       );
 
+      void recordAuditLog(
+        auditActor,
+        'UPDATE_MEMBER',
+        `Ficha do membro ${selectedMember.fullName} (${selectedMember.memberCode}) atualizada.`,
+        selectedMember.id
+      );
+
       setSelectedMember(
         isCollaborativeDeceasedEdit
           ? {
@@ -1086,6 +1178,8 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
               ...selectedMember,
               username: cleanEditUser || selectedMember.username,
               familyName: patch.familyName as string,
+              fatherId: (patch.fatherId as string) || selectedMember.fatherId,
+              motherId: (patch.motherId as string) || selectedMember.motherId,
               fatherFamilyName:
                 (patch.fatherFamilyName as string) || selectedMember.fatherFamilyName,
               motherFamilyName:
@@ -1359,6 +1453,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   };
 
   const prefillChildRegistration = (parent: FamilyMember) => {
+    if (!isCoreFamilyMember) return;
     setFormError(null);
     setFormSuccess(null);
     setOverrideSimilar(false);
@@ -1372,17 +1467,25 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     if (parent.gender === 'M') {
       setFatherId(parent.id);
       setFatherNameInput(parent.fullName);
+      setFatherFamilyName(parent.familyName || '');
       setFatherVillage(parent.originVillage || 'Tanga');
+      setFatherPhotoPreview(parent.photoUrl || null);
       setMotherId(firstSpouse?.id || '');
       setMotherNameInput(firstSpouse?.fullName || '');
+      setMotherFamilyName(firstSpouse?.familyName || settings.familyName || 'Ne Nkanga');
       setMotherVillage(firstSpouse?.originVillage || 'Tanga');
+      setMotherPhotoPreview(firstSpouse?.photoUrl || null);
     } else {
       setMotherId(parent.id);
       setMotherNameInput(parent.fullName);
+      setMotherFamilyName(parent.familyName || settings.familyName || 'Ne Nkanga');
       setMotherVillage(parent.originVillage || 'Tanga');
+      setMotherPhotoPreview(parent.photoUrl || null);
       setFatherId(firstSpouse?.id || '');
       setFatherNameInput(firstSpouse?.fullName || '');
+      setFatherFamilyName(firstSpouse?.familyName || '');
       setFatherVillage(firstSpouse?.originVillage || 'Tanga');
+      setFatherPhotoPreview(firstSpouse?.photoUrl || null);
     }
     setSpouseIds([]);
     setSpouseNames([]);
@@ -1396,9 +1499,14 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     setFormError(null);
     setFormSuccess(null);
 
+    if (!isCoreFamilyMember) {
+      setFormError('Contas de Amigo ou Convidado não podem cadastrar membros familiares.');
+      return;
+    }
+
     const cleanName = sanitizeField(fullName, FIELD_LIMITS.fullName);
-    if (cleanName.length < 3) {
-      setFormError('Indique o nome completo do membro (mínimo 3 caracteres).');
+    if (cleanName.length < 3 || normalizeText(cleanName).length < 3) {
+      setFormError('Indique o nome completo do membro (mínimo 3 letras).');
       return;
     }
     const cleanUsername = usernameInput.trim() ? normalizeUsernameInput(usernameInput) : '';
@@ -1408,7 +1516,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       );
       return;
     }
-    if (!birthDate) {
+    if (!birthDate || birthDate.trim().length < 4) {
       setFormError('A data ou ano de nascimento é obrigatória para o controlo anti-duplicidade.');
       return;
     }
@@ -1429,30 +1537,36 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
 
     setSubmitting(true);
     try {
-      const identitySignature = await buildIdentitySignature(cleanName, birthDate);
+      const identitySignature = await buildIdentitySignature(cleanName, birthDate.trim().slice(0, 16));
       const docHash = await buildDocumentHash(documentNumber);
 
-      // Server-side atomic index verification (safe when offline)
+      // Server-side atomic index verification (safe when offline, surfaces permission errors cleanly)
       if (navigator.onLine) {
-        const sigSnap = await getDoc(doc(db, 'memberIdentityIndex', identitySignature)).catch(() => null);
-        if (sigSnap && sigSnap.exists()) {
-          const existingInfo = sigSnap.data();
-          setFormError(
-            `Anti-duplicidade ativa: "${existingInfo.fullName}" (${existingInfo.provinceOrCity}, ${existingInfo.country}) já possui registo único idêntico na plataforma.`
-          );
-          setSubmitting(false);
-          return;
-        }
-
-        if (docHash) {
-          const docSnap = await getDoc(doc(db, 'memberIdentityIndex', docHash)).catch(() => null);
-          if (docSnap && docSnap.exists()) {
-            const existingInfo = docSnap.data();
+        try {
+          const sigSnap = await getDoc(doc(db, 'memberIdentityIndex', identitySignature));
+          if (sigSnap.exists()) {
+            const existingInfo = sigSnap.data();
             setFormError(
-              `Anti-duplicidade ativa: Este número de documento já pertence a "${existingInfo.fullName}" (${existingInfo.country}).`
+              `Anti-duplicidade ativa: "${existingInfo.fullName}" (${existingInfo.provinceOrCity}, ${existingInfo.country}) já possui registo único idêntico na plataforma.`
             );
             setSubmitting(false);
             return;
+          }
+          if (docHash) {
+            const docSnap = await getDoc(doc(db, 'memberIdentityIndex', docHash));
+            if (docSnap.exists()) {
+              const existingInfo = docSnap.data();
+              setFormError(
+                `Anti-duplicidade ativa: Este número de documento já pertence a "${existingInfo.fullName}" (${existingInfo.country}).`
+              );
+              setSubmitting(false);
+              return;
+            }
+          }
+        } catch (idxErr: unknown) {
+          const code = (idxErr as { code?: string })?.code || '';
+          if (code !== 'unavailable' && code !== 'failed-precondition') {
+            throw idxErr;
           }
         }
       }
@@ -1518,17 +1632,17 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         FIELD_LIMITS.municipality
       );
 
-      const cleanCountry =
-        sanitizeField(residesInAngola ? 'Angola' : country, FIELD_LIMITS.country) || 'Angola';
-      const cleanCity =
-        sanitizeField(provinceOrCity, FIELD_LIMITS.provinceOrCity) || 'Aldeia Tanga';
+      const rawCountry = sanitizeField(residesInAngola ? 'Angola' : country, FIELD_LIMITS.country);
+      const cleanCountry = rawCountry.length >= 2 ? rawCountry : 'Angola';
+      const rawCity = sanitizeField(provinceOrCity, FIELD_LIMITS.provinceOrCity);
+      const cleanCity = rawCity.length >= 2 ? rawCity : 'Aldeia Tanga';
       const cleanMunicipality = sanitizeField(municipality, FIELD_LIMITS.municipality);
-      const cleanBranch =
-        sanitizeField(branchName, FIELD_LIMITS.branchName) || 'Ramo Tanga';
-      const cleanVillage =
-        sanitizeField(originVillage, FIELD_LIMITS.originVillage) || 'Tanga';
-      const cleanFamilyName =
-        sanitizeField(memberFamilyName, FIELD_LIMITS.familyName) || settings.familyName;
+      const rawBranch = sanitizeField(branchName, FIELD_LIMITS.branchName);
+      const cleanBranch = rawBranch.length >= 2 ? rawBranch : 'Ramo Tanga';
+      const rawVillage = sanitizeField(originVillage, FIELD_LIMITS.originVillage);
+      const cleanVillage = rawVillage.length >= 2 ? rawVillage : 'Tanga';
+      const rawFamilyName = sanitizeField(memberFamilyName, FIELD_LIMITS.familyName);
+      const cleanFamilyName = rawFamilyName.length >= 2 ? rawFamilyName : settings.familyName;
 
       const resolvedAccessStatus: PlatformAccessStatus =
         vitalStatus === 'deceased' ? 'offline_no_phone' : platformAccessStatus;
@@ -1691,7 +1805,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
           createdByName: createdByNameClean,
           createdAt: now,
         });
-        if (canManageAll || spMember.createdBy === currentUid) {
+        if (canManageAll || spMember.createdBy === currentUid || spMember.linkedUid === currentUid) {
           const partnerSpouseIds = Array.from(
             new Set([...getMemberSpouseIds(spMember), memberId])
           ).slice(0, 10);
@@ -1735,12 +1849,18 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
 
       if (vitalStatus === 'deceased') {
         const memEventId = `evt_mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const rawDeceasedLoc = sanitizeField(deathPlace.trim(), 120);
+        const safeDeceasedLoc =
+          rawDeceasedLoc.length >= 2 ? rawDeceasedLoc : cleanCity || cleanVillage;
         batch.set(doc(db, 'events', memEventId), {
           familyId: FAMILY_ID,
           title: sanitizeField(`Em Memória de ${cleanName}`, 160),
           eventType: 'Homenagem',
-          date: deathDate.trim() ? deathDate.trim().slice(0, 16) : birthDate.trim(),
-          location: sanitizeField(deathPlace.trim() || cleanCity || cleanVillage, 120),
+          date:
+            deathDate.trim().length >= 4
+              ? deathDate.trim().slice(0, 16)
+              : birthDate.trim().slice(0, 16),
+          location: safeDeceasedLoc,
           isHistorical: true,
           approvedForPublic: false,
           approvedForOfficialDoc: true,
@@ -1799,6 +1919,13 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         toastOnSuccess: true,
       });
 
+      void recordAuditLog(
+        auditActor,
+        'CREATE_MEMBER',
+        `Membro "${cleanName}" (${memberCode}, ${vitalStatus === 'deceased' ? 'Em Memória' : 'Vivo'}, ${recognizedLineage.label}) registado.`,
+        memberId
+      );
+
       const linkedSummaryParts: string[] = [];
       if (resolvedFather) linkedSummaryParts.push(`Pai: ${resolvedFather.fullName}`);
       if (resolvedMother) linkedSummaryParts.push(`Mãe: ${resolvedMother.fullName}`);
@@ -1853,10 +1980,17 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     if (!canManageAll) return;
     try {
       await deleteDoc(doc(db, 'members', member.id));
-      await deleteDoc(doc(db, 'memberIdentityIndex', member.identitySignature));
+      await deleteDoc(doc(db, 'memberIdentityIndex', member.identitySignature)).catch(() => undefined);
+      await deleteDoc(doc(db, 'memberContacts', member.id)).catch(() => undefined);
       if (member.documentHash) {
-        await deleteDoc(doc(db, 'memberIdentityIndex', member.documentHash));
+        await deleteDoc(doc(db, 'memberIdentityIndex', member.documentHash)).catch(() => undefined);
       }
+      void recordAuditLog(
+        auditActor,
+        'DELETE_MEMBER',
+        `Membro "${member.fullName}" (${member.memberCode}) removido do diretório.`,
+        member.id
+      );
       setSelectedMember(null);
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `members/${member.id}`);
@@ -1902,6 +2036,12 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         createdAt: now,
       });
       await batch.commit();
+      void recordAuditLog(
+        auditActor,
+        'FIX_KINSHIP',
+        `${match.matchedParent.fullName} ligado(a) como ${match.role} de ${match.child.fullName}.`,
+        match.child.id
+      );
       setScenarioFeedback(
         `${match.matchedParent.fullName} ligado(a) como ${match.role} de ${match.child.fullName}.`
       );
@@ -1961,10 +2101,16 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         reverseRelationLabel: 'Cônjuge (Esposo/Esposa)',
         notes: 'Vínculo conjugal sincronizado pelo Motor Familiar.',
         createdByUid: currentUid,
-        createdByName: sanitizeField(currentUser?.displayName || 'Membro Familiar', 120),
+        createdByName: sanitizeField(currentUser?.displayName || 'Membro Familiar', 120) || 'Membro Familiar',
         createdAt: now,
       });
       await batch.commit();
+      void recordAuditLog(
+        auditActor,
+        'FIX_SPOUSE',
+        `União conjugal sincronizada entre ${match.member.fullName} e ${match.matchedSpouse.fullName}.`,
+        match.member.id
+      );
       setScenarioFeedback(
         `União conjugal entre ${match.member.fullName} e ${match.matchedSpouse.fullName} sincronizada.`
       );
@@ -1985,6 +2131,12 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         generation: conflict.suggestedGeneration,
         updatedAt: serverTimestamp(),
       });
+      void recordAuditLog(
+        auditActor,
+        'FIX_GENERATION',
+        `Geração de ${conflict.child.fullName} ajustada para ${conflict.suggestedGeneration}ª.`,
+        conflict.child.id
+      );
       setScenarioFeedback(
         `Geração de ${conflict.child.fullName} ajustada para ${conflict.suggestedGeneration}ª Geração.`
       );
@@ -2005,6 +2157,12 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         lineageType: item.suggestedLineage,
         updatedAt: serverTimestamp(),
       });
+      void recordAuditLog(
+        auditActor,
+        'FIX_LINEAGE',
+        `Linhagem de ${item.member.fullName} atualizada para ${getLineageShortLabel(item.suggestedLineage)}.`,
+        item.member.id
+      );
       setScenarioFeedback(
         `Linhagem de ${item.member.fullName} atualizada para ${getLineageShortLabel(
           item.suggestedLineage
@@ -2022,16 +2180,6 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
 
   return (
     <div className="space-y-6">
-      <datalist id="members-family-suggestions">
-        {familyNameSuggestions.map((fname) => (
-          <option key={fname} value={fname} />
-        ))}
-      </datalist>
-      <datalist id="members-village-suggestions">
-        {villageSuggestions.map((vname) => (
-          <option key={vname} value={vname} />
-        ))}
-      </datalist>
       {/* Header & Sub-Navigation */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
@@ -2082,36 +2230,40 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
             >
               Árvore
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setFormError(null);
-                setFormSuccess(null);
-                setSubView('register');
-              }}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                subView === 'register'
-                  ? 'bg-[#155EEF] text-white shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              + Registar Membro
-            </button>
+            {isCoreFamilyMember && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFormError(null);
+                  setFormSuccess(null);
+                  setSubView('register');
+                }}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  subView === 'register'
+                    ? 'bg-[#155EEF] text-white shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                + Registar Membro
+              </button>
+            )}
           </div>
 
           <button
             type="button"
             onClick={() =>
               canDownloadProtectedFiles
-                ? void generateMembersPDF(
-                    filteredMembers,
-                    geoFilter === 'angola'
-                      ? 'Residentes em Angola'
-                      : geoFilter === 'diaspora'
-                      ? 'Na Diáspora (Fora de Angola)'
-                      : 'Todos os Membros',
-                    settings
-                  )
+                ? setPdfPreviewPayload({
+                    kind: 'members',
+                    members: filteredMembers,
+                    filterLabel:
+                      geoFilter === 'angola'
+                        ? 'Residentes em Angola'
+                        : geoFilter === 'diaspora'
+                        ? 'Na Diáspora (Fora de Angola)'
+                        : 'Todos os Membros',
+                    settings,
+                  })
                 : onRequestFileAccess()
             }
             className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
@@ -2302,16 +2454,18 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   Nenhum membro encontrado com este filtro
                 </p>
                 <p className="text-xs text-slate-500 mt-1 mb-4">
-                  Verifique a pesquisa ou registe um novo membro (incluindo familiares sem telemóvel ou em memória).
+                  Verifique a pesquisa ou selecione outro filtro para localizar membros na família.
                 </p>
-                <button
-                  type="button"
-                  onClick={() => setSubView('register')}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E]"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>Registar Novo Membro</span>
-                </button>
+                {isCoreFamilyMember && (
+                  <button
+                    type="button"
+                    onClick={() => setSubView('register')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E]"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Registar Novo Membro</span>
+                  </button>
+                )}
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -2567,20 +2721,19 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                     type="button"
                     onClick={() =>
                       canDownloadProtectedFiles || isOwnMemberRecord(identifiedMember)
-                        ? void generateMemberLineagePDF(
-                            identifiedMember,
-                            members,
-                            selectedContact,
+                        ? setPdfPreviewPayload({
+                            kind: 'member',
+                            member: identifiedMember,
+                            allMembers: members,
+                            contact: selectedContact,
                             settings,
-                            {
-                              events: matchedHistoricalEventsForMember,
-                              attendances: matchedEventAttendances.map((item) => item.attendance),
-                              posts: matchedPostsForMember,
-                              stories,
-                              memberDocuments: docsForIdentifiedMember,
-                              kinshipAssertions: recordedKinshipsForIdentified,
-                            }
-                          )
+                            events: matchedHistoricalEventsForMember,
+                            attendances: matchedEventAttendances.map((item) => item.attendance),
+                            posts: matchedPostsForMember,
+                            stories,
+                            memberDocuments: docsForIdentifiedMember,
+                            kinshipAssertions: recordedKinshipsForIdentified,
+                          })
                         : onRequestFileAccess()
                     }
                     className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold ${
@@ -2710,97 +2863,81 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   )}
 
                   {/* Inline Kinship Tagging Form with Smart Member Suggestions */}
-                  <div className="pt-3 border-t border-slate-100 space-y-2 text-xs">
-                    <p className="font-bold text-[#0A2E6E]">Identificar & Gravar Parentesco</p>
-                    {kinError && <p className="text-red-600 text-[11px]">{kinError}</p>}
-                    {kinSuccess && (
-                      <p className="text-emerald-700 text-[11px] font-semibold">{kinSuccess}</p>
-                    )}
-                    <div className="relative">
+                  {isCoreFamilyMember ? (
+                    <div className="pt-3 border-t border-slate-100 space-y-2 text-xs">
+                      <p className="font-bold text-[#0A2E6E]">Identificar & Gravar Parentesco</p>
+                      {kinError && <p className="text-red-600 text-[11px]">{kinError}</p>}
+                      {kinSuccess && (
+                        <p className="text-emerald-700 text-[11px] font-semibold">{kinSuccess}</p>
+                      )}
+                      <div>
+                        <SmartSuggestInput<PersonSuggestItem>
+                          value={kinSearchQuery}
+                          onChange={(val) => {
+                            setKinSearchQuery(val);
+                            setKinToMemberId('');
+                          }}
+                          options={allRegisteredPersonOptions.filter(
+                            (o) => Boolean(o.data?.member) && o.data?.member?.id !== identifiedMember.id
+                          )}
+                          onSelectOption={(opt) => {
+                            const mem = opt.data?.member;
+                            if (!mem) return;
+                            setKinToMemberId(mem.id);
+                            setKinSearchQuery(mem.fullName);
+                          }}
+                          headerLabel="Membros já registados (selecione)"
+                          placeholder="Escreva o início do nome do familiar..."
+                          inputClassName="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
+                        />
+                        {kinToMemberId && (
+                          <span className="text-[10px] font-bold text-emerald-700 mt-0.5 block">
+                            Selecionado: {membersById.get(kinToMemberId)?.fullName} (
+                            {membersById.get(kinToMemberId)?.memberCode})
+                          </span>
+                        )}
+                      </div>
+                      <select
+                        value={kinPresetLabel}
+                        onChange={(e) => setKinPresetLabel(e.target.value)}
+                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
+                      >
+                        {KINSHIP_DEGREE_PRESETS.map((p) => (
+                          <option key={p.label} value={p.label}>
+                            É {p.label} de {identifiedMember.fullName}
+                          </option>
+                        ))}
+                      </select>
                       <input
                         type="text"
-                        value={kinSearchQuery}
-                        onFocus={() => setShowKinSuggestions(true)}
-                        onBlur={() => setTimeout(() => setShowKinSuggestions(false), 180)}
-                        onChange={(e) => {
-                          setKinSearchQuery(e.target.value);
-                          setKinToMemberId('');
-                          setShowKinSuggestions(true);
-                        }}
-                        placeholder="Escreva o início do nome do familiar..."
-                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
+                        value={kinCustomLabel}
+                        onChange={(e) => setKinCustomLabel(e.target.value)}
+                        maxLength={FIELD_LIMITS.relationLabel}
+                        placeholder="Ou escreva grau personalizado (opcional)..."
+                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs"
                       />
-                      {kinToMemberId && (
-                        <span className="text-[10px] font-bold text-emerald-700 mt-0.5 block">
-                          Selecionado: {membersById.get(kinToMemberId)?.fullName} (
-                          {membersById.get(kinToMemberId)?.memberCode})
-                        </span>
-                      )}
-                      {showKinSuggestions && (
-                        <div className="absolute left-0 right-0 top-full mt-1 z-20 bg-white border border-slate-200 rounded-lg shadow-lg max-h-44 overflow-y-auto divide-y divide-slate-100">
-                          {suggestMatchingMembers(kinSearchQuery, members, directory, [
-                            identifiedMember.id,
-                          ])
-                            .filter((s) => Boolean(s.memberId))
-                            .map((s) => (
-                              <button
-                                key={s.memberId}
-                                type="button"
-                                onMouseDown={() => {
-                                  if (!s.memberId) return;
-                                  setKinToMemberId(s.memberId);
-                                  setKinSearchQuery(s.fullName);
-                                  setShowKinSuggestions(false);
-                                }}
-                                className="w-full text-left px-2.5 py-1.5 hover:bg-blue-50 flex items-center justify-between gap-2"
-                              >
-                                <span className="font-semibold text-[#0A2E6E] truncate">
-                                  {s.fullName}
-                                </span>
-                                <span className="text-[10px] text-slate-500 shrink-0">
-                                  {s.memberCode} · Fam. {s.familyName}
-                                </span>
-                              </button>
-                            ))}
-                        </div>
-                      )}
+                      <input
+                        type="text"
+                        value={kinNotes}
+                        onChange={(e) => setKinNotes(e.target.value)}
+                        maxLength={FIELD_LIMITS.notes}
+                        placeholder="Nota sobre este vínculo (opcional)..."
+                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingKinship || !kinToMemberId}
+                        onClick={() => void handleSaveKinshipAssertion(identifiedMember)}
+                        className="w-full py-1.5 rounded-lg bg-[#155EEF] text-white font-bold hover:bg-[#0A2E6E] disabled:opacity-50"
+                      >
+                        {savingKinship ? 'A gravar...' : 'Gravar Parentesco no Histórico'}
+                      </button>
                     </div>
-                    <select
-                      value={kinPresetLabel}
-                      onChange={(e) => setKinPresetLabel(e.target.value)}
-                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
-                    >
-                      {KINSHIP_DEGREE_PRESETS.map((p) => (
-                        <option key={p.label} value={p.label}>
-                          É {p.label} de {identifiedMember.fullName}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      value={kinCustomLabel}
-                      onChange={(e) => setKinCustomLabel(e.target.value)}
-                      maxLength={FIELD_LIMITS.relationLabel}
-                      placeholder="Ou escreva grau personalizado (opcional)..."
-                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs"
-                    />
-                    <input
-                      type="text"
-                      value={kinNotes}
-                      onChange={(e) => setKinNotes(e.target.value)}
-                      maxLength={FIELD_LIMITS.notes}
-                      placeholder="Nota sobre este vínculo (opcional)..."
-                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs"
-                    />
-                    <button
-                      type="button"
-                      disabled={savingKinship || !kinToMemberId}
-                      onClick={() => void handleSaveKinshipAssertion(identifiedMember)}
-                      className="w-full py-1.5 rounded-lg bg-[#155EEF] text-white font-bold hover:bg-[#0A2E6E] disabled:opacity-50"
-                    >
-                      {savingKinship ? 'A gravar...' : 'Gravar Parentesco no Histórico'}
-                    </button>
-                  </div>
+                  ) : (
+                    <div className="pt-3 border-t border-slate-100 text-[11px] text-slate-500">
+                      Contas de Amigo ou Convidado apenas visualizam relações e publicações.
+                    </div>
+                  )}
                 </div>
 
                 {/* 2. Social Network Posts & Comments (@ Mentions & Related Tags) */}
@@ -3014,7 +3151,26 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       )}
 
       {/* ANTI-DUPLICATION REGISTRATION VIEW */}
-      {subView === 'register' && (
+      {subView === 'register' && !isCoreFamilyMember && (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl p-6 text-sm text-amber-950 space-y-3">
+          <div className="flex items-center gap-2 font-bold text-[#0A2E6E]">
+            <Lock className="w-4 h-4 text-[#F4B400]" />
+            <span>Acesso Restrito — Cadastro Não Permitido</span>
+          </div>
+          <p className="text-xs text-slate-700 leading-relaxed">
+            Apenas membros de linhagem da Família Ne Nkanga podem cadastrar novos familiares vivos ou em memória. Contas de Amigo e Convidado podem consultar publicações e reagir no espaço social.
+          </p>
+          <button
+            type="button"
+            onClick={() => setSubView('directory')}
+            className="px-4 py-2 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold"
+          >
+            Voltar ao Diretório
+          </button>
+        </div>
+      )}
+
+      {subView === 'register' && isCoreFamilyMember && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <form
             onSubmit={handleCreateMember}
@@ -3115,45 +3271,30 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               {/* Nome Completo with Live Name Suggestions */}
-              <div className="relative">
+              <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Nome Completo *
                 </label>
-                <input
-                  type="text"
+                <SmartSuggestInput<PersonSuggestItem>
                   value={fullName}
-                  onFocus={() => setShowNameSuggestions(true)}
-                  onBlur={() => setTimeout(() => setShowNameSuggestions(false), 180)}
-                  onChange={(e) => {
-                    setFullName(e.target.value);
+                  onChange={(val) => {
+                    setFullName(val);
                     setOverrideSimilar(false);
-                    setShowNameSuggestions(true);
                   }}
+                  options={allRegisteredPersonOptions}
+                  onSelectOption={(opt) => {
+                    if (opt.data?.member) {
+                      void openMemberDetail(opt.data.member);
+                    } else {
+                      setFullName(opt.value);
+                    }
+                  }}
+                  headerLabel="Já registados na família (clique para abrir ficha e evitar duplicidade)"
                   maxLength={FIELD_LIMITS.fullName}
                   placeholder="Ex: Manuel Kiala Ne Nkanga"
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#155EEF]/30"
+                  inputClassName="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#155EEF]/30"
                   required
                 />
-                {showNameSuggestions && liveNameSuggestions.length > 0 && (
-                  <div className="absolute left-0 right-0 top-full mt-1 z-20 bg-white border border-[#155EEF]/40 rounded-xl shadow-lg overflow-hidden">
-                    <div className="px-3 py-1.5 bg-[#FFF8E6] border-b border-[#F4B400]/30 text-[11px] font-bold text-[#0A2E6E]">
-                      Sugestões já registadas (evite duplicidade ou erros de escrita):
-                    </div>
-                    {liveNameSuggestions.map((s) => (
-                      <button
-                        key={s.id}
-                        type="button"
-                        onMouseDown={() => void openMemberDetail(s)}
-                        className="w-full text-left px-3 py-2 text-xs hover:bg-blue-50 flex items-center justify-between gap-2 border-b last:border-b-0 border-slate-100"
-                      >
-                        <span className="font-semibold text-slate-900">{s.fullName}</span>
-                        <span className="text-[11px] text-slate-500">
-                          {s.memberCode} · {s.birthDate} · Ver ficha
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
               </div>
 
               <div>
@@ -3396,13 +3537,14 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
                     Aldeia de Origem do Membro *
                   </label>
-                  <input
-                    type="text"
-                    list="members-village-suggestions"
+                  <SmartSuggestInput
                     value={originVillage}
-                    onChange={(e) => setOriginVillage(e.target.value)}
+                    onChange={setOriginVillage}
+                    options={villageSuggestOptions}
+                    headerLabel="Aldeias já cadastradas"
                     maxLength={FIELD_LIMITS.originVillage}
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    placeholder="Ex: Tanga"
+                    inputClassName="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                     required
                   />
                 </div>
@@ -3450,55 +3592,41 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div className="relative">
+                    <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1">
                         Nome do Pai (Sugestão automática)
                       </label>
-                      <input
-                        type="text"
+                      <SmartSuggestInput<PersonSuggestItem>
                         value={fatherNameInput}
-                        onFocus={() => setShowFatherSuggestions(true)}
-                        onBlur={() => setTimeout(() => setShowFatherSuggestions(false), 180)}
-                        onChange={(e) => {
-                          setFatherNameInput(e.target.value);
+                        onChange={(val) => {
+                          setFatherNameInput(val);
                           setFatherId('');
-                          setShowFatherSuggestions(true);
                         }}
+                        options={fatherPersonOptions}
+                        onSelectOption={(opt) => {
+                          const d = opt.data;
+                          if (d?.member) {
+                            setFatherId(d.member.id);
+                          } else {
+                            setFatherId('');
+                          }
+                          setFatherNameInput(opt.value);
+                          if (d?.originVillage) setFatherVillage(d.originVillage);
+                          if (d?.familyName) setFatherFamilyName(d.familyName);
+                          if (d?.country) setFatherCountry(d.country);
+                          if (d?.provinceOrCity) setFatherProvince(d.provinceOrCity);
+                          if (d?.municipality) setFatherMunicipality(d.municipality);
+                          if (d?.photoUrl) setFatherPhotoPreview(d.photoUrl);
+                        }}
+                        headerLabel="Pais / familiares já registados"
                         placeholder="Escreva para procurar ou registar..."
                         maxLength={FIELD_LIMITS.fullName}
-                        className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                        inputClassName="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                       />
                       {matchedFatherByName && (
                         <span className="text-[10px] font-bold text-emerald-700 mt-0.5 block">
                           Ligado automaticamente a {matchedFatherByName.fullName} ({matchedFatherByName.memberCode})
                         </span>
-                      )}
-                      {showFatherSuggestions && fatherSuggestions.length > 0 && (
-                        <div className="absolute left-0 right-0 top-full mt-1 z-20 bg-white border border-slate-200 rounded-lg shadow-lg max-h-44 overflow-y-auto">
-                          {fatherSuggestions.map((f) => (
-                            <button
-                              key={f.id}
-                              type="button"
-                              onMouseDown={() => {
-                                setFatherId(f.id);
-                                setFatherNameInput(f.fullName);
-                                setFatherVillage(f.originVillage || 'Tanga');
-                                if (f.familyName) setFatherFamilyName(f.familyName);
-                                if (f.country) setFatherCountry(f.country);
-                                if (f.provinceOrCity) setFatherProvince(f.provinceOrCity);
-                                if (f.municipality) setFatherMunicipality(f.municipality);
-                                if (f.photoUrl) setFatherPhotoPreview(f.photoUrl);
-                                setShowFatherSuggestions(false);
-                              }}
-                              className="w-full text-left px-3 py-2 text-xs hover:bg-blue-50 flex items-center justify-between border-b last:border-b-0 border-slate-100"
-                            >
-                              <span className="font-semibold text-slate-800">{f.fullName}</span>
-                              <span className="text-[11px] text-slate-500">
-                                {f.memberCode} · Aldeia {f.originVillage}
-                              </span>
-                            </button>
-                          ))}
-                        </div>
                       )}
                     </div>
                     <div>
@@ -3518,14 +3646,14 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       <label className="block text-xs font-semibold text-slate-700 mb-1">
                         Aldeia do Pai
                       </label>
-                      <input
-                        type="text"
-                        list="members-village-suggestions"
+                      <SmartSuggestInput
                         value={fatherVillage}
-                        onChange={(e) => setFatherVillage(e.target.value)}
+                        onChange={setFatherVillage}
+                        options={villageSuggestOptions}
+                        headerLabel="Aldeias já cadastradas"
                         placeholder="Ex: Tanga"
                         maxLength={FIELD_LIMITS.originVillage}
-                        className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                        inputClassName="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                       />
                     </div>
                   </div>
@@ -3588,55 +3716,41 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div className="relative">
+                    <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1">
                         Nome da Mãe (Sugestão automática)
                       </label>
-                      <input
-                        type="text"
+                      <SmartSuggestInput<PersonSuggestItem>
                         value={motherNameInput}
-                        onFocus={() => setShowMotherSuggestions(true)}
-                        onBlur={() => setTimeout(() => setShowMotherSuggestions(false), 180)}
-                        onChange={(e) => {
-                          setMotherNameInput(e.target.value);
+                        onChange={(val) => {
+                          setMotherNameInput(val);
                           setMotherId('');
-                          setShowMotherSuggestions(true);
                         }}
+                        options={motherPersonOptions}
+                        onSelectOption={(opt) => {
+                          const d = opt.data;
+                          if (d?.member) {
+                            setMotherId(d.member.id);
+                          } else {
+                            setMotherId('');
+                          }
+                          setMotherNameInput(opt.value);
+                          if (d?.originVillage) setMotherVillage(d.originVillage);
+                          if (d?.familyName) setMotherFamilyName(d.familyName);
+                          if (d?.country) setMotherCountry(d.country);
+                          if (d?.provinceOrCity) setMotherProvince(d.provinceOrCity);
+                          if (d?.municipality) setMotherMunicipality(d.municipality);
+                          if (d?.photoUrl) setMotherPhotoPreview(d.photoUrl);
+                        }}
+                        headerLabel="Mães / familiares já registadas"
                         placeholder="Escreva para procurar ou registar..."
                         maxLength={FIELD_LIMITS.fullName}
-                        className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                        inputClassName="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                       />
                       {matchedMotherByName && (
                         <span className="text-[10px] font-bold text-emerald-700 mt-0.5 block">
                           Ligada automaticamente a {matchedMotherByName.fullName} ({matchedMotherByName.memberCode})
                         </span>
-                      )}
-                      {showMotherSuggestions && motherSuggestions.length > 0 && (
-                        <div className="absolute left-0 right-0 top-full mt-1 z-20 bg-white border border-slate-200 rounded-lg shadow-lg max-h-44 overflow-y-auto">
-                          {motherSuggestions.map((m) => (
-                            <button
-                              key={m.id}
-                              type="button"
-                              onMouseDown={() => {
-                                setMotherId(m.id);
-                                setMotherNameInput(m.fullName);
-                                setMotherVillage(m.originVillage || 'Tanga');
-                                if (m.familyName) setMotherFamilyName(m.familyName);
-                                if (m.country) setMotherCountry(m.country);
-                                if (m.provinceOrCity) setMotherProvince(m.provinceOrCity);
-                                if (m.municipality) setMotherMunicipality(m.municipality);
-                                if (m.photoUrl) setMotherPhotoPreview(m.photoUrl);
-                                setShowMotherSuggestions(false);
-                              }}
-                              className="w-full text-left px-3 py-2 text-xs hover:bg-blue-50 flex items-center justify-between border-b last:border-b-0 border-slate-100"
-                            >
-                              <span className="font-semibold text-slate-800">{m.fullName}</span>
-                              <span className="text-[11px] text-slate-500">
-                                {m.memberCode} · Aldeia {m.originVillage}
-                              </span>
-                            </button>
-                          ))}
-                        </div>
                       )}
                     </div>
                     <div>
@@ -3656,14 +3770,14 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       <label className="block text-xs font-semibold text-slate-700 mb-1">
                         Aldeia da Mãe
                       </label>
-                      <input
-                        type="text"
-                        list="members-village-suggestions"
+                      <SmartSuggestInput
                         value={motherVillage}
-                        onChange={(e) => setMotherVillage(e.target.value)}
+                        onChange={setMotherVillage}
+                        options={villageSuggestOptions}
+                        headerLabel="Aldeias já cadastradas"
                         placeholder="Ex: Tanga"
                         maxLength={FIELD_LIMITS.originVillage}
-                        className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                        inputClassName="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                       />
                     </div>
                   </div>
@@ -3684,24 +3798,38 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                 </div>
 
                 {/* Smart Searchable Multi-Spouse Picker */}
-                <div className="sm:col-span-2 relative space-y-2">
+                <div className="sm:col-span-2 space-y-2">
                   <label className="block text-xs font-semibold text-slate-700">
                     Cônjuge(s) / Uniões Conjugais (Opcional — aceita múltiplos cônjuges)
                   </label>
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={spouseNameInput}
-                      onFocus={() => setShowSpouseSuggestions(true)}
-                      onBlur={() => setTimeout(() => setShowSpouseSuggestions(false), 180)}
-                      onChange={(e) => {
-                        setSpouseNameInput(e.target.value);
-                        setShowSpouseSuggestions(true);
-                      }}
-                      placeholder="Escreva o nome do cônjuge (registado ou externo)..."
-                      maxLength={FIELD_LIMITS.fullName}
-                      className="flex-1 px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                    />
+                  <div className="flex gap-2 items-start">
+                    <div className="flex-1">
+                      <SmartSuggestInput<PersonSuggestItem>
+                        value={spouseNameInput}
+                        onChange={setSpouseNameInput}
+                        options={allRegisteredPersonOptions.filter(
+                          (o) => !o.data?.member || !spouseIds.includes(o.data.member.id)
+                        )}
+                        onSelectOption={(opt) => {
+                          if (opt.data?.member) {
+                            const mem = opt.data.member;
+                            setSpouseIds((prev) =>
+                              prev.length < 10 && !prev.includes(mem.id) ? [...prev, mem.id] : prev
+                            );
+                          } else {
+                            const clean = sanitizeField(opt.value, 140);
+                            if (clean && !spouseNames.includes(clean)) {
+                              setSpouseNames((prev) => (prev.length < 10 ? [...prev, clean] : prev));
+                            }
+                          }
+                          setSpouseNameInput('');
+                        }}
+                        headerLabel="Pessoas registadas para unir como cônjuge"
+                        placeholder="Escreva o nome do cônjuge (registado ou externo)..."
+                        maxLength={FIELD_LIMITS.fullName}
+                        inputClassName="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                      />
+                    </div>
                     {spouseNameInput.trim().length >= 2 && (
                       <button
                         type="button"
@@ -3761,32 +3889,6 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                           </button>
                         </span>
                       ))}
-                    </div>
-                  )}
-
-                  {showSpouseSuggestions && spouseSuggestions.length > 0 && (
-                    <div className="absolute left-0 right-0 top-full mt-1 z-20 bg-white border border-slate-200 rounded-lg shadow-lg max-h-44 overflow-y-auto">
-                      {spouseSuggestions
-                        .filter((s) => !spouseIds.includes(s.id))
-                        .map((s) => (
-                          <button
-                            key={s.id}
-                            type="button"
-                            onMouseDown={() => {
-                              setSpouseIds((prev) =>
-                                prev.length < 10 && !prev.includes(s.id) ? [...prev, s.id] : prev
-                              );
-                              setSpouseNameInput('');
-                              setShowSpouseSuggestions(false);
-                            }}
-                            className="w-full text-left px-3 py-2 text-xs hover:bg-blue-50 flex items-center justify-between border-b last:border-b-0 border-slate-100"
-                          >
-                            <span className="font-semibold text-slate-800">{s.fullName}</span>
-                            <span className="text-[11px] text-slate-500">
-                              {s.memberCode} · Fam. {s.familyName || settings.familyName}
-                            </span>
-                          </button>
-                        ))}
                     </div>
                   )}
                 </div>
@@ -4500,16 +4602,18 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                             {children.length} {children.length === 1 ? 'filho(a)' : 'filhos'}
                           </span>
                           <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                prefillChildRegistration(m);
-                              }}
-                              className="font-semibold text-[#155EEF] hover:underline"
-                            >
-                              + Filho(a)
-                            </button>
+                            {isCoreFamilyMember && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  prefillChildRegistration(m);
+                                }}
+                                className="font-semibold text-[#155EEF] hover:underline"
+                              >
+                                + Filho(a)
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={(e) => {
@@ -4709,13 +4813,30 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                         </label>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                        <input
-                          type="text"
+                        <SmartSuggestInput<PersonSuggestItem>
                           value={editFatherName}
-                          onChange={(e) => setEditFatherName(e.target.value)}
+                          onChange={(val) => {
+                            setEditFatherName(val);
+                            setEditFatherId('');
+                          }}
+                          options={fatherPersonOptions.filter(
+                            (o) => !o.data?.member || o.data.member.id !== selectedMember.id
+                          )}
+                          onSelectOption={(opt) => {
+                            const d = opt.data;
+                            setEditFatherId(d?.member?.id || '');
+                            setEditFatherName(opt.value);
+                            if (d?.familyName) setEditFatherFamilyName(d.familyName);
+                            if (d?.originVillage) setEditFatherVillage(d.originVillage);
+                            if (d?.country) setEditFatherCountry(d.country);
+                            if (d?.provinceOrCity) setEditFatherProvince(d.provinceOrCity);
+                            if (d?.municipality) setEditFatherMunicipality(d.municipality);
+                            if (d?.photoUrl) setEditFatherPhotoPreview(d.photoUrl);
+                          }}
+                          headerLabel="Pais / familiares já registados"
                           placeholder="Nome do pai"
                           maxLength={FIELD_LIMITS.fullName}
-                          className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg"
+                          inputClassName="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg"
                         />
                         <FamilyNameAutocomplete
                           value={editFatherFamilyName}
@@ -4725,14 +4846,14 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                           maxLength={FIELD_LIMITS.familyName}
                           className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg"
                         />
-                        <input
-                          type="text"
-                          list="members-village-suggestions"
+                        <SmartSuggestInput
                           value={editFatherVillage}
-                          onChange={(e) => setEditFatherVillage(e.target.value)}
+                          onChange={setEditFatherVillage}
+                          options={villageSuggestOptions}
+                          headerLabel="Aldeias já cadastradas"
                           placeholder="Aldeia do pai"
                           maxLength={FIELD_LIMITS.originVillage}
-                          className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg"
+                          inputClassName="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg"
                         />
                       </div>
                       <LocationCascadeSelect
@@ -4787,13 +4908,30 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                         </label>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                        <input
-                          type="text"
+                        <SmartSuggestInput<PersonSuggestItem>
                           value={editMotherName}
-                          onChange={(e) => setEditMotherName(e.target.value)}
+                          onChange={(val) => {
+                            setEditMotherName(val);
+                            setEditMotherId('');
+                          }}
+                          options={motherPersonOptions.filter(
+                            (o) => !o.data?.member || o.data.member.id !== selectedMember.id
+                          )}
+                          onSelectOption={(opt) => {
+                            const d = opt.data;
+                            setEditMotherId(d?.member?.id || '');
+                            setEditMotherName(opt.value);
+                            if (d?.familyName) setEditMotherFamilyName(d.familyName);
+                            if (d?.originVillage) setEditMotherVillage(d.originVillage);
+                            if (d?.country) setEditMotherCountry(d.country);
+                            if (d?.provinceOrCity) setEditMotherProvince(d.provinceOrCity);
+                            if (d?.municipality) setEditMotherMunicipality(d.municipality);
+                            if (d?.photoUrl) setEditMotherPhotoPreview(d.photoUrl);
+                          }}
+                          headerLabel="Mães / familiares já registadas"
                           placeholder="Nome da mãe"
                           maxLength={FIELD_LIMITS.fullName}
-                          className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg"
+                          inputClassName="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg"
                         />
                         <FamilyNameAutocomplete
                           value={editMotherFamilyName}
@@ -4803,14 +4941,14 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                           maxLength={FIELD_LIMITS.familyName}
                           className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg"
                         />
-                        <input
-                          type="text"
-                          list="members-village-suggestions"
+                        <SmartSuggestInput
                           value={editMotherVillage}
-                          onChange={(e) => setEditMotherVillage(e.target.value)}
+                          onChange={setEditMotherVillage}
+                          options={villageSuggestOptions}
+                          headerLabel="Aldeias já cadastradas"
                           placeholder="Aldeia da mãe"
                           maxLength={FIELD_LIMITS.originVillage}
-                          className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg"
+                          inputClassName="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg"
                         />
                       </div>
                       <LocationCascadeSelect
@@ -4944,14 +5082,40 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       <label className="block font-bold text-[#0A2E6E]">
                         Cônjuge(s) Associados
                       </label>
-                      <div className="flex gap-1.5">
-                        <input
-                          type="text"
-                          value={editSpouseSearch}
-                          onChange={(e) => setEditSpouseSearch(e.target.value)}
-                          placeholder="Pesquisar ou escrever nome de cônjuge..."
-                          className="flex-1 px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs"
-                        />
+                      <div className="flex gap-1.5 items-start">
+                        <div className="flex-1">
+                          <SmartSuggestInput<PersonSuggestItem>
+                            value={editSpouseSearch}
+                            onChange={setEditSpouseSearch}
+                            options={allRegisteredPersonOptions.filter(
+                              (o) =>
+                                !o.data?.member ||
+                                (o.data.member.id !== selectedMember.id &&
+                                  !editSpouseIds.includes(o.data.member.id))
+                            )}
+                            onSelectOption={(opt) => {
+                              if (opt.data?.member) {
+                                const mem = opt.data.member;
+                                setEditSpouseIds((prev) =>
+                                  prev.length < 10 && !prev.includes(mem.id)
+                                    ? [...prev, mem.id]
+                                    : prev
+                                );
+                              } else {
+                                const clean = sanitizeField(opt.value, 140);
+                                if (clean && !editSpouseNames.includes(clean)) {
+                                  setEditSpouseNames((prev) =>
+                                    prev.length < 10 ? [...prev, clean] : prev
+                                  );
+                                }
+                              }
+                              setEditSpouseSearch('');
+                            }}
+                            headerLabel="Pessoas registadas para associar"
+                            placeholder="Pesquisar ou escrever nome de cônjuge..."
+                            inputClassName="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs"
+                          />
+                        </div>
                         {editSpouseSearch.trim().length >= 2 && (
                           <button
                             type="button"
@@ -4970,34 +5134,6 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                           </button>
                         )}
                       </div>
-                      {editSpouseSearch.trim().length > 0 && (
-                        <div className="bg-white border border-slate-200 rounded-lg max-h-28 overflow-y-auto divide-y divide-slate-100">
-                          {members
-                            .filter(
-                              (m) =>
-                                m.id !== selectedMember.id &&
-                                !editSpouseIds.includes(m.id) &&
-                                m.normalizedName.includes(normalizeText(editSpouseSearch))
-                            )
-                            .slice(0, 5)
-                            .map((m) => (
-                              <button
-                                key={m.id}
-                                type="button"
-                                onClick={() => {
-                                  setEditSpouseIds((prev) =>
-                                    prev.length < 10 ? [...prev, m.id] : prev
-                                  );
-                                  setEditSpouseSearch('');
-                                }}
-                                className="w-full text-left px-2.5 py-1.5 text-[11px] hover:bg-blue-50 flex justify-between"
-                              >
-                                <span className="font-semibold text-[#0A2E6E]">{m.fullName}</span>
-                                <span className="text-slate-500">{m.memberCode}</span>
-                              </button>
-                            ))}
-                        </div>
-                      )}
                       {(editSpouseIds.length > 0 || editSpouseNames.length > 0) && (
                         <div className="flex flex-wrap gap-1.5">
                           {editSpouseIds.map((sid) => {
@@ -5563,19 +5699,18 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   type="button"
                   onClick={() =>
                     canDownloadProtectedFiles || isOwnMemberRecord(selectedMember)
-                      ? void generateMemberLineagePDF(
-                          selectedMember,
-                          members,
-                          selectedContact,
+                      ? setPdfPreviewPayload({
+                          kind: 'member',
+                          member: selectedMember,
+                          allMembers: members,
+                          contact: selectedContact,
                           settings,
-                          {
-                            events,
-                            posts,
-                            stories,
-                            memberDocuments,
-                            kinshipAssertions,
-                          }
-                        )
+                          events,
+                          posts,
+                          stories,
+                          memberDocuments,
+                          kinshipAssertions,
+                        })
                       : onRequestFileAccess()
                   }
                   className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold ${
@@ -5597,15 +5732,17 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       : 'Solicitar Liberação PDF'}
                   </span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => prefillChildRegistration(selectedMember)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>+ Filho(a)</span>
-                </button>
-                {selectedMember.vitalStatus === 'alive' && (
+                {isCoreFamilyMember && (
+                  <button
+                    type="button"
+                    onClick={() => prefillChildRegistration(selectedMember)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>+ Filho(a)</span>
+                  </button>
+                )}
+                {isCoreFamilyMember && selectedMember.vitalStatus === 'alive' && (
                   <button
                     type="button"
                     onClick={() => {
@@ -5755,6 +5892,15 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
           </div>
         </div>
       )}
+      <DocumentPreviewModal
+        payload={pdfPreviewPayload}
+        actor={{
+          uid: currentUid,
+          displayName: currentUser?.displayName || 'Membro',
+          role: userRole,
+        }}
+        onClose={() => setPdfPreviewPayload(null)}
+      />
     </div>
   );
 };

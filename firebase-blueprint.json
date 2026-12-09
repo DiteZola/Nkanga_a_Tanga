@@ -199,6 +199,7 @@
         "authorRole": { "type": "string", "enum": ["super_admin", "elder", "treasurer", "secretary", "member"] },
         "authorLocation": { "type": "string", "maxLength": 100 },
         "title": { "type": "string", "maxLength": 160 },
+        "referenceDate": { "type": "string", "maxLength": 20 },
         "content": { "type": "string", "minLength": 1, "maxLength": 2000 },
         "imageUrl": { "type": "string", "maxLength": 400 },
         "imageUrls": { "type": "array" },
@@ -215,10 +216,40 @@
         "approvedForHome": { "type": "boolean" },
         "approvedForOfficialDoc": { "type": "boolean" },
         "approvedBy": { "type": "string", "maxLength": 128 },
+        "moderationStatus": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["familyId", "authorUid", "authorName", "authorRole", "content", "reactionsCount", "commentsCount", "approvedForHome", "approvedForOfficialDoc", "createdAt", "updatedAt"]
+    },
+    "PendingPost": {
+      "title": "PendingPost",
+      "description": "Publication submitted by an Amigo or Convidado profile awaiting Elder or General Admin approval.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "authorUid": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "authorRole": { "type": "string", "enum": ["super_admin", "elder", "treasurer", "secretary", "member"] },
+        "authorLocation": { "type": "string", "maxLength": 100 },
+        "title": { "type": "string", "maxLength": 160 },
+        "referenceDate": { "type": "string", "maxLength": 20 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "imageUrl": { "type": "string", "maxLength": 400 },
+        "imageUrls": { "type": "array" },
+        "photoCaptions": { "type": "array" },
+        "imageSizeBytes": { "type": "integer" },
+        "mentionedNames": { "type": "array" },
+        "mentionedMemberIds": { "type": "array" },
+        "mentionedUids": { "type": "array" },
+        "relatedToSelf": { "type": "boolean" },
+        "relatedMemberIds": { "type": "array" },
+        "relatedMemberNames": { "type": "array" },
+        "moderationStatus": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "authorUid", "authorName", "authorRole", "content", "moderationStatus", "createdAt", "updatedAt"]
     },
     "PostComment": {
       "title": "PostComment",
@@ -781,6 +812,10 @@
     "/posts/{postId}": {
       "schema": { "$ref": "#/entities/SocialPost" },
       "description": "Internal family social network posts."
+    },
+    "/pendingPosts/{postId}": {
+      "schema": { "$ref": "#/entities/PendingPost" },
+      "description": "Posts submitted by Amigo or Convidado profiles awaiting Admin or Elder approval."
     },
     "/posts/{postId}/comments/{commentId}": {
       "schema": { "$ref": "#/entities/PostComment" },

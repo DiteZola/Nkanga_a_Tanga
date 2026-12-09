@@ -34,9 +34,15 @@ import {
 } from 'lucide-react';
 import { defaultEmblemImg, defaultTangaVistaImg } from '../lib/defaultAssets';
 import { auth, googleProvider } from '../lib/firebase';
-import { readCachedFamilyNames } from '../lib/familyIntelligence';
+import {
+  CachedPersonEntry,
+  readCachedFamilyNames,
+  readCachedPersonEntries,
+  readCachedVillages,
+} from '../lib/familyIntelligence';
 import {
   classifyFromRegistrationLink,
+  getLineageShortLabel,
   inferLineageFromAncestry,
   OriginLinkInput,
 } from '../lib/lineage';
@@ -61,8 +67,8 @@ import {
   UserAccount,
 } from '../types/family';
 import { FamilyImage } from './FamilyImage';
-import { FamilyNameAutocomplete } from './FamilyNameAutocomplete';
 import { LocationCascadeSelect } from './LocationCascadeSelect';
+import { SmartSuggestInput, SmartSuggestOption } from './SmartSuggestInput';
 
 export interface PendingRegistrationPayload {
   username?: string;
@@ -342,6 +348,48 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       a.localeCompare(b)
     );
   }, []);
+
+  const familyNameOptions = useMemo<SmartSuggestOption[]>(
+    () =>
+      familyNameSuggestions.map((fn) => ({
+        value: fn,
+        subtitle: fn.toLowerCase().includes('nkanga')
+          ? 'Família principal'
+          : 'Família registada',
+      })),
+    [familyNameSuggestions]
+  );
+
+  const villageOptions = useMemo<SmartSuggestOption[]>(() => {
+    const cached = readCachedVillages();
+    const list = Array.from(
+      new Set(['Tanga', 'Mbanza Kongo', 'Soyo', 'Nzeto', 'Luanda', 'Nóqui', ...cached])
+    ).sort((a, b) => a.localeCompare(b));
+    return list.map((v) => ({
+      value: v,
+      subtitle: v.toLowerCase() === 'tanga' ? 'Aldeia de origem Ne Nkanga' : 'Aldeia / Localidade registada',
+    }));
+  }, []);
+
+  const personOptions = useMemo<SmartSuggestOption<CachedPersonEntry>[]>(() => {
+    const cached = readCachedPersonEntries();
+    return cached.map((p) => ({
+      value: p.fullName,
+      subtitle: `${p.familyName} · Aldeia ${p.originVillage}`,
+      badge: getLineageShortLabel(p.lineageType),
+      data: p,
+    }));
+  }, []);
+
+  const fatherPersonOptions = useMemo<SmartSuggestOption<CachedPersonEntry>[]>(
+    () => personOptions.filter((opt) => !opt.data || opt.data.gender === 'M'),
+    [personOptions]
+  );
+
+  const motherPersonOptions = useMemo<SmartSuggestOption<CachedPersonEntry>[]>(
+    () => personOptions.filter((opt) => !opt.data || opt.data.gender === 'F'),
+    [personOptions]
+  );
 
   const recognizedClassification = useMemo(() => {
     const base = classifyFromRegistrationLink(originLink);
@@ -986,28 +1034,34 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         <label className="block text-xs font-semibold text-slate-700 mb-1">
                           Nome Completo *
                         </label>
-                        <div className="relative">
-                          <Users className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                          <input
-                            type="text"
-                            placeholder="Ex: Ngonga Manuel"
-                            value={fullName}
-                            onChange={(e) => {
-                              const nextName = e.target.value;
-                              setFullName(nextName);
-                              if (!usernameTouched) {
-                                setUsername(
-                                  nextName.trim().length >= 3
-                                    ? suggestUsernameFromName(nextName)
-                                    : ''
-                                );
-                              }
-                            }}
-                            maxLength={120}
-                            className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg"
-                            required
-                          />
-                        </div>
+                        <SmartSuggestInput<CachedPersonEntry>
+                          icon={<Users className="w-4 h-4" />}
+                          value={fullName}
+                          options={personOptions}
+                          onChange={(nextName) => {
+                            setFullName(nextName);
+                            if (!usernameTouched) {
+                              setUsername(
+                                nextName.trim().length >= 3
+                                  ? suggestUsernameFromName(nextName)
+                                  : ''
+                              );
+                            }
+                          }}
+                          onSelectOption={(opt) => {
+                            if (opt.data) {
+                              if (opt.data.familyName) setFamilyName(opt.data.familyName);
+                              if (opt.data.originVillage) setVillage(opt.data.originVillage);
+                              if (opt.data.fatherName && !fatherName) setFatherName(opt.data.fatherName);
+                              if (opt.data.motherName && !motherName) setMotherName(opt.data.motherName);
+                              setGender(opt.data.gender);
+                            }
+                          }}
+                          placeholder="Ex: Ngonga Manuel"
+                          maxLength={120}
+                          className="w-full py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                          required
+                        />
                       </div>
 
                       <div>
@@ -1036,22 +1090,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         </p>
                       </div>
 
-                      <datalist id="auth-village-suggestions">
-                        <option value="Tanga" />
-                        <option value="Mbanza Kongo" />
-                        <option value="Soyo" />
-                        <option value="Nzeto" />
-                        <option value="Luanda" />
-                      </datalist>
-
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1">
                           Nome da Sua Família *
                         </label>
-                        <FamilyNameAutocomplete
+                        <SmartSuggestInput
                           value={familyName}
                           onChange={setFamilyName}
-                          suggestions={familyNameSuggestions}
+                          options={familyNameOptions}
                           placeholder="Ex: Ne Nkanga"
                           maxLength={80}
                           className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
@@ -1063,19 +1109,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         <label className="block text-xs font-semibold text-slate-700 mb-1">
                           Aldeia de Origem *
                         </label>
-                        <div className="relative">
-                          <Home className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                          <input
-                            type="text"
-                            list="auth-village-suggestions"
-                            value={village}
-                            onChange={(e) => setVillage(e.target.value)}
-                            placeholder="Ex: Tanga"
-                            maxLength={80}
-                            className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg"
-                            required
-                          />
-                        </div>
+                        <SmartSuggestInput
+                          icon={<Home className="w-4 h-4" />}
+                          value={village}
+                          onChange={setVillage}
+                          options={villageOptions}
+                          placeholder="Ex: Tanga"
+                          maxLength={80}
+                          className="w-full py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                          required
+                        />
                       </div>
 
                       <div className="sm:col-span-2 p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
@@ -1103,27 +1146,34 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                             />
                           )}
                           <div className="flex-1 grid grid-cols-1 sm:grid-cols-3 gap-2">
-                            <input
-                              type="text"
+                            <SmartSuggestInput<CachedPersonEntry>
                               value={fatherName}
-                              onChange={(e) => setFatherName(e.target.value)}
+                              onChange={setFatherName}
+                              options={fatherPersonOptions}
+                              onSelectOption={(opt) => {
+                                if (opt.data) {
+                                  if (opt.data.familyName) setFatherFamilyName(opt.data.familyName);
+                                  if (opt.data.originVillage) setFatherVillage(opt.data.originVillage);
+                                  if (opt.data.country) setFatherCountry(opt.data.country);
+                                  if (opt.data.provinceOrCity) setFatherProvince(opt.data.provinceOrCity);
+                                }
+                              }}
                               placeholder="Nome completo do pai"
                               maxLength={140}
                               className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
                             />
-                            <FamilyNameAutocomplete
+                            <SmartSuggestInput
                               value={fatherFamilyName}
                               onChange={setFatherFamilyName}
-                              suggestions={familyNameSuggestions}
+                              options={familyNameOptions}
                               placeholder="Família do pai"
                               maxLength={80}
                               className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
                             />
-                            <input
-                              type="text"
-                              list="auth-village-suggestions"
+                            <SmartSuggestInput
                               value={fatherVillage}
-                              onChange={(e) => setFatherVillage(e.target.value)}
+                              onChange={setFatherVillage}
+                              options={villageOptions}
                               placeholder="Aldeia do pai"
                               maxLength={80}
                               className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
@@ -1171,27 +1221,34 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                             />
                           )}
                           <div className="flex-1 grid grid-cols-1 sm:grid-cols-3 gap-2">
-                            <input
-                              type="text"
+                            <SmartSuggestInput<CachedPersonEntry>
                               value={motherName}
-                              onChange={(e) => setMotherName(e.target.value)}
+                              onChange={setMotherName}
+                              options={motherPersonOptions}
+                              onSelectOption={(opt) => {
+                                if (opt.data) {
+                                  if (opt.data.familyName) setMotherFamilyName(opt.data.familyName);
+                                  if (opt.data.originVillage) setMotherVillage(opt.data.originVillage);
+                                  if (opt.data.country) setMotherCountry(opt.data.country);
+                                  if (opt.data.provinceOrCity) setMotherProvince(opt.data.provinceOrCity);
+                                }
+                              }}
                               placeholder="Nome completo da mãe"
                               maxLength={140}
                               className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
                             />
-                            <FamilyNameAutocomplete
+                            <SmartSuggestInput
                               value={motherFamilyName}
                               onChange={setMotherFamilyName}
-                              suggestions={familyNameSuggestions}
+                              options={familyNameOptions}
                               placeholder="Família da mãe"
                               maxLength={80}
                               className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
                             />
-                            <input
-                              type="text"
-                              list="auth-village-suggestions"
+                            <SmartSuggestInput
                               value={motherVillage}
-                              onChange={(e) => setMotherVillage(e.target.value)}
+                              onChange={setMotherVillage}
+                              options={villageOptions}
                               placeholder="Aldeia da mãe"
                               maxLength={80}
                               className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"

@@ -26,16 +26,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import { normalizeText, sanitizeField } from '../lib/antiDuplication';
+import { recordAuditLog } from '../lib/auditLogger';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { openOrDownloadFamilyMedia } from '../lib/mediaResolver';
 import { cloneFileToMemory, uploadFamilyDocument } from '../lib/mediaUpload';
-import {
-  generateHistoryEventsPDF,
-  generateMemberLineagePDF,
-  generateMembersPDF,
-  generateOfficialElderDossierPDF,
-  generateTreasuryPDF,
-} from '../lib/pdfGenerator';
+import { PdfPreviewSourcePayload } from '../lib/pdfPreviewTypes';
+import { DocumentPreviewModal } from './DocumentPreviewModal';
 import { MentionTextarea } from './MentionTextarea';
 import {
   Contribution,
@@ -136,6 +132,8 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
   const [reqDetails, setReqDetails] = useState('');
   const [submittingReq, setSubmittingReq] = useState(false);
   const [reqFeedback, setReqFeedback] = useState<string | null>(null);
+  const [pdfPreviewPayload, setPdfPreviewPayload] =
+    useState<PdfPreviewSourcePayload | null>(null);
 
   const isElderOrAdmin =
     currentUser.role === 'super_admin' || currentUser.role === 'elder';
@@ -240,7 +238,7 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
     if (!canManageDocs || !title.trim() || !summary.trim()) return;
     setSaving(true);
     try {
-      await addDoc(collection(db, 'documents'), {
+      const docRef = await addDoc(collection(db, 'documents'), {
         familyId: FAMILY_ID,
         title: sanitizeField(title, 160),
         category,
@@ -252,6 +250,12 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
         createdBy: currentUser.uid,
         createdAt: serverTimestamp(),
       });
+      void recordAuditLog(
+        { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+        'CRIAR_DOCUMENTO_OFICIAL',
+        `Ata/Documento registado: "${sanitizeField(title, 120)}" (${category})`,
+        docRef.id
+      );
       setShowForm(false);
       setTitle('');
       setReferenceCode('');
@@ -266,9 +270,16 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
   const handleToggleElderApproval = async (d: FamilyDocument) => {
     if (!isElderOrAdmin) return;
     try {
+      const next = !d.approvedByElders;
       await updateDoc(doc(db, 'documents', d.id), {
-        approvedByElders: !d.approvedByElders,
+        approvedByElders: next,
       });
+      void recordAuditLog(
+        { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+        next ? 'APROVAR_DOCUMENTO' : 'DESAPROVAR_DOCUMENTO',
+        `Documento "${d.title}" ${next ? 'aprovado pelos Mais Velhos' : 'retirado de aprovação'}.`,
+        d.id
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `documents/${d.id}`);
     }
@@ -278,6 +289,12 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
     if (!canManageDocs) return;
     try {
       await deleteDoc(doc(db, 'documents', id));
+      void recordAuditLog(
+        { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+        'ELIMINAR_DOCUMENTO_OFICIAL',
+        `Documento oficial eliminado.`,
+        id
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `documents/${id}`);
     }
@@ -351,6 +368,12 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
         updatedAt: now,
       });
 
+      void recordAuditLog(
+        { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+        'CARREGAR_ANEXO_MEMBRO',
+        `Anexo carregado: "${cleanTitle}" (${mDocCategory}, âmbito: ${effectiveScope})`,
+        docId
+      );
       setMDocTitle('');
       setMDocSummary('');
       setMDocFile(null);
@@ -374,10 +397,17 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
   const handleToggleMemberDocOfficial = async (d: MemberUploadedDocument) => {
     if (!isElderOrAdmin) return;
     try {
+      const next = !d.approvedForOfficialDoc;
       await updateDoc(doc(db, 'memberDocuments', d.id), {
-        approvedForOfficialDoc: !d.approvedForOfficialDoc,
+        approvedForOfficialDoc: next,
         updatedAt: serverTimestamp(),
       });
+      void recordAuditLog(
+        { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+        next ? 'APROVAR_ANEXO_OFICIAL' : 'REMOVER_ANEXO_OFICIAL',
+        `Anexo "${d.title}" ${next ? 'aprovado para o Dossiê Oficial' : 'removido do Dossiê Oficial'}.`,
+        d.id
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `memberDocuments/${d.id}`);
     }
@@ -387,6 +417,12 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
     if (!isElderOrAdmin && d.uploadedByUid !== currentUser.uid) return;
     try {
       await deleteDoc(doc(db, 'memberDocuments', d.id));
+      void recordAuditLog(
+        { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+        'ELIMINAR_ANEXO_MEMBRO',
+        `Anexo "${d.title}" eliminado.`,
+        d.id
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `memberDocuments/${d.id}`);
     }
@@ -648,95 +684,16 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
 
   if (!isCoreFamilyMember) {
     return (
-      <div className="space-y-6">
-        <div className="bg-white border border-[#DCE6F5] rounded-2xl p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <Lock className="w-8 h-8 text-[#0A2E6E] shrink-0 mt-0.5" />
-            <div className="space-y-1">
-              <h2 className="text-lg font-bold text-[#0A2E6E]">
-                Os Meus Documentos Pessoais & Arquivo Restrito
-              </h2>
-              <p className="text-xs sm:text-sm text-slate-600 max-w-xl leading-relaxed">
-                Os ficheiros oficiais internos da família estão reservados aos membros da linhagem. Pode, no entanto, carregar e consultar os seus próprios documentos pessoais (imagens ou PDF até 15 MB).
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => setShowMemberDocForm(!showMemberDocForm)}
-            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] whitespace-nowrap shrink-0"
-          >
-            <Upload className="w-4 h-4" />
-            <span>Carregar Meu Documento</span>
-          </button>
+      <div className="bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center space-y-3 max-w-xl mx-auto">
+        <div className="w-12 h-12 rounded-full bg-[#DCEEFF] text-[#0A2E6E] flex items-center justify-center mx-auto">
+          <Lock className="w-6 h-6" />
         </div>
-
-        {mDocFeedback && (
-          <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 font-semibold">
-            {mDocFeedback}
-          </div>
-        )}
-        {mDocError && (
-          <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
-            {mDocError}
-          </div>
-        )}
-
-        {showMemberDocForm && renderMemberDocUploadPanel()}
-
-        <div className="bg-white border border-[#DCE6F5] rounded-2xl divide-y divide-slate-100">
-          <div className="px-5 py-3.5 bg-[#F2F6FC] rounded-t-2xl border-b border-[#DCE6F5]">
-            <h3 className="text-sm font-bold text-[#0A2E6E]">
-              Os Meus Documentos Carregados ({sortedMemberDocs.length})
-            </h3>
-          </div>
-          {sortedMemberDocs.map((d) => (
-            <div key={d.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                  <span className="font-semibold text-[#155EEF]">{d.category}</span>
-                  <span>·</span>
-                  <span className="font-mono tabular-nums">{d.docDate}</span>
-                  <span>·</span>
-                  <span>{d.fileType === 'pdf' ? 'PDF' : 'Imagem'}</span>
-                </div>
-                <p className="font-bold text-sm text-slate-900">{d.title}</p>
-                {d.summary && <p className="text-xs text-slate-600">{d.summary}</p>}
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => void handleOpenOrDownloadMemberDoc(d, 'open')}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DCE6F5] text-xs font-semibold text-[#0A2E6E] hover:bg-blue-50"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Abrir</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleOpenOrDownloadMemberDoc(d, 'download')}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E]"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Baixar</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleDeleteMemberDoc(d)}
-                  aria-label="Eliminar documento"
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-          ))}
-          {sortedMemberDocs.length === 0 && (
-            <div className="p-8 text-center text-xs text-slate-500">
-              Ainda não carregou nenhum documento pessoal.
-            </div>
-          )}
-        </div>
+        <h2 className="text-lg font-bold text-[#0A2E6E]">
+          Área de Documentos Restrita à Família
+        </h2>
+        <p className="text-sm text-slate-600 leading-relaxed">
+          O acesso aos documentos e dossiês familiares é exclusivo dos membros da linhagem Ne Nkanga. Contas de Amigo ou Convidado apenas podem ver e reagir às publicações da Rede Social ou submeter publicações para aprovação.
+        </p>
       </div>
     );
   }
@@ -757,7 +714,12 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
             <button
               type="button"
               onClick={() =>
-                void generateMemberLineagePDF(ownMemberRecord, members, null, settings, {
+                setPdfPreviewPayload({
+                  kind: 'member',
+                  member: ownMemberRecord,
+                  allMembers: members,
+                  contact: null,
+                  settings,
                   events,
                   posts,
                   stories,
@@ -1060,7 +1022,13 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
           type="button"
           onClick={() =>
             guardedDownload(() =>
-              generateOfficialElderDossierPDF(members, posts, events, documents, settings, {
+              setPdfPreviewPayload({
+                kind: 'dossier',
+                members,
+                posts,
+                events,
+                documents,
+                settings,
                 stories,
                 memberDocuments,
                 kinshipAssertions,
@@ -1098,7 +1066,12 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
               type="button"
               onClick={() =>
                 guardedDownload(() =>
-                  generateMembersPDF(members, 'Todos os Membros', settings)
+                  setPdfPreviewPayload({
+                    kind: 'members',
+                    members,
+                    filterLabel: 'Todos os Membros',
+                    settings,
+                  })
                 )
               }
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E]"
@@ -1114,11 +1087,12 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
               type="button"
               onClick={() =>
                 guardedDownload(() =>
-                  generateMembersPDF(
-                    members.filter((m) => m.residesInAngola),
-                    'Membros Residentes em Angola',
-                    settings
-                  )
+                  setPdfPreviewPayload({
+                    kind: 'members',
+                    members: members.filter((m) => m.residesInAngola),
+                    filterLabel: 'Membros Residentes em Angola',
+                    settings,
+                  })
                 )
               }
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
@@ -1129,11 +1103,12 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
               type="button"
               onClick={() =>
                 guardedDownload(() =>
-                  generateMembersPDF(
-                    members.filter((m) => !m.residesInAngola),
-                    'Membros na Diáspora',
-                    settings
-                  )
+                  setPdfPreviewPayload({
+                    kind: 'members',
+                    members: members.filter((m) => !m.residesInAngola),
+                    filterLabel: 'Membros na Diáspora',
+                    settings,
+                  })
                 )
               }
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
@@ -1157,7 +1132,14 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
               type="button"
               onClick={() =>
                 guardedDownload(() =>
-                  generateTreasuryPDF(contributions, expenses, enterprises, settings, loans)
+                  setPdfPreviewPayload({
+                    kind: 'treasury',
+                    contributions,
+                    expenses,
+                    enterprises,
+                    settings,
+                    loans,
+                  })
                 )
               }
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs font-extrabold hover:bg-[#E0A300]"
@@ -1186,7 +1168,11 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
               type="button"
               onClick={() =>
                 guardedDownload(() =>
-                  generateHistoryEventsPDF(events, documents, settings, {
+                  setPdfPreviewPayload({
+                    kind: 'history',
+                    events,
+                    documents,
+                    settings,
                     members,
                     posts,
                     stories,
@@ -1242,7 +1228,12 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
               onClick={() => {
                 if (!chosenMember) return;
                 const run = () =>
-                  generateMemberLineagePDF(chosenMember, members, null, settings, {
+                  setPdfPreviewPayload({
+                    kind: 'member',
+                    member: chosenMember,
+                    allMembers: members,
+                    contact: null,
+                    settings,
                     events,
                     posts,
                     stories,
@@ -1250,7 +1241,7 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
                     kinshipAssertions,
                   });
                 if (isOwnSelectedMember || canDownloadProtectedFiles) {
-                  void run();
+                  run();
                 } else {
                   guardedDownload(run);
                 }
@@ -1644,6 +1635,16 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
           )}
         </div>
       </div>
+
+      <DocumentPreviewModal
+        payload={pdfPreviewPayload}
+        actor={{
+          uid: currentUser.uid,
+          displayName: currentUser.displayName,
+          role: currentUser.role,
+        }}
+        onClose={() => setPdfPreviewPayload(null)}
+      />
     </div>
   );
 };

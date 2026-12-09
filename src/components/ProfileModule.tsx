@@ -35,7 +35,6 @@ import {
   Save,
   Send,
   ShieldCheck,
-  Sparkles,
   Trash2,
   User as UserIcon,
   UserPlus,
@@ -51,7 +50,6 @@ import {
   extractUniqueVillages,
   findExactMemberMatchByName,
   MemberSuggestion,
-  suggestMatchingMembers,
 } from '../lib/familyIntelligence';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { saveOfflineAuthCredential } from '../lib/offlineAuth';
@@ -75,7 +73,9 @@ import {
 } from '../lib/usernameIndex';
 import { FamilyImage } from './FamilyImage';
 import { FamilyNameAutocomplete } from './FamilyNameAutocomplete';
+import { SmartSuggestInput, SmartSuggestOption } from './SmartSuggestInput';
 import { LocationCascadeSelect } from './LocationCascadeSelect';
+import { recordAuditLog } from '../lib/auditLogger';
 import {
   CustomFieldType,
   CustomMemberField,
@@ -137,12 +137,21 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
     currentUser.role === 'super_admin' ||
     currentUser.role === 'elder' ||
     (currentUser.profileCategory !== 'amigo' &&
-      currentUser.profileCategory !== 'convidado');
+      currentUser.profileCategory !== 'convidado' &&
+      currentUser.lineageType !== 'amigo' &&
+      currentUser.lineageType !== 'convidado');
 
   const isPrivilegedManager =
-    currentUser.role === 'super_admin' ||
-    currentUser.role === 'elder' ||
-    currentUser.role === 'secretary';
+    isCoreFamily &&
+    (currentUser.role === 'super_admin' ||
+      currentUser.role === 'elder' ||
+      currentUser.role === 'secretary');
+
+  const auditActor = {
+    uid: currentUser.uid,
+    displayName: currentUser.displayName || 'Membro Familiar',
+    role: currentUser.role,
+  };
 
   const familySuggestions = useMemo(
     () => extractUniqueFamilyNames(members, directory, settings),
@@ -151,6 +160,92 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
   const villageSuggestions = useMemo(
     () => extractUniqueVillages(members, directory, settings),
     [members, directory, settings]
+  );
+  const villageSuggestOptions: SmartSuggestOption<string>[] = useMemo(
+    () =>
+      villageSuggestions.map((v) => ({
+        value: v,
+        label: v,
+        subtitle: 'Aldeia registada',
+        badge: normalizeText(v) === 'tanga' ? 'Origem' : undefined,
+      })),
+    [villageSuggestions]
+  );
+
+  type ProfilePersonSuggest = {
+    member?: FamilyMember;
+    directoryEntry?: MemberDirectoryEntry;
+    fullName: string;
+    familyName: string;
+    originVillage: string;
+    country?: string;
+    provinceOrCity?: string;
+    municipality?: string;
+    photoUrl?: string;
+    memberCode?: string;
+    gender?: 'M' | 'F';
+  };
+
+  const allRegisteredPersonOptions: SmartSuggestOption<ProfilePersonSuggest>[] = useMemo(() => {
+    const items: SmartSuggestOption<ProfilePersonSuggest>[] = [];
+    const seen = new Set<string>();
+    const ownId = linkedMember?.id;
+    for (const m of members) {
+      if (ownId && m.id === ownId) continue;
+      const k = normalizeText(m.fullName);
+      if (k) seen.add(k);
+      items.push({
+        value: m.fullName,
+        label: m.fullName,
+        subtitle: `Fam. ${m.familyName || settings.familyName} · Aldeia ${m.originVillage}${m.birthDate ? ` · ${m.birthDate}` : ''}`,
+        badge: m.vitalStatus === 'deceased' ? `${m.memberCode} · Memória` : m.memberCode,
+        photoUrl: m.photoUrl,
+        data: {
+          member: m,
+          fullName: m.fullName,
+          familyName: m.familyName || settings.familyName,
+          originVillage: m.originVillage || 'Tanga',
+          country: m.country,
+          provinceOrCity: m.provinceOrCity,
+          municipality: m.municipality,
+          photoUrl: m.photoUrl,
+          memberCode: m.memberCode,
+          gender: m.gender,
+        },
+      });
+    }
+    for (const d of directory) {
+      const k = normalizeText(d.displayName);
+      if (!k || seen.has(k) || d.uid === currentUser.uid) continue;
+      seen.add(k);
+      items.push({
+        value: d.displayName,
+        label: d.displayName,
+        subtitle: `Fam. ${d.familyName || settings.familyName} · Aldeia ${d.village || 'Tanga'}`,
+        badge: 'Conta ativa',
+        photoUrl: d.photoUrl,
+        data: {
+          directoryEntry: d,
+          fullName: d.displayName,
+          familyName: d.familyName || settings.familyName,
+          originVillage: d.village || 'Tanga',
+          country: d.country,
+          provinceOrCity: d.provinceOrCity,
+          photoUrl: d.photoUrl,
+        },
+      });
+    }
+    return items.sort((a, b) => a.value.localeCompare(b.value));
+  }, [members, directory, settings.familyName, linkedMember?.id, currentUser.uid]);
+
+  const fatherPersonOptions = useMemo(
+    () => allRegisteredPersonOptions.filter((opt) => opt.data?.gender !== 'F'),
+    [allRegisteredPersonOptions]
+  );
+
+  const motherPersonOptions = useMemo(
+    () => allRegisteredPersonOptions.filter((opt) => opt.data?.gender !== 'M'),
+    [allRegisteredPersonOptions]
   );
 
   const [username, setUsername] = useState(currentUser.username || '');
@@ -180,7 +275,6 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
     currentUser.fatherPhotoUrl || linkedMember?.fatherPhotoUrl || null
   );
   const [fatherId, setFatherId] = useState(linkedMember?.fatherId || '');
-  const [showFatherSug, setShowFatherSug] = useState(false);
 
   const [motherName, setMotherName] = useState(currentUser.motherName || '');
   const [motherFamilyName, setMotherFamilyName] = useState(
@@ -201,7 +295,6 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
     currentUser.motherPhotoUrl || linkedMember?.motherPhotoUrl || null
   );
   const [motherId, setMotherId] = useState(linkedMember?.motherId || '');
-  const [showMotherSug, setShowMotherSug] = useState(false);
 
   const [country, setCountry] = useState(currentUser.country || 'Angola');
   const [provinceOrCity, setProvinceOrCity] = useState(
@@ -247,20 +340,6 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
     linkedMember?.motherId,
   ]);
 
-  const fatherNameSuggestions = useMemo(() => {
-    const exclude = linkedMember ? [linkedMember.id] : [];
-    return suggestMatchingMembers(fatherName, members, directory, exclude).filter(
-      (s) => s.gender === 'M' || !s.memberId
-    );
-  }, [fatherName, members, directory, linkedMember]);
-
-  const motherNameSuggestions = useMemo(() => {
-    const exclude = linkedMember ? [linkedMember.id] : [];
-    return suggestMatchingMembers(motherName, members, directory, exclude).filter(
-      (s) => s.gender === 'F' || !s.memberId
-    );
-  }, [motherName, members, directory, linkedMember]);
-
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string | null>(
     currentUser.photoUrl || null
@@ -289,7 +368,6 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
   // Add / Link Related Person Inside Profile State
   const [relType, setRelType] = useState<RelativeRelationType>('Filho(a)');
   const [relNameInput, setRelNameInput] = useState('');
-  const [showRelSuggestions, setShowRelSuggestions] = useState(false);
   const [relMatchedMemberId, setRelMatchedMemberId] = useState<string>('');
   const [relMatchedNote, setRelMatchedNote] = useState<string | null>(null);
   const [relFamilyName, setRelFamilyName] = useState(
@@ -324,11 +402,6 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
   const [savingRelative, setSavingRelative] = useState(false);
   const [relError, setRelError] = useState<string | null>(null);
   const [relSuccess, setRelSuccess] = useState<string | null>(null);
-
-  const relSuggestions = useMemo(() => {
-    const exclude = linkedMember ? [linkedMember.id] : [];
-    return suggestMatchingMembers(relNameInput, members, directory, exclude);
-  }, [relNameInput, members, directory, linkedMember]);
 
   const myComputedKinships = useMemo(() => {
     if (!linkedMember) return [];
@@ -717,6 +790,12 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
       if (nextMotherPhotoUrl) setMotherPhotoPreview(nextMotherPhotoUrl);
       if (finalUsername) setUsername(finalUsername);
       onProfileUpdated(updatedAccount);
+      void recordAuditLog(
+        auditActor,
+        'UPDATE_PROFILE',
+        `Perfil pessoal e filiação de ${cleanName} atualizados.`,
+        currentUser.uid
+      );
       setSuccess('Perfil, filiação e história atualizados!');
     } catch (err) {
       if (err instanceof Error && !err.message.includes('Firestore')) {
@@ -764,7 +843,6 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         ? `Membro já cadastrado (${s.memberCode || 'Ficha existente'}) — todos os dados foram preenchidos automaticamente.`
         : 'Utilizador registado na plataforma — dados preenchidos automaticamente.'
     );
-    setShowRelSuggestions(false);
   };
 
   const handleSaveRelatedPerson = async (e: React.FormEvent) => {
@@ -772,9 +850,14 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
     setRelError(null);
     setRelSuccess(null);
 
+    if (!isCoreFamily) {
+      setRelError('Contas de Amigo ou Convidado não podem cadastrar novos familiares.');
+      return;
+    }
+
     const cleanRelName = sanitizeField(relNameInput, FIELD_LIMITS.fullName);
-    if (cleanRelName.length < 3) {
-      setRelError('Indique o nome completo do familiar (mínimo 3 caracteres).');
+    if (cleanRelName.length < 3 || normalizeText(cleanRelName).length < 3) {
+      setRelError('Indique o nome completo do familiar (mínimo 3 letras).');
       return;
     }
 
@@ -809,14 +892,19 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         );
       }
 
+      const rawRelFamily = sanitizeField(relFamilyName, FIELD_LIMITS.familyName);
       const cleanRelFamily =
-        sanitizeField(relFamilyName, FIELD_LIMITS.familyName) || settings.familyName || 'Ne Nkanga';
+        rawRelFamily.length >= 2 ? rawRelFamily : settings.familyName || 'Ne Nkanga';
+      const rawRelVillage = sanitizeField(relVillage, FIELD_LIMITS.originVillage);
       const cleanRelVillage =
-        sanitizeField(relVillage, FIELD_LIMITS.originVillage) || settings.village || 'Tanga';
-      const cleanRelCountry = sanitizeField(relCountry, FIELD_LIMITS.country) || 'Angola';
-      const cleanRelCity = sanitizeField(relCity, FIELD_LIMITS.provinceOrCity) || cleanRelVillage;
+        rawRelVillage.length >= 2 ? rawRelVillage : settings.village || 'Tanga';
+      const rawRelCountry = sanitizeField(relCountry, FIELD_LIMITS.country);
+      const cleanRelCountry = rawRelCountry.length >= 2 ? rawRelCountry : 'Angola';
+      const rawRelCity = sanitizeField(relCity, FIELD_LIMITS.provinceOrCity);
+      const cleanRelCity = rawRelCity.length >= 2 ? rawRelCity : cleanRelVillage;
       const cleanRelMunicipality = sanitizeField(relMunicipality, FIELD_LIMITS.municipality);
-      const cleanRelBirth = relBirthDate.trim().slice(0, 16) || '1980-01-01';
+      const rawRelBirth = relBirthDate.trim().slice(0, 16);
+      const cleanRelBirth = rawRelBirth.length >= 4 ? rawRelBirth : '1980-01-01';
       const cleanNote = sanitizeField(relNotes, FIELD_LIMITS.notes);
 
       let uploadedRelPhotoUrl: string | undefined;
@@ -855,9 +943,17 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
 
       if (!finalTargetId) {
         const sig = await buildIdentitySignature(cleanRelName, cleanRelBirth);
-        const existingSigSnap = navigator.onLine
-          ? await getDoc(doc(db, 'memberIdentityIndex', sig)).catch(() => null)
-          : null;
+        let existingSigSnap = null;
+        if (navigator.onLine) {
+          try {
+            existingSigSnap = await getDoc(doc(db, 'memberIdentityIndex', sig));
+          } catch (sigErr: unknown) {
+            const code = (sigErr as { code?: string })?.code || '';
+            if (code !== 'unavailable' && code !== 'failed-precondition') {
+              throw sigErr;
+            }
+          }
+        }
         if (existingSigSnap && existingSigSnap.exists()) {
           finalTargetId = (existingSigSnap.data().memberId as string) || '';
           finalTargetName = (existingSigSnap.data().fullName as string) || cleanRelName;
@@ -1131,6 +1227,15 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         }
       }
 
+      void recordAuditLog(
+        auditActor,
+        createdNewMember ? 'CREATE_RELATIVE_MEMBER' : 'LINK_RELATIVE',
+        createdNewMember
+          ? `${finalTargetName} cadastrado(a) como ${relType} de ${currentUser.displayName}.`
+          : `${finalTargetName} ligado(a) como ${relType} de ${currentUser.displayName}.`,
+        finalTargetId || myMemberId
+      );
+
       setRelSuccess(
         createdNewMember
           ? `${finalTargetName} cadastrado(a) como ${relType} e ligado(a) à sua árvore e documentos PDF.`
@@ -1339,16 +1444,6 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
 
   return (
     <div className="space-y-6 max-w-4xl">
-      <datalist id="profile-family-suggestions">
-        {familySuggestions.map((f) => (
-          <option key={f} value={f} />
-        ))}
-      </datalist>
-      <datalist id="profile-village-suggestions">
-        {villageSuggestions.map((v) => (
-          <option key={v} value={v} />
-        ))}
-      </datalist>
 
       <div>
         <h1 className="text-2xl font-bold text-[#0A2E6E]">Meu Perfil</h1>
@@ -1531,13 +1626,13 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 Aldeia de Origem *
               </label>
-              <input
-                type="text"
-                list="profile-village-suggestions"
+              <SmartSuggestInput
                 value={village}
-                onChange={(e) => setVillage(e.target.value)}
+                onChange={setVillage}
+                options={villageSuggestOptions}
                 maxLength={FIELD_LIMITS.originVillage}
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                placeholder="Ex: Tanga"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                 required
               />
             </div>
@@ -1618,52 +1713,33 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
               </label>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="relative">
+              <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Nome do Pai
                 </label>
-                <input
-                  type="text"
+                <SmartSuggestInput
                   value={fatherName}
-                  onFocus={() => setShowFatherSug(true)}
-                  onBlur={() => setTimeout(() => setShowFatherSug(false), 180)}
-                  onChange={(e) => {
-                    setFatherName(e.target.value);
+                  onChange={(val) => {
+                    setFatherName(val);
                     setFatherId('');
-                    setShowFatherSug(true);
+                  }}
+                  options={fatherPersonOptions}
+                  onSelectOption={(opt) => {
+                    const d = opt.data;
+                    if (!d) return;
+                    setFatherName(d.fullName);
+                    setFatherFamilyName(d.familyName || settings.familyName);
+                    setFatherVillage(d.originVillage || 'Tanga');
+                    if (d.country) setFatherCountry(d.country);
+                    if (d.provinceOrCity) setFatherProvince(d.provinceOrCity);
+                    if (d.municipality) setFatherMunicipality(d.municipality);
+                    if (d.photoUrl) setFatherPhotoPreview(d.photoUrl);
+                    if (d.member?.id) setFatherId(d.member.id);
                   }}
                   maxLength={FIELD_LIMITS.fullName}
                   placeholder="Escreva para sugerir..."
                   className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                 />
-                {showFatherSug && fatherName.trim().length > 0 && fatherNameSuggestions.length > 0 && (
-                  <div className="absolute left-0 right-0 top-full mt-1 z-20 bg-white border border-slate-200 rounded-lg shadow-lg max-h-40 overflow-y-auto">
-                    {fatherNameSuggestions.map((s) => (
-                      <button
-                        key={s.memberId || s.uid || s.fullName}
-                        type="button"
-                        onMouseDown={() => {
-                          const found = s.memberId ? members.find((m) => m.id === s.memberId) : undefined;
-                          setFatherName(s.fullName);
-                          setFatherFamilyName(s.familyName || settings.familyName);
-                          setFatherVillage(s.originVillage || 'Tanga');
-                          if (s.country) setFatherCountry(s.country);
-                          if (s.provinceOrCity) setFatherProvince(s.provinceOrCity);
-                          if (found?.municipality) setFatherMunicipality(found.municipality);
-                          if (s.photoUrl) setFatherPhotoPreview(s.photoUrl);
-                          if (s.memberId) setFatherId(s.memberId);
-                          setShowFatherSug(false);
-                        }}
-                        className="w-full text-left px-3 py-2 text-xs hover:bg-blue-50 border-b last:border-b-0 border-slate-100"
-                      >
-                        <span className="font-semibold text-[#0A2E6E] block">{s.fullName}</span>
-                        <span className="text-[11px] text-slate-500">
-                          Fam. {s.familyName} · Aldeia {s.originVillage}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -1682,12 +1758,12 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Aldeia do Pai
                 </label>
-                <input
-                  type="text"
-                  list="profile-village-suggestions"
+                <SmartSuggestInput
                   value={fatherVillage}
-                  onChange={(e) => setFatherVillage(e.target.value)}
+                  onChange={setFatherVillage}
+                  options={villageSuggestOptions}
                   maxLength={FIELD_LIMITS.originVillage}
+                  placeholder="Ex: Tanga"
                   className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                 />
               </div>
@@ -1748,52 +1824,33 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
               </label>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="relative">
+              <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Nome da Mãe
                 </label>
-                <input
-                  type="text"
+                <SmartSuggestInput
                   value={motherName}
-                  onFocus={() => setShowMotherSug(true)}
-                  onBlur={() => setTimeout(() => setShowMotherSug(false), 180)}
-                  onChange={(e) => {
-                    setMotherName(e.target.value);
+                  onChange={(val) => {
+                    setMotherName(val);
                     setMotherId('');
-                    setShowMotherSug(true);
+                  }}
+                  options={motherPersonOptions}
+                  onSelectOption={(opt) => {
+                    const d = opt.data;
+                    if (!d) return;
+                    setMotherName(d.fullName);
+                    setMotherFamilyName(d.familyName || settings.familyName);
+                    setMotherVillage(d.originVillage || 'Tanga');
+                    if (d.country) setMotherCountry(d.country);
+                    if (d.provinceOrCity) setMotherProvince(d.provinceOrCity);
+                    if (d.municipality) setMotherMunicipality(d.municipality);
+                    if (d.photoUrl) setMotherPhotoPreview(d.photoUrl);
+                    if (d.member?.id) setMotherId(d.member.id);
                   }}
                   maxLength={FIELD_LIMITS.fullName}
                   placeholder="Escreva para sugerir..."
                   className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                 />
-                {showMotherSug && motherName.trim().length > 0 && motherNameSuggestions.length > 0 && (
-                  <div className="absolute left-0 right-0 top-full mt-1 z-20 bg-white border border-slate-200 rounded-lg shadow-lg max-h-40 overflow-y-auto">
-                    {motherNameSuggestions.map((s) => (
-                      <button
-                        key={s.memberId || s.uid || s.fullName}
-                        type="button"
-                        onMouseDown={() => {
-                          const found = s.memberId ? members.find((m) => m.id === s.memberId) : undefined;
-                          setMotherName(s.fullName);
-                          setMotherFamilyName(s.familyName || settings.familyName);
-                          setMotherVillage(s.originVillage || 'Tanga');
-                          if (s.country) setMotherCountry(s.country);
-                          if (s.provinceOrCity) setMotherProvince(s.provinceOrCity);
-                          if (found?.municipality) setMotherMunicipality(found.municipality);
-                          if (s.photoUrl) setMotherPhotoPreview(s.photoUrl);
-                          if (s.memberId) setMotherId(s.memberId);
-                          setShowMotherSug(false);
-                        }}
-                        className="w-full text-left px-3 py-2 text-xs hover:bg-blue-50 border-b last:border-b-0 border-slate-100"
-                      >
-                        <span className="font-semibold text-[#0A2E6E] block">{s.fullName}</span>
-                        <span className="text-[11px] text-slate-500">
-                          Fam. {s.familyName} · Aldeia {s.originVillage}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -1812,12 +1869,12 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Aldeia da Mãe
                 </label>
-                <input
-                  type="text"
-                  list="profile-village-suggestions"
+                <SmartSuggestInput
                   value={motherVillage}
-                  onChange={(e) => setMotherVillage(e.target.value)}
+                  onChange={setMotherVillage}
+                  options={villageSuggestOptions}
                   maxLength={FIELD_LIMITS.originVillage}
+                  placeholder="Ex: Tanga"
                   className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                 />
               </div>
@@ -2124,6 +2181,17 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
       </form>
 
       {/* Register & Link Related Family Members Directly Inside Profile */}
+      {!isCoreFamily && (
+        <div className="bg-amber-50/70 border border-amber-200 rounded-2xl p-5 flex items-start gap-3 text-xs text-amber-900">
+          <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold">Acesso Limitado (Amigo / Convidado)</p>
+            <p className="mt-0.5 text-amber-800">
+              Contas classificadas como Amigo ou Convidado não podem cadastrar ou ligar novos membros familiares nem consultar o arquivo documental.
+            </p>
+          </div>
+        </div>
+      )}
       {isCoreFamily && (
         <div className="bg-white border border-[#DCE6F5] rounded-2xl p-6 space-y-5">
           <div className="border-b border-slate-100 pb-3">
@@ -2175,55 +2243,43 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
                 </select>
               </div>
 
-              <div className="relative">
+              <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Nome Completo (com sugestão automática) *
                 </label>
-                <input
-                  type="text"
+                <SmartSuggestInput
                   value={relNameInput}
-                  onFocus={() => setShowRelSuggestions(true)}
-                  onBlur={() => setTimeout(() => setShowRelSuggestions(false), 180)}
-                  onChange={(e) => {
-                    setRelNameInput(e.target.value);
+                  onChange={(val) => {
+                    setRelNameInput(val);
                     setRelMatchedMemberId('');
                     setRelMatchedNote(null);
-                    setShowRelSuggestions(true);
+                  }}
+                  options={allRegisteredPersonOptions}
+                  onSelectOption={(opt) => {
+                    const d = opt.data;
+                    if (!d) return;
+                    handleSelectRelativeSuggestion({
+                      uid: d.directoryEntry?.uid,
+                      memberId: d.member?.id,
+                      memberCode: d.memberCode,
+                      fullName: d.fullName,
+                      familyName: d.familyName,
+                      originVillage: d.originVillage,
+                      country: d.country || 'Angola',
+                      provinceOrCity: d.provinceOrCity || 'Luanda',
+                      birthDate: d.member?.birthDate || '',
+                      gender: d.gender || 'M',
+                      vitalStatus: d.member?.vitalStatus || 'alive',
+                      generation: d.member?.generation || (d.directoryEntry?.lineageType === 'neto_geracao' ? 3 : 2),
+                      lineageType: d.member?.lineageType || d.directoryEntry?.lineageType || 'familia_materna',
+                      photoUrl: d.photoUrl,
+                    });
                   }}
                   placeholder="Escreva o início do nome..."
                   maxLength={FIELD_LIMITS.fullName}
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                   required
                 />
-                {showRelSuggestions && relNameInput.trim().length > 0 && relSuggestions.length > 0 && (
-                  <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-[#155EEF]/40 rounded-xl shadow-lg max-h-52 overflow-y-auto divide-y divide-slate-100">
-                    <div className="px-3 py-1.5 bg-[#FFF8E6] text-[11px] font-bold text-[#0A2E6E] flex items-center gap-1.5">
-                      <Sparkles className="w-3.5 h-3.5 text-[#F4B400]" />
-                      <span>Clique para preencher automaticamente os dados existentes:</span>
-                    </div>
-                    {relSuggestions.map((s) => (
-                      <button
-                        key={s.memberId || s.uid || s.fullName}
-                        type="button"
-                        onMouseDown={() => handleSelectRelativeSuggestion(s)}
-                        className="w-full text-left px-3 py-2 text-xs hover:bg-blue-50 flex items-center justify-between gap-2"
-                      >
-                        <div className="min-w-0">
-                          <span className="font-bold text-[#0A2E6E] block truncate">
-                            {s.fullName}
-                          </span>
-                          <span className="text-[11px] text-slate-500">
-                            Fam. {s.familyName} · Aldeia {s.originVillage}
-                            {s.birthDate ? ` · ${s.birthDate}` : ''}
-                          </span>
-                        </div>
-                        <span className="text-[11px] font-semibold text-[#155EEF] whitespace-nowrap">
-                          {s.memberCode || 'Preencher'}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
               </div>
             </div>
 
@@ -2293,12 +2349,12 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Aldeia de Origem
                 </label>
-                <input
-                  type="text"
-                  list="profile-village-suggestions"
+                <SmartSuggestInput
                   value={relVillage}
-                  onChange={(e) => setRelVillage(e.target.value)}
+                  onChange={setRelVillage}
+                  options={villageSuggestOptions}
                   maxLength={FIELD_LIMITS.originVillage}
+                  placeholder="Ex: Tanga"
                   className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
                 />
               </div>
@@ -2394,31 +2450,40 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
                       <img src={relFatherPhotoPreview} alt="Pai" className="w-9 h-9 rounded-full object-cover border border-[#155EEF] shrink-0" />
                     )}
                     <div className="flex-1 grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      <input
-                        type="text"
+                      <SmartSuggestInput
                         value={relFatherName}
-                        onChange={(e) => setRelFatherName(e.target.value)}
+                        onChange={setRelFatherName}
+                        options={fatherPersonOptions}
+                        onSelectOption={(opt) => {
+                          const d = opt.data;
+                          if (!d) return;
+                          setRelFatherName(d.fullName);
+                          setRelFatherFamilyName(d.familyName || settings.familyName);
+                          setRelFatherVillage(d.originVillage || 'Tanga');
+                          if (d.country) setRelFatherCountry(d.country);
+                          if (d.provinceOrCity) setRelFatherProvince(d.provinceOrCity);
+                          if (d.municipality) setRelFatherMunicipality(d.municipality);
+                          if (d.photoUrl) setRelFatherPhotoPreview(d.photoUrl);
+                        }}
                         placeholder="Nome do pai"
                         maxLength={FIELD_LIMITS.fullName}
-                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                       />
-                      <input
-                        type="text"
-                        list="profile-family-suggestions"
+                      <FamilyNameAutocomplete
                         value={relFatherFamilyName}
-                        onChange={(e) => setRelFatherFamilyName(e.target.value)}
+                        onChange={setRelFatherFamilyName}
+                        suggestions={familySuggestions}
                         placeholder="Família do pai"
                         maxLength={FIELD_LIMITS.familyName}
-                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                       />
-                      <input
-                        type="text"
-                        list="profile-village-suggestions"
+                      <SmartSuggestInput
                         value={relFatherVillage}
-                        onChange={(e) => setRelFatherVillage(e.target.value)}
+                        onChange={setRelFatherVillage}
+                        options={villageSuggestOptions}
                         placeholder="Aldeia do pai"
                         maxLength={FIELD_LIMITS.originVillage}
-                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                       />
                     </div>
                   </div>
@@ -2468,31 +2533,40 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
                       <img src={relMotherPhotoPreview} alt="Mãe" className="w-9 h-9 rounded-full object-cover border border-[#155EEF] shrink-0" />
                     )}
                     <div className="flex-1 grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      <input
-                        type="text"
+                      <SmartSuggestInput
                         value={relMotherName}
-                        onChange={(e) => setRelMotherName(e.target.value)}
+                        onChange={setRelMotherName}
+                        options={motherPersonOptions}
+                        onSelectOption={(opt) => {
+                          const d = opt.data;
+                          if (!d) return;
+                          setRelMotherName(d.fullName);
+                          setRelMotherFamilyName(d.familyName || settings.familyName);
+                          setRelMotherVillage(d.originVillage || 'Tanga');
+                          if (d.country) setRelMotherCountry(d.country);
+                          if (d.provinceOrCity) setRelMotherProvince(d.provinceOrCity);
+                          if (d.municipality) setRelMotherMunicipality(d.municipality);
+                          if (d.photoUrl) setRelMotherPhotoPreview(d.photoUrl);
+                        }}
                         placeholder="Nome da mãe"
                         maxLength={FIELD_LIMITS.fullName}
-                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                       />
-                      <input
-                        type="text"
-                        list="profile-family-suggestions"
+                      <FamilyNameAutocomplete
                         value={relMotherFamilyName}
-                        onChange={(e) => setRelMotherFamilyName(e.target.value)}
+                        onChange={setRelMotherFamilyName}
+                        suggestions={familySuggestions}
                         placeholder="Família da mãe"
                         maxLength={FIELD_LIMITS.familyName}
-                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                       />
-                      <input
-                        type="text"
-                        list="profile-village-suggestions"
+                      <SmartSuggestInput
                         value={relMotherVillage}
-                        onChange={(e) => setRelMotherVillage(e.target.value)}
+                        onChange={setRelMotherVillage}
+                        options={villageSuggestOptions}
                         placeholder="Aldeia da mãe"
                         maxLength={FIELD_LIMITS.originVillage}
-                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                       />
                     </div>
                   </div>

@@ -1,14 +1,17 @@
 import React, { useState } from 'react';
 import {
   Calendar,
+  DownloadCloud,
   Heart,
   Image as ImageIcon,
   LogIn,
   MapPin,
   MessageCircle,
+  ShieldCheck,
   UserPlus,
   X,
 } from 'lucide-react';
+import { usePWAUpdate } from '../hooks/usePWAUpdate';
 import { defaultEmblemImg } from '../lib/defaultAssets';
 import { FamilyImage } from './FamilyImage';
 import { HeroCarousel } from './HeroCarousel';
@@ -35,6 +38,7 @@ export const PublicHomePage: React.FC<PublicHomePageProps> = ({
 }) => {
   const [lightboxImages, setLightboxImages] = useState<string[] | null>(null);
   const [lightboxIdx, setLightboxIdx] = useState(0);
+  const { needRefresh, updating, applyUpdate } = usePWAUpdate();
 
   return (
     <div className="min-h-screen bg-[#F2F6FC] text-slate-900 flex flex-col">
@@ -71,6 +75,17 @@ export const PublicHomePage: React.FC<PublicHomePageProps> = ({
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            {needRefresh && (
+              <button
+                type="button"
+                disabled={updating}
+                onClick={() => void applyUpdate()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#FFF8E6] border border-[#F4B400] text-[#0A2E6E] text-xs font-bold hover:bg-amber-100 whitespace-nowrap"
+              >
+                <DownloadCloud className="w-4 h-4 text-[#D97706]" />
+                <span>{updating ? 'A atualizar...' : 'Nova Versão'}</span>
+              </button>
+            )}
             <div className="hidden sm:block">
               <PWAInstallButton variant="header" />
             </div>
@@ -146,6 +161,24 @@ export const PublicHomePage: React.FC<PublicHomePageProps> = ({
                   <p className="text-[11px] text-slate-500">País</p>
                   <p className="text-xs font-bold text-[#0A2E6E] mt-0.5 truncate">{settings.country}</p>
                 </div>
+              </div>
+
+              <div className="p-4 rounded-xl bg-white/90 border border-[#DCE6F5] max-w-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <ShieldCheck className="w-5 h-5 text-[#155EEF] shrink-0 mt-0.5" />
+                  <div className="text-xs text-slate-600 leading-relaxed">
+                    <p className="font-bold text-[#0A2E6E]">Faz parte da Família Ne Nkanga, é Amigo ou Convidado?</p>
+                    <p>Faça o seu cadastro guiado com sugestões automáticas de linhagem, famílias e aldeias.</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onOpenAuth('register')}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF] whitespace-nowrap shrink-0"
+                >
+                  <UserPlus className="w-3.5 h-3.5 text-[#F4B400]" />
+                  <span>Iniciar Cadastro</span>
+                </button>
               </div>
             </div>
 

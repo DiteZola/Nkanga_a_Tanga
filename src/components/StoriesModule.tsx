@@ -25,10 +25,12 @@ import {
   X,
 } from 'lucide-react';
 import { normalizeText, sanitizeField } from '../lib/antiDuplication';
+import { recordAuditLog } from '../lib/auditLogger';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { cloneFileListToMemory, uploadFamilyImage } from '../lib/mediaUpload';
 import { fastCommit } from '../lib/offlineSyncQueue';
-import { generateSingleStoryPDF } from '../lib/pdfGenerator';
+import { PdfPreviewSourcePayload } from '../lib/pdfPreviewTypes';
+import { DocumentPreviewModal } from './DocumentPreviewModal';
 import { MentionTextarea, extractMentionedMembersFromText } from './MentionTextarea';
 import { PhotoGalleryGrid } from './PhotoGalleryGrid';
 import {
@@ -110,6 +112,8 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
     captions: string[];
     index: number;
   } | null>(null);
+  const [pdfPreviewPayload, setPdfPreviewPayload] =
+    useState<PdfPreviewSourcePayload | null>(null);
 
   const isElderOrAdmin = userRole === 'super_admin' || userRole === 'elder';
   const isSecretaryOrAbove = isElderOrAdmin || userRole === 'secretary';
@@ -300,6 +304,12 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
           updateDoc(doc(db, 'stories', editingStory.id), updatePayload),
           { toastOnSuccess: true }
         );
+        void recordAuditLog(
+          { uid: currentUid, displayName: authorName, role: userRole },
+          'EDITAR_HISTORIA',
+          `História atualizada: "${cleanTitle}" (${cleanEra})`,
+          editingStory.id
+        );
         setFeedback('História familiar atualizada com sucesso!');
       } else {
         const storyId = `story_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -329,18 +339,20 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
           { toastOnSuccess: true }
         );
 
+        void recordAuditLog(
+          { uid: currentUid, displayName: authorName, role: userRole },
+          'CRIAR_HISTORIA',
+          `Nova história registada: "${cleanTitle}" (${cleanEra})`,
+          storyId
+        );
         // Log audit if approved immediately
         if (isElderOrAdmin && approvedForOfficialDoc) {
-          void addDoc(collection(db, 'securityAuditLogs'), {
-            familyId: FAMILY_ID,
-            actorUid: currentUid,
-            actorName: sanitizeField(authorName, 120),
-            actorRole: userRole,
-            action: 'APROVAR_HISTORIA_OFICIAL',
-            targetId: storyId,
-            details: sanitizeField(`História "${cleanTitle}" incluída no Dossiê Oficial.`, 400),
-            createdAt: serverTimestamp(),
-          }).catch(() => undefined);
+          void recordAuditLog(
+            { uid: currentUid, displayName: authorName, role: userRole },
+            'APROVAR_HISTORIA_OFICIAL',
+            `História "${cleanTitle}" incluída no Dossiê Oficial.`,
+            storyId
+          );
         }
         setFeedback('História familiar registada e incluída no arquivo histórico!');
       }
@@ -365,13 +377,20 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
   const handleToggleOfficialDoc = async (story: FamilyStory) => {
     if (!isElderOrAdmin) return;
     try {
+      const next = !story.approvedForOfficialDoc;
       await fastCommit(
         'Aprovação de história no Dossiê Oficial',
         `stories/${story.id}`,
         updateDoc(doc(db, 'stories', story.id), {
-          approvedForOfficialDoc: !story.approvedForOfficialDoc,
+          approvedForOfficialDoc: next,
           updatedAt: serverTimestamp(),
         })
+      );
+      void recordAuditLog(
+        { uid: currentUid, displayName: authorName, role: userRole },
+        next ? 'APROVAR_HISTORIA_OFICIAL' : 'REMOVER_HISTORIA_OFICIAL',
+        `História "${story.title}" ${next ? 'incluída no' : 'removida do'} Dossiê Oficial.`,
+        story.id
       );
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `stories/${story.id}`);
@@ -385,6 +404,12 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
         'Remoção de história',
         `stories/${story.id}`,
         deleteDoc(doc(db, 'stories', story.id))
+      );
+      void recordAuditLog(
+        { uid: currentUid, displayName: authorName, role: userRole },
+        'ELIMINAR_HISTORIA',
+        `História "${story.title}" removida do arquivo.`,
+        story.id
       );
       setFeedback('História removida do arquivo.');
     } catch (error) {
@@ -857,7 +882,15 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      onClick={() => void generateSingleStoryPDF(story, members, settings)}
+                      onClick={() =>
+                        setPdfPreviewPayload({
+                          kind: 'story',
+                          story,
+                          allMembers: members,
+                          members,
+                          settings,
+                        })
+                      }
                       title="Baixar História em PDF"
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs font-extrabold hover:bg-[#e0a300]"
                     >
@@ -990,6 +1023,16 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
           </div>
         </div>
       )}
+
+      <DocumentPreviewModal
+        payload={pdfPreviewPayload}
+        actor={{
+          uid: currentUid,
+          displayName: authorName,
+          role: userRole,
+        }}
+        onClose={() => setPdfPreviewPayload(null)}
+      />
     </div>
   );
 };

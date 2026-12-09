@@ -31,28 +31,35 @@ function emitState(partial: Partial<PWAUpdateSnapshot>) {
   }
 }
 
-async function checkRemoteVersionJson(): Promise<void> {
+async function checkRemoteVersionJson(): Promise<boolean> {
   if (typeof window === 'undefined' || !navigator.onLine || !LOCAL_VERSION) {
-    return;
+    return false;
   }
-  try {
-    const res = await fetch(`./version.json?t=${Date.now()}`, {
-      cache: 'no-store',
-      headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' },
-    });
-    if (!res.ok) return;
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) return;
-    const data = (await res.json()) as { version?: string };
-    if (data?.version && data.version !== LOCAL_VERSION) {
-      emitState({
-        needRefresh: true,
-        remoteVersion: data.version,
+  const candidates = ['./version.json', `${window.location.pathname.replace(/\/[^/]*$/, '/') }version.json`];
+  for (const basePath of Array.from(new Set(candidates))) {
+    try {
+      const separator = basePath.includes('?') ? '&' : '?';
+      const res = await fetch(`${basePath}${separator}t=${Date.now()}`, {
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' },
       });
+      if (!res.ok) continue;
+      const rawText = await res.text();
+      if (!rawText || rawText.trim().startsWith('<')) continue;
+      const data = JSON.parse(rawText) as { version?: string };
+      if (data?.version && data.version !== LOCAL_VERSION) {
+        emitState({
+          needRefresh: true,
+          remoteVersion: data.version,
+        });
+        return true;
+      }
+      return false;
+    } catch {
+      // Try next candidate path
     }
-  } catch {
-    // Ignore transient offline/dev fetch errors
   }
+  return false;
 }
 
 export function initPWAUpdater(): void {
@@ -71,7 +78,7 @@ export function initPWAUpdater(): void {
 
   // Run regardless of Service Worker availability (important for GitHub Pages and iframes)
   void checkRemoteVersionJson();
-  setInterval(runVersionCheck, 3 * 60 * 1000);
+  setInterval(runVersionCheck, 60 * 1000);
   window.addEventListener('focus', runVersionCheck);
   window.addEventListener('online', runVersionCheck);
   document.addEventListener('visibilitychange', () => {
@@ -123,10 +130,10 @@ export async function triggerPWAUpdate(): Promise<void> {
         await reg.update().catch(() => undefined);
       }
     }
-    if ('caches' in window && currentState.remoteVersion) {
+    if ('caches' in window) {
       const names = await caches.keys().catch(() => []);
       for (const name of names) {
-        if (name.includes('workbox') || name.includes('precache')) {
+        if (name.includes('workbox') || name.includes('precache') || currentState.remoteVersion) {
           await caches.delete(name).catch(() => undefined);
         }
       }
@@ -146,7 +153,7 @@ export function dismissPWAOfflineReady(): void {
 export function usePWAUpdate(): PWAUpdateSnapshot & {
   localVersion: string;
   applyUpdate: () => Promise<void>;
-  checkForUpdatesNow: () => Promise<void>;
+  checkForUpdatesNow: () => Promise<boolean>;
 } {
   const [snapshot, setSnapshot] = useState<PWAUpdateSnapshot>(currentState);
 
@@ -160,12 +167,13 @@ export function usePWAUpdate(): PWAUpdateSnapshot & {
     };
   }, []);
 
-  const checkForUpdatesNow = async () => {
-    if (!navigator.onLine) return;
-    await checkRemoteVersionJson();
+  const checkForUpdatesNow = async (): Promise<boolean> => {
+    if (!navigator.onLine) return false;
+    const foundJsonUpdate = await checkRemoteVersionJson();
     if (swRegistration) {
       await swRegistration.update().catch(() => undefined);
     }
+    return foundJsonUpdate || currentState.needRefresh;
   };
 
   return {

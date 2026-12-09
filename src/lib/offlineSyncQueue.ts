@@ -249,51 +249,7 @@ export async function fastCommit<T>(
   persistQueue();
   notify();
 
-  let settled = false;
-  let deferredToQueue = false;
-
-  const tracked = writePromise
-    .then(() => {
-      settled = true;
-      lastSyncedAtValue = recordLastSyncedNow();
-      updateItemStatus(itemId, 'synced');
-      if ((deferredToQueue || options?.toastOnSuccess) && !options?.silentToast) {
-        emitSyncToast(
-          'Sincronizado com o servidor',
-          `"${label}" foi guardado na nuvem.`,
-          'synced'
-        );
-      }
-    })
-    .catch((err: unknown) => {
-      settled = true;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTransientOffline =
-        !navigator.onLine ||
-        msg.toLowerCase().includes('offline') ||
-        msg.toLowerCase().includes('unavailable') ||
-        msg.toLowerCase().includes('network');
-
-      if (isTransientOffline) {
-        updateItemStatus(itemId, 'pending');
-        if (!options?.silentToast) {
-          emitSyncToast(
-            'Guardado no dispositivo (Offline)',
-            `"${label}" ficou na fila para sincronização automática.`,
-            'queued'
-          );
-        }
-      } else {
-        updateItemStatus(itemId, 'error', msg.slice(0, 180));
-        emitSyncToast('Erro ao sincronizar', `${label}: ${msg.slice(0, 120)}`, 'error', 6500);
-        if (!deferredToQueue) {
-          throw err;
-        }
-      }
-    });
-
   if (!online) {
-    deferredToQueue = true;
     updateItemStatus(itemId, 'pending');
     if (!options?.silentToast) {
       emitSyncToast(
@@ -305,27 +261,86 @@ export async function fastCommit<T>(
     return;
   }
 
-  const timeoutMs = options?.timeoutMs ?? 550;
-  await Promise.race([
-    tracked,
-    new Promise<void>((resolve) => {
-      setTimeout(() => {
-        if (!settled) {
-          deferredToQueue = true;
+  let timedOut = false;
+  const timeoutMs = options?.timeoutMs ?? 12000;
+
+  try {
+    await Promise.race([
+      writePromise.then(() => {
+        lastSyncedAtValue = recordLastSyncedNow();
+        updateItemStatus(itemId, 'synced');
+        if ((timedOut || options?.toastOnSuccess) && !options?.silentToast) {
+          emitSyncToast(
+            'Sincronizado com o servidor',
+            `"${label}" foi guardado no Firebase.`,
+            'synced'
+          );
+        }
+      }),
+      new Promise<void>((resolve) => {
+        setTimeout(() => {
+          timedOut = true;
           updateItemStatus(itemId, 'pending');
           if (!options?.silentToast) {
             emitSyncToast(
-              'Guardado localmente',
-              `"${label}" está a sincronizar em segundo plano.`,
+              'A sincronizar em segundo plano',
+              `"${label}" foi guardado localmente e continua a sincronizar.`,
               'queued',
-              3200
+              3600
             );
           }
-        }
-        resolve();
-      }, timeoutMs);
-    }),
-  ]);
+          resolve();
+        }, timeoutMs);
+      }),
+    ]);
+
+    // If timed out waiting on slow network, still watch the background promise for failure
+    if (timedOut) {
+      void writePromise
+        .then(() => {
+          lastSyncedAtValue = recordLastSyncedNow();
+          updateItemStatus(itemId, 'synced');
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isTransientOffline =
+            !navigator.onLine ||
+            msg.toLowerCase().includes('offline') ||
+            msg.toLowerCase().includes('unavailable') ||
+            msg.toLowerCase().includes('network');
+          if (isTransientOffline) {
+            updateItemStatus(itemId, 'pending');
+          } else {
+            updateItemStatus(itemId, 'error', msg.slice(0, 180));
+            emitSyncToast('Erro ao sincronizar', `${label}: ${msg.slice(0, 140)}`, 'error', 7000);
+          }
+        });
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const lower = msg.toLowerCase();
+    const isTransientOffline =
+      (typeof navigator !== 'undefined' && !navigator.onLine) ||
+      lower.includes('offline') ||
+      lower.includes('unavailable') ||
+      lower.includes('network');
+
+    if (isTransientOffline) {
+      updateItemStatus(itemId, 'pending');
+      if (!options?.silentToast) {
+        emitSyncToast(
+          'Guardado no dispositivo (Offline)',
+          `"${label}" ficou na fila para sincronização automática.`,
+          'queued'
+        );
+      }
+      return;
+    }
+
+    updateItemStatus(itemId, 'error', msg.slice(0, 180));
+    emitSyncToast('Erro ao gravar no servidor', `${label}: ${msg.slice(0, 140)}`, 'error', 7000);
+    throw err;
+  }
 }
 
 export function clearSyncedQueueItems(): void {

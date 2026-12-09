@@ -41,6 +41,7 @@ import {
   X,
 } from 'lucide-react';
 import { normalizeText, sanitizeField } from '../lib/antiDuplication';
+import { recordAuditLog } from '../lib/auditLogger';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { getLineageShortLabel } from '../lib/lineage';
 import {
@@ -50,11 +51,9 @@ import {
 } from '../lib/mediaUpload';
 import { writeOfflineSnapshot } from '../lib/offlineCache';
 import { fastCommit } from '../lib/offlineSyncQueue';
-import {
-  formatAOA,
-  generateEventReportPDF,
-  generateHistoryEventsPDF,
-} from '../lib/pdfGenerator';
+import { formatAOA } from '../lib/pdfGenerator';
+import { PdfPreviewSourcePayload } from '../lib/pdfPreviewTypes';
+import { DocumentPreviewModal } from './DocumentPreviewModal';
 import { AnimatedCommentTicker } from './AnimatedCommentTicker';
 import { FamilyImage } from './FamilyImage';
 import { MentionTextarea } from './MentionTextarea';
@@ -169,6 +168,8 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
   >({});
   const [eventCommentInput, setEventCommentInput] = useState('');
   const [savingEventComment, setSavingEventComment] = useState(false);
+  const [pdfPreviewPayload, setPdfPreviewPayload] =
+    useState<PdfPreviewSourcePayload | null>(null);
 
   // Edit event details modal
   const [editingEvent, setEditingEvent] = useState<FamilyEvent | null>(null);
@@ -555,7 +556,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
       const hasAnyCaption = cleanCaptions.some((c) => c.length > 0);
       const cleanTime = plannedTime.trim().slice(0, 16);
       const now = serverTimestamp();
-      await addDoc(collection(db, 'events'), {
+      const createdRef = await addDoc(collection(db, 'events'), {
         familyId: FAMILY_ID,
         title: sanitizeField(title, 160),
         eventType,
@@ -575,6 +576,12 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
         createdAt: now,
         updatedAt: now,
       });
+      void recordAuditLog(
+        { uid: currentUid, displayName: authorName || 'Membro', role: userRole },
+        'CRIAR_EVENTO',
+        `Novo evento (${eventStatus}): "${sanitizeField(title, 120)}" em ${date}`,
+        createdRef.id
+      );
       setShowForm(false);
       setTitle('');
       setSummary('');
@@ -623,6 +630,12 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
         summary: sanitizeField(editSummary, 1200),
         updatedAt: serverTimestamp(),
       });
+      void recordAuditLog(
+        { uid: currentUid, displayName: authorName || 'Membro', role: userRole },
+        'EDITAR_EVENTO',
+        `Evento editado: "${sanitizeField(editTitle, 120)}" (${editDate})`,
+        editingEvent.id
+      );
       setEditingEvent(null);
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `events/${editingEvent.id}`);
@@ -1005,7 +1018,15 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
       }
       const evContribs = contributions.filter((c) => c.eventId === ev.id);
       const evExpenses = expenses.filter((ex) => ex.eventId === ev.id);
-      await generateEventReportPDF(ev, list, settings, evContribs, evExpenses);
+      setPdfPreviewPayload({
+        kind: 'event',
+        event: ev,
+        attendances: list,
+        settings,
+        contributions: evContribs,
+        expenses: evExpenses,
+        eventCommentsByEvent: previewCommentsByEvent,
+      });
     } catch (error) {
       setEventActionError(
         error instanceof Error ? error.message : 'Erro ao gerar relatório PDF do evento.'
@@ -1055,6 +1076,12 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
       if (ev.approvedForPublic) {
         await deleteDoc(doc(db, 'publicEvents', ev.id)).catch(() => undefined);
       }
+      void recordAuditLog(
+        { uid: currentUid, displayName: authorName || 'Membro', role: userRole },
+        'ELIMINAR_EVENTO',
+        `Evento removido: "${ev.title}" (${ev.date})`,
+        ev.id
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `events/${ev.id}`);
     }
@@ -1078,7 +1105,11 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
               type="button"
               onClick={() => {
                 if (canDownloadProtectedFiles) {
-                  void generateHistoryEventsPDF(events, documents, settings, {
+                  setPdfPreviewPayload({
+                    kind: 'history',
+                    events,
+                    documents,
+                    settings,
                     members,
                     posts,
                     stories,
@@ -2653,6 +2684,16 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
           </div>
         </div>
       )}
+
+      <DocumentPreviewModal
+        payload={pdfPreviewPayload}
+        actor={{
+          uid: currentUid,
+          displayName: authorName || 'Membro',
+          role: userRole,
+        }}
+        onClose={() => setPdfPreviewPayload(null)}
+      />
     </div>
   );
 };

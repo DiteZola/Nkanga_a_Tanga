@@ -62,6 +62,14 @@ import {
   BOOTSTRAPPED_ADMIN_EMAIL,
   db,
 } from './lib/firebase';
+import {
+  cacheKnownFamilyNames,
+  cacheKnownPersonEntries,
+  cacheKnownVillages,
+  extractUniqueFamilyNames,
+  extractUniqueVillages,
+} from './lib/familyIntelligence';
+import { recordAuditLog } from './lib/auditLogger';
 import { getLineageBadgeClasses, getLineageShortLabel } from './lib/lineage';
 import { ensureLinkedFamilyMemberForUser } from './lib/memberProvisioning';
 import { prewarmFamilyMedia } from './lib/mediaResolver';
@@ -105,6 +113,7 @@ import {
   MemberUploadedDocument,
   NavSection,
   PasswordSupportRequest,
+  PendingPost,
   PublicEvent,
   PublicHighlight,
   SocialPost,
@@ -245,6 +254,9 @@ function FamilyPlatformApp() {
   );
   const [posts, setPosts] = useState<SocialPost[]>(
     () => readOfflineSnapshot<SocialPost[]>('posts') ?? []
+  );
+  const [pendingPosts, setPendingPosts] = useState<PendingPost[]>(
+    () => readOfflineSnapshot<PendingPost[]>('pendingPosts') ?? []
   );
   const [contributions, setContributions] = useState<Contribution[]>(
     () => readOfflineSnapshot<Contribution[]>('contributions') ?? []
@@ -397,6 +409,15 @@ function FamilyPlatformApp() {
         setUserAccount(null);
         setAuthReady(true);
         return;
+      }
+
+      try {
+        const tokenRes = await user.getIdTokenResult();
+        if (!tokenRes.claims.email_verified) {
+          await user.getIdToken(true);
+        }
+      } catch {
+        // Ignore offline token check errors
       }
 
       const cached = readCachedUserAccount(user.uid);
@@ -719,7 +740,9 @@ function FamilyPlatformApp() {
       (effectiveAccount.role === 'super_admin' ||
         effectiveAccount.role === 'elder' ||
         (effectiveAccount.profileCategory !== 'amigo' &&
-          effectiveAccount.profileCategory !== 'convidado'))
+          effectiveAccount.profileCategory !== 'convidado' &&
+          effectiveAccount.lineageType !== 'amigo' &&
+          effectiveAccount.lineageType !== 'convidado'))
   );
 
   // 3. Online Presence Synchronization for Chat & Active Directory
@@ -837,60 +860,63 @@ function FamilyPlatformApp() {
       (err) => console.warn('memberDirectory snapshot warning:', err.message)
     );
 
-    const qConversations = query(
-      collection(db, 'conversations'),
-      where('familyId', '==', FAMILY_ID),
-      where('participants', 'array-contains', activeUid),
-      limit(40)
-    );
-    const unsubConversations = onSnapshot(
-      qConversations,
-      (snap) => {
-        const nextTimestamps = new Map<string, number>();
-        const newAlerts: AppNotificationItem[] = [];
+    let unsubConversations: (() => void) | undefined;
+    if (isCoreFamilyMember) {
+      const qConversations = query(
+        collection(db, 'conversations'),
+        where('familyId', '==', FAMILY_ID),
+        where('participants', 'array-contains', activeUid),
+        limit(40)
+      );
+      unsubConversations = onSnapshot(
+        qConversations,
+        (snap) => {
+          const nextTimestamps = new Map<string, number>();
+          const newAlerts: AppNotificationItem[] = [];
 
-        for (const docSnap of snap.docs) {
-          const conv = docSnap.data() as Omit<Conversation, 'id'>;
-          const updatedSec =
-            (conv.updatedAt as { seconds?: number } | undefined)?.seconds || 0;
-          nextTimestamps.set(docSnap.id, updatedSec);
+          for (const docSnap of snap.docs) {
+            const conv = docSnap.data() as Omit<Conversation, 'id'>;
+            const updatedSec =
+              (conv.updatedAt as { seconds?: number } | undefined)?.seconds || 0;
+            nextTimestamps.set(docSnap.id, updatedSec);
 
-          if (
-            convHydratedRef.current &&
-            !snap.metadata.hasPendingWrites &&
-            conv.lastSenderUid !== activeUid
-          ) {
-            const prevSec = prevConvTimestampsRef.current.get(docSnap.id);
-            if (prevSec === undefined || updatedSec > prevSec) {
-              const senderPeer = directoryRef.current.find(
-                (d) => d.uid === conv.lastSenderUid
-              );
-              const senderName = senderPeer?.displayName || 'Familiar Ne Nkanga';
-              newAlerts.push({
-                id: `msg_${docSnap.id}_${updatedSec || Date.now()}`,
-                type: 'message',
-                title: `Nova mensagem de ${senderName}`,
-                body: conv.lastMessage || 'Nova mensagem recebida.',
-                timestamp: Date.now(),
-                read: false,
-                peerUid: conv.lastSenderUid,
-              });
+            if (
+              convHydratedRef.current &&
+              !snap.metadata.hasPendingWrites &&
+              conv.lastSenderUid !== activeUid
+            ) {
+              const prevSec = prevConvTimestampsRef.current.get(docSnap.id);
+              if (prevSec === undefined || updatedSec > prevSec) {
+                const senderPeer = directoryRef.current.find(
+                  (d) => d.uid === conv.lastSenderUid
+                );
+                const senderName = senderPeer?.displayName || 'Familiar Ne Nkanga';
+                newAlerts.push({
+                  id: `msg_${docSnap.id}_${updatedSec || Date.now()}`,
+                  type: 'message',
+                  title: `Nova mensagem de ${senderName}`,
+                  body: conv.lastMessage || 'Nova mensagem recebida.',
+                  timestamp: Date.now(),
+                  read: false,
+                  peerUid: conv.lastSenderUid,
+                });
+              }
             }
           }
-        }
 
-        prevConvTimestampsRef.current = nextTimestamps;
-        if (!snap.metadata.fromCache || snap.docs.length > 0) {
-          convHydratedRef.current = true;
-        }
+          prevConvTimestampsRef.current = nextTimestamps;
+          if (!snap.metadata.fromCache || snap.docs.length > 0) {
+            convHydratedRef.current = true;
+          }
 
-        if (newAlerts.length > 0) {
-          setNotifications((prev) => [...newAlerts, ...prev].slice(0, 30));
-          playMessageNotificationSound();
-        }
-      },
-      () => undefined
-    );
+          if (newAlerts.length > 0) {
+            setNotifications((prev) => [...newAlerts, ...prev].slice(0, 30));
+            playMessageNotificationSound();
+          }
+        },
+        () => undefined
+      );
+    }
 
     const qPosts = query(
       collection(db, 'posts'),
@@ -946,6 +972,33 @@ function FamilyPlatformApp() {
       (err) => console.warn('communications snapshot warning:', err.message)
     );
 
+    // Pending social posts (all for Admin/Elder, own submissions for non-core)
+    const qPendingPosts =
+      activeRole === 'super_admin' || activeRole === 'elder'
+        ? query(
+            collection(db, 'pendingPosts'),
+            where('familyId', '==', FAMILY_ID),
+            limit(100)
+          )
+        : query(
+            collection(db, 'pendingPosts'),
+            where('familyId', '==', FAMILY_ID),
+            where('authorUid', '==', activeUid),
+            limit(40)
+          );
+    const unsubPendingPosts = onSnapshot(
+      qPendingPosts,
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PendingPost, 'id'>),
+        }));
+        setPendingPosts(list);
+        writeOfflineSnapshot('pendingPosts', list);
+      },
+      () => undefined
+    );
+
     // Core Family Members Only: civil registry, finances, official docs, protected file requests, death reports, kinship assertions
     let unsubMembers: (() => void) | undefined;
     let unsubContribs: (() => void) | undefined;
@@ -959,32 +1012,23 @@ function FamilyPlatformApp() {
     let unsubFileReqs: (() => void) | undefined;
     let unsubDeathReports: (() => void) | undefined;
 
-    const qMemberDocs = isCoreFamilyMember
-      ? query(
+    if (isCoreFamilyMember) {
+      unsubMemberDocs = onSnapshot(
+        query(
           collection(db, 'memberDocuments'),
           where('familyId', '==', FAMILY_ID),
           limit(200)
-        )
-      : query(
-          collection(db, 'memberDocuments'),
-          where('familyId', '==', FAMILY_ID),
-          where('uploadedByUid', '==', activeUid),
-          limit(80)
-        );
-    unsubMemberDocs = onSnapshot(
-      qMemberDocs,
-      (snap) => {
-        const list = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<MemberUploadedDocument, 'id'>),
-        }));
-        setMemberDocuments(list);
-        writeOfflineSnapshot('memberDocuments', list);
-      },
-      (err) => console.warn('memberDocuments snapshot warning:', err.message)
-    );
-
-    if (isCoreFamilyMember) {
+        ),
+        (snap) => {
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<MemberUploadedDocument, 'id'>),
+          }));
+          setMemberDocuments(list);
+          writeOfflineSnapshot('memberDocuments', list);
+        },
+        (err) => console.warn('memberDocuments snapshot warning:', err.message)
+      );
       unsubMembers = onSnapshot(
         query(collection(db, 'members'), where('familyId', '==', FAMILY_ID), limit(250)),
         (snap) => {
@@ -1142,31 +1186,14 @@ function FamilyPlatformApp() {
       setMembers([]);
       setContributions([]);
       setExpenses([]);
+      setLoans([]);
       setEnterprises([]);
       setDocuments([]);
+      setMemberDocuments([]);
       setStories([]);
       setFileRequests([]);
       setDeathReports([]);
       setKinshipAssertions([]);
-
-      // Debtors outside core lineage can view their own debts & accumulated interest
-      unsubLoans = onSnapshot(
-        query(
-          collection(db, 'loans'),
-          where('familyId', '==', FAMILY_ID),
-          where('debtorUid', '==', activeUid),
-          limit(50)
-        ),
-        (snap) => {
-          const list = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<FamilyLoan, 'id'>),
-          }));
-          setLoans(list);
-          writeOfflineSnapshot('loans', list);
-        },
-        () => undefined
-      );
     }
 
     const qPasswordReqs =
@@ -1213,8 +1240,9 @@ function FamilyPlatformApp() {
 
     return () => {
       unsubDirectory();
-      unsubConversations();
+      if (unsubConversations) unsubConversations();
       unsubPosts();
+      unsubPendingPosts();
       unsubEvents();
       unsubComms();
       if (unsubMembers) unsubMembers();
@@ -1232,6 +1260,43 @@ function FamilyPlatformApp() {
       if (unsubPending) unsubPending();
     };
   }, [authReady, activeUid, activeRole, isCoreFamilyMember, firebaseUser]);
+
+  // Cache registered family names, villages, and non-PII person directory locally for autocomplete across signup, profile, and members
+  useEffect(() => {
+    const knownNames = extractUniqueFamilyNames(members, directory, settings);
+    cacheKnownFamilyNames(knownNames);
+
+    const knownVillages = extractUniqueVillages(members, directory, settings);
+    cacheKnownVillages(knownVillages);
+
+    const personEntries = [
+      ...members.map((m) => ({
+        fullName: m.fullName,
+        familyName: m.familyName || 'Ne Nkanga',
+        originVillage: m.originVillage || 'Tanga',
+        gender: m.gender,
+        country: m.country || 'Angola',
+        provinceOrCity: m.provinceOrCity || 'Luanda',
+        fatherName: m.fatherName,
+        motherName: m.motherName,
+        generation: m.generation || 2,
+        lineageType: m.lineageType || 'familia_materna',
+        vitalStatus: m.vitalStatus || 'alive',
+      })),
+      ...directory.map((d) => ({
+        fullName: d.displayName,
+        familyName: d.familyName || 'Ne Nkanga',
+        originVillage: d.village || 'Tanga',
+        gender: 'M' as const,
+        country: d.country || 'Angola',
+        provinceOrCity: d.provinceOrCity || 'Luanda',
+        generation: d.lineageType === 'neto_geracao' ? 3 : 2,
+        lineageType: d.lineageType || 'familia_materna',
+        vitalStatus: 'alive' as const,
+      })),
+    ];
+    cacheKnownPersonEntries(personEntries);
+  }, [members, directory, settings]);
 
   // 4b. Automatically ensure General Admin & active core family members exist in `members` with their lineage & generation
   useEffect(() => {
@@ -1378,12 +1443,19 @@ function FamilyPlatformApp() {
             if (!refreshed?.emailVerified) {
               return false;
             }
+            await refreshed.getIdToken(true);
             setFirebaseUser(refreshed);
             const snap = await getDoc(doc(db, 'users', refreshed.uid));
             if (snap.exists()) {
               const fresh = snap.data() as UserAccount;
               cacheUserAccount(fresh);
               setUserAccount(fresh);
+              void recordAuditLog(
+                { uid: refreshed.uid, displayName: fresh.displayName, role: fresh.role },
+                'EMAIL_VERIFICADO',
+                `Verificação de e-mail concluída por ${fresh.displayName}`,
+                refreshed.uid
+              );
             } else {
               window.location.reload();
             }
@@ -1584,7 +1656,7 @@ function FamilyPlatformApp() {
         village={settings.village}
         logoImageUrl={settings.logoImageUrl}
         isCoreFamilyMember={isCoreFamilyMember}
-        hasPersonalDebts={loans.length > 0}
+        hasPersonalDebts={false}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
@@ -1785,6 +1857,8 @@ function FamilyPlatformApp() {
               currentUser={activeAccount}
               directory={directory}
               members={members}
+              isCoreFamilyMember={isCoreFamilyMember}
+              pendingPosts={pendingPosts}
               focusPostId={jumpPostId}
               focusChatPeerUid={jumpChatPeerUid}
               onClearFocusPost={() => setJumpPostId(null)}
@@ -1796,24 +1870,35 @@ function FamilyPlatformApp() {
             />
           )}
 
-          {activeSection === 'caixa' && (
-            <TreasuryModule
-              members={members}
-              directory={directory}
-              contributions={contributions}
-              expenses={expenses}
-              loans={loans}
-              events={events}
-              enterprises={enterprises}
-              settings={settings}
-              currentUid={activeAccount.uid}
-              currentUserName={activeAccount.displayName}
-              userRole={activeAccount.role}
-              canDownloadProtectedFiles={canDownloadProtectedFiles}
-              isCoreFamilyMember={isCoreFamilyMember}
-              onRequestFileAccess={() => setActiveSection('documentos')}
-            />
-          )}
+          {activeSection === 'caixa' &&
+            (isCoreFamilyMember ? (
+              <TreasuryModule
+                members={members}
+                directory={directory}
+                contributions={contributions}
+                expenses={expenses}
+                loans={loans}
+                events={events}
+                enterprises={enterprises}
+                settings={settings}
+                currentUid={activeAccount.uid}
+                currentUserName={activeAccount.displayName}
+                userRole={activeAccount.role}
+                canDownloadProtectedFiles={canDownloadProtectedFiles}
+                isCoreFamilyMember={isCoreFamilyMember}
+                onRequestFileAccess={() => setActiveSection('documentos')}
+              />
+            ) : (
+              <div className="bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center space-y-3 max-w-xl mx-auto">
+                <Lock className="w-8 h-8 text-[#0A2E6E] mx-auto" />
+                <h2 className="text-lg font-bold text-[#0A2E6E]">
+                  Caixa da Família Restrita
+                </h2>
+                <p className="text-sm text-slate-600">
+                  Contas de Amigo ou Convidado não têm acesso à Caixa nem aos Documentos da família.
+                </p>
+              </div>
+            ))}
 
           {activeSection === 'eventos' && (
             <EventsHistoryModule
@@ -1839,39 +1924,61 @@ function FamilyPlatformApp() {
             />
           )}
 
-          {activeSection === 'historias' && (
-            <StoriesModule
-              stories={stories}
-              members={members}
-              settings={settings}
-              currentUid={activeAccount.uid}
-              authorName={activeAccount.displayName}
-              userRole={activeAccount.role}
-              isCoreFamilyMember={isCoreFamilyMember}
-            />
-          )}
+          {activeSection === 'historias' &&
+            (isCoreFamilyMember ? (
+              <StoriesModule
+                stories={stories}
+                members={members}
+                settings={settings}
+                currentUid={activeAccount.uid}
+                authorName={activeAccount.displayName}
+                userRole={activeAccount.role}
+                isCoreFamilyMember={isCoreFamilyMember}
+              />
+            ) : (
+              <div className="bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center space-y-3 max-w-xl mx-auto">
+                <Lock className="w-8 h-8 text-[#0A2E6E] mx-auto" />
+                <h2 className="text-lg font-bold text-[#0A2E6E]">
+                  Histórias Exclusivas da Família
+                </h2>
+                <p className="text-sm text-slate-600">
+                  Esta área destina-se apenas aos membros familiares. Utilize a Rede Social para acompanhar e reagir às publicações.
+                </p>
+              </div>
+            ))}
 
-          {activeSection === 'documentos' && (
-            <DocumentsModule
-              members={members}
-              contributions={contributions}
-              expenses={expenses}
-              loans={loans}
-              enterprises={enterprises}
-              events={events}
-              stories={stories}
-              documents={documents}
-              memberDocuments={memberDocuments}
-              kinshipAssertions={kinshipAssertions}
-              posts={posts}
-              settings={settings}
-              currentUser={activeAccount}
-              canDownloadProtectedFiles={canDownloadProtectedFiles}
-              isCoreFamilyMember={isCoreFamilyMember}
-              fileRequests={fileRequests}
-              activeReleaseExpiresAt={activeReleaseExpiresAt}
-            />
-          )}
+          {activeSection === 'documentos' &&
+            (isCoreFamilyMember ? (
+              <DocumentsModule
+                members={members}
+                contributions={contributions}
+                expenses={expenses}
+                loans={loans}
+                enterprises={enterprises}
+                events={events}
+                stories={stories}
+                documents={documents}
+                memberDocuments={memberDocuments}
+                kinshipAssertions={kinshipAssertions}
+                posts={posts}
+                settings={settings}
+                currentUser={activeAccount}
+                canDownloadProtectedFiles={canDownloadProtectedFiles}
+                isCoreFamilyMember={isCoreFamilyMember}
+                fileRequests={fileRequests}
+                activeReleaseExpiresAt={activeReleaseExpiresAt}
+              />
+            ) : (
+              <div className="bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center space-y-3 max-w-xl mx-auto">
+                <Lock className="w-8 h-8 text-[#0A2E6E] mx-auto" />
+                <h2 className="text-lg font-bold text-[#0A2E6E]">
+                  Documentos Restritos à Família
+                </h2>
+                <p className="text-sm text-slate-600">
+                  Contas de Amigo ou Convidado não têm acesso aos documentos oficiais nem ao arquivo da família.
+                </p>
+              </div>
+            ))}
 
           {activeSection === 'comunicacoes' && (
             <CommunicationsModule
