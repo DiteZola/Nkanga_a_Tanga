@@ -3,6 +3,7 @@ import {
   BookOpen,
   Calendar,
   FileText,
+  Leaf,
   MessageSquare,
   Search,
   Sparkles,
@@ -10,6 +11,11 @@ import {
   X,
 } from 'lucide-react';
 import { normalizeText } from '../lib/antiDuplication';
+import {
+  buildPrivacyViewer,
+  isEventVisibleToViewer,
+  isPostVisibleToViewer,
+} from '../lib/privacyFilter';
 import {
   FamilyCommunication,
   FamilyDocument,
@@ -21,6 +27,9 @@ import {
   MemberUploadedDocument,
   NavSection,
   SocialPost,
+  TraditionalDisease,
+  TraditionalRemedy,
+  UserAccount,
 } from '../types/family';
 
 export interface GlobalSearchSelection {
@@ -35,10 +44,13 @@ interface HeaderGlobalSearchProps {
   posts: SocialPost[];
   events: FamilyEvent[];
   stories?: FamilyStory[];
+  remedies?: TraditionalRemedy[];
+  diseases?: TraditionalDisease[];
   documents: FamilyDocument[];
   memberDocuments?: MemberUploadedDocument[];
   kinshipAssertions?: KinshipAssertion[];
   communications: FamilyCommunication[];
+  currentUser?: UserAccount | null;
   isCoreFamilyMember: boolean;
   onSelectResult: (target: GlobalSearchSelection) => void;
 }
@@ -52,6 +64,7 @@ interface SearchResultItem {
     | 'Publicação'
     | 'Evento'
     | 'História'
+    | 'Receita Tradicional'
     | 'Documento'
     | 'Comunicação';
   title: string;
@@ -68,16 +81,23 @@ export const HeaderGlobalSearch: React.FC<HeaderGlobalSearchProps> = ({
   posts,
   events,
   stories = [],
+  remedies = [],
+  diseases = [],
   documents,
   memberDocuments = [],
   kinshipAssertions = [],
   communications,
+  currentUser = null,
   isCoreFamilyMember,
   onSelectResult,
 }) => {
   const [queryText, setQueryText] = useState('');
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const privacyViewer = useMemo(
+    () => buildPrivacyViewer(currentUser, members),
+    [currentUser, members]
+  );
 
   const results = useMemo<SearchResultItem[]>(() => {
     const q = normalizeText(queryText);
@@ -148,6 +168,7 @@ export const HeaderGlobalSearch: React.FC<HeaderGlobalSearchProps> = ({
     }
 
     for (const p of posts) {
+      if (!isPostVisibleToViewer(p, privacyViewer)) continue;
       const hay = normalizeText(
         `${p.title || ''} ${p.content} ${p.authorName} ${p.authorLocation || ''} ${(p.mentionedNames || []).join(' ')}`
       );
@@ -165,6 +186,7 @@ export const HeaderGlobalSearch: React.FC<HeaderGlobalSearchProps> = ({
     }
 
     for (const ev of events) {
+      if (!isEventVisibleToViewer(ev, privacyViewer)) continue;
       const hay = normalizeText(
         `${ev.title} ${ev.summary} ${ev.location} ${ev.eventType} ${ev.date}`
       );
@@ -195,6 +217,23 @@ export const HeaderGlobalSearch: React.FC<HeaderGlobalSearchProps> = ({
             subtitle: `${st.category} · ${st.eraOrDate}${st.village ? ` · Aldeia ${st.village}` : ''}`,
             section: 'historias',
             icon: BookOpen,
+          });
+        }
+      }
+
+      for (const rem of remedies) {
+        const dis = diseases.find((d) => d.id === rem.diseaseId);
+        const hay = normalizeText(
+          `${rem.title} ${rem.diseaseName || dis?.name || ''} ${rem.ingredients} ${rem.preparation} ${rem.dosage} ${rem.notes || ''}`
+        );
+        if (hay.includes(q)) {
+          items.push({
+            key: `rem_${rem.id}`,
+            category: 'Receita Tradicional',
+            title: rem.title,
+            subtitle: `${rem.diseaseName || dis?.name || 'Tratamento'} · ${rem.dosage.slice(0, 55)}`,
+            section: 'receitas',
+            icon: Leaf,
           });
         }
       }
@@ -255,10 +294,13 @@ export const HeaderGlobalSearch: React.FC<HeaderGlobalSearchProps> = ({
     posts,
     events,
     stories,
+    remedies,
+    diseases,
     documents,
     memberDocuments,
     kinshipAssertions,
     communications,
+    privacyViewer,
     isCoreFamilyMember,
   ]);
 

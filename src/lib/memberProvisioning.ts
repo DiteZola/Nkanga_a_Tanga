@@ -1,11 +1,11 @@
-import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { deleteDoc, doc, getDoc, getDocFromServer, serverTimestamp, setDoc, writeBatch } from 'firebase/firestore';
 import {
   buildDocumentHash,
   buildIdentitySignature,
   normalizeText,
   sanitizeField,
 } from './antiDuplication';
-import { db } from './firebase';
+import { auth, db } from './firebase';
 import { LINEAGE_DEFINITIONS, inferLineageFromAncestry } from './lineage';
 import {
   FAMILY_ID,
@@ -26,6 +26,10 @@ export async function ensureLinkedFamilyMemberForUser(
   settings: FamilySettings,
   actorUid?: string
 ): Promise<string | null> {
+  if (typeof navigator !== 'undefined' && navigator.onLine && !auth.currentUser) {
+    return user.linkedMemberId || null;
+  }
+
   const lineage: LineageType = user.lineageType || 'familia_materna';
   const category = user.profileCategory || LINEAGE_DEFINITIONS[lineage].profileCategory;
 
@@ -55,7 +59,7 @@ export async function ensureLinkedFamilyMemberForUser(
       }
       if (
         !matchedExisting.linkedUid &&
-        (matchedExisting.createdBy === (actorUid || user.uid) ||
+        (matchedExisting.createdBy === (actorUid || auth.currentUser?.uid || user.uid) ||
           user.role === 'super_admin' ||
           user.role === 'elder' ||
           user.role === 'secretary')
@@ -64,7 +68,7 @@ export async function ensureLinkedFamilyMemberForUser(
           linkedUid: user.uid,
           platformAccessStatus: 'active_user',
           ...(user.username && !matchedExisting.username ? { username: user.username } : {}),
-          ...(user.photoUrl && !matchedExisting.photoUrl ? { photoUrl: user.photoUrl } : {}),
+          ...(user.photoUrl && !matchedExisting.photoUrl ? { photoUrl: user.photoUrl.slice(0, 400) } : {}),
           updatedAt: now,
         });
       }
@@ -81,13 +85,32 @@ export async function ensureLinkedFamilyMemberForUser(
       : '1980-01-01';
 
   const identitySignature = await buildIdentitySignature(cleanName, cleanBirthDate);
-  const existingSigSnap = await getDoc(
-    doc(db, 'memberIdentityIndex', identitySignature)
-  );
+  const readIdx = async (key: string) => {
+    const ref = doc(db, 'memberIdentityIndex', key);
+    if (typeof navigator !== 'undefined' && navigator.onLine) {
+      try {
+        return await getDocFromServer(ref);
+      } catch {
+        return await getDoc(ref);
+      }
+    }
+    return await getDoc(ref);
+  };
+  const checkMemberExists = async (mId?: string) => {
+    if (!mId) return false;
+    if (existingMembers.some((m) => m.id === mId)) return true;
+    try {
+      const snap = await getDocFromServer(doc(db, 'members', mId));
+      return snap.exists();
+    } catch {
+      return false;
+    }
+  };
 
+  const existingSigSnap = await readIdx(identitySignature);
   if (existingSigSnap.exists()) {
     const existingMemberId = existingSigSnap.data().memberId as string | undefined;
-    if (existingMemberId) {
+    if (existingMemberId && (await checkMemberExists(existingMemberId))) {
       const batch = writeBatch(db);
       batch.update(doc(db, 'users', user.uid), {
         linkedMemberId: existingMemberId,
@@ -100,10 +123,10 @@ export async function ensureLinkedFamilyMemberForUser(
 
   const docHash = user.documentNumber ? await buildDocumentHash(user.documentNumber) : '';
   if (docHash) {
-    const existingDocSnap = await getDoc(doc(db, 'memberIdentityIndex', docHash));
+    const existingDocSnap = await readIdx(docHash);
     if (existingDocSnap.exists()) {
       const existingMemberId = existingDocSnap.data().memberId as string | undefined;
-      if (existingMemberId) {
+      if (existingMemberId && (await checkMemberExists(existingMemberId))) {
         const batch = writeBatch(db);
         batch.update(doc(db, 'users', user.uid), {
           linkedMemberId: existingMemberId,
@@ -154,22 +177,51 @@ export async function ensureLinkedFamilyMemberForUser(
       fallback: 'familia_materna',
     }).lineageType;
 
-  const cleanCountry = sanitizeField(user.country || settings.country || 'Angola', 80) || 'Angola';
+  const rawCountry = sanitizeField(user.country || settings.country || 'Angola', 80);
+  const cleanCountry = rawCountry.length >= 2 ? rawCountry : 'Angola';
   const residesInAngola = cleanCountry.trim().toLowerCase() === 'angola';
-  const cleanCity =
-    sanitizeField(
-      user.provinceOrCity || user.village || settings.region || 'Zaire',
-      100
-    ) || 'Zaire';
-  const cleanVillage = sanitizeField(user.village || settings.village || 'Tanga', 80) || 'Tanga';
+  const rawCity = sanitizeField(
+    user.provinceOrCity || user.village || settings.region || 'Zaire',
+    100
+  );
+  const cleanCity = rawCity.length >= 2 ? rawCity : 'Zaire';
+  const rawVillage = sanitizeField(user.village || settings.village || 'Tanga', 80);
+  const cleanVillage = rawVillage.length >= 2 ? rawVillage : 'Tanga';
   const cleanMunicipality = sanitizeField(user.municipality || '', 100);
-  const cleanFamilyName =
-    sanitizeField(user.familyName || settings.familyName || 'Ne Nkanga', 80) || 'Ne Nkanga';
+  const rawFamily = sanitizeField(user.familyName || settings.familyName || 'Ne Nkanga', 80);
+  const cleanFamilyName = rawFamily.length >= 2 ? rawFamily : 'Ne Nkanga';
 
   const memberId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const memberCode = `NNK-${String(existingMembers.length + 1).padStart(3, '0')}`;
   const now = serverTimestamp();
-  const ownerUid = actorUid || user.uid;
+  const ownerUid = actorUid || auth.currentUser?.uid || user.uid;
+
+  const createdLockIds: string[] = [];
+  await setDoc(doc(db, 'memberIdentityIndex', identitySignature), {
+    familyId: FAMILY_ID,
+    indexType: 'signature',
+    memberId,
+    fullName: cleanName,
+    country: cleanCountry,
+    provinceOrCity: cleanCity,
+    createdBy: ownerUid,
+    createdAt: serverTimestamp(),
+  });
+  createdLockIds.push(identitySignature);
+
+  if (docHash) {
+    await setDoc(doc(db, 'memberIdentityIndex', docHash), {
+      familyId: FAMILY_ID,
+      indexType: 'document',
+      memberId,
+      fullName: cleanName,
+      country: cleanCountry,
+      provinceOrCity: cleanCity,
+      createdBy: ownerUid,
+      createdAt: serverTimestamp(),
+    });
+    createdLockIds.push(docHash);
+  }
 
   const batch = writeBatch(db);
   batch.set(doc(db, 'members', memberId), {
@@ -225,30 +277,6 @@ export async function ensureLinkedFamilyMemberForUser(
     updatedAt: now,
   });
 
-  batch.set(doc(db, 'memberIdentityIndex', identitySignature), {
-    familyId: FAMILY_ID,
-    indexType: 'signature',
-    memberId,
-    fullName: cleanName,
-    country: cleanCountry,
-    provinceOrCity: cleanCity,
-    createdBy: ownerUid,
-    createdAt: now,
-  });
-
-  if (docHash) {
-    batch.set(doc(db, 'memberIdentityIndex', docHash), {
-      familyId: FAMILY_ID,
-      indexType: 'document',
-      memberId,
-      fullName: cleanName,
-      country: cleanCountry,
-      provinceOrCity: cleanCity,
-      createdBy: ownerUid,
-      createdAt: now,
-    });
-  }
-
   batch.set(doc(db, 'memberContacts', memberId), {
     familyId: FAMILY_ID,
     memberId,
@@ -269,6 +297,13 @@ export async function ensureLinkedFamilyMemberForUser(
     updatedAt: now,
   });
 
-  await batch.commit();
+  try {
+    await batch.commit();
+  } catch (err) {
+    await Promise.allSettled(
+      createdLockIds.map((lId) => deleteDoc(doc(db, 'memberIdentityIndex', lId)))
+    );
+    throw err;
+  }
   return memberId;
 }

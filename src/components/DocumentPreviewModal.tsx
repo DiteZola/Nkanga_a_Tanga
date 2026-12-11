@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { normalizeText } from '../lib/antiDuplication';
 import { AuditActor, recordAuditLog } from '../lib/auditLogger';
+import { formatChronologicalSlicesText } from '../lib/chronology';
 import {
   compareDateAsc,
   fetchEventCommentsMap,
@@ -28,9 +29,14 @@ import {
   generateMembersPDF,
   generateOfficialElderDossierPDF,
   generateSingleStoryPDF,
+  generateTraditionalRemediesPDF,
   generateTreasuryPDF,
   getPostSortDate,
 } from '../lib/pdfGenerator';
+import {
+  isEventEligibleForFamilyDossier,
+  isPostEligibleForFamilyDossier,
+} from '../lib/privacyFilter';
 import {
   EditablePreviewComment,
   EditablePreviewEntry,
@@ -84,6 +90,11 @@ const VARIANT_LABELS: Record<
   story: {
     badge: 'CRÓNICA & HISTÓRIA ORAL',
     headerBg: 'bg-purple-900',
+    accentText: 'text-[#F4B400]',
+  },
+  remedies: {
+    badge: 'MEDICINA TRADICIONAL',
+    headerBg: 'bg-emerald-900',
     accentText: 'text-[#F4B400]',
   },
 };
@@ -165,13 +176,62 @@ function buildInitialDraft(
     };
   }
 
+  if (payload.kind === 'remedies') {
+    const sortedRemedies = [...(payload.remedies || [])].sort((a, b) => {
+      const byDisease = (a.diseaseName || '').localeCompare(b.diseaseName || '', 'pt');
+      if (byDisease !== 0) return byDisease;
+      return (a.title || '').localeCompare(b.title || '', 'pt');
+    });
+    const entries: EditablePreviewEntry[] = sortedRemedies.map((r) => ({
+      id: `remedy:${r.id}`,
+      kind: 'remedy',
+      title: r.title,
+      date: r.diseaseName,
+      subtitle: r.originOrSource || r.authorName,
+      body: [
+        `Ingredientes & Plantas:\n${r.ingredients}`,
+        `Modo de Preparação:\n${r.preparation}`,
+        `Dosagem & Administração:\n${r.dosage}`,
+        r.notes?.trim() ? `Notas & Cuidados:\n${r.notes.trim()}` : null,
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+      comments: [],
+      photos: r.photoUrl
+        ? [
+            {
+              id: `rem_ph_${r.id}`,
+              url: r.photoUrl,
+              caption: `${r.title} — ${r.diseaseName}`,
+              sourceLabel: r.diseaseName,
+            },
+          ]
+        : [],
+    }));
+    const photos: EditablePreviewPhoto[] = sortedRemedies
+      .filter((r) => Boolean(r.photoUrl))
+      .map((r) => ({
+        id: `rem_gal_${r.id}`,
+        url: r.photoUrl!,
+        caption: `${r.title} — ${r.diseaseName}`,
+        sourceLabel: r.diseaseName,
+      }));
+    return {
+      kind: 'remedies',
+      documentTitle: 'Caderno Oficial de Receitas & Medicina Tradicional',
+      documentSubtitle: `Saberes Ancestrais da Família ${settings.familyName} — Aldeia ${settings.village}`,
+      entries,
+      photos,
+    };
+  }
+
   if (payload.kind === 'story' && payload.story) {
     const s = payload.story;
     return {
       kind: 'story',
       documentTitle: s.title,
       documentSubtitle: `${s.category} · Época/Data: ${s.eraOrDate} · ${s.village || s.location || settings.village}`,
-      narrativeText: s.body || '',
+      narrativeText: formatChronologicalSlicesText(s.body || '', s.eraOrDate),
       photos: (s.photos || []).map((ph, idx) => ({
         id: `story_ph_${idx}`,
         url: ph.url,
@@ -228,7 +288,7 @@ function buildInitialDraft(
       kind: 'event',
       documentTitle: 'Relatório Oficial do Evento & Lista de Presenças',
       documentSubtitle: `${ev.title} · ${ev.date} · ${ev.location}`,
-      narrativeText: ev.summary || '',
+      narrativeText: formatChronologicalSlicesText(ev.summary || '', ev.date),
       rows,
       comments,
       photos,
@@ -275,44 +335,92 @@ function buildInitialDraft(
       }
     }
 
-    const matchedEvents = (payload.events || []).filter((ev) => {
-      const textHay = normalizeText(`${ev.title} ${ev.summary}`);
-      return (
-        matchedEventIds.has(ev.id) ||
-        (normMemberName.length >= 4 && textHay.includes(normMemberName)) ||
-        (normCode.length >= 4 && textHay.includes(normCode))
-      );
-    });
+    const matchedEvents = [...(payload.events || [])]
+      .filter((ev) => {
+        const textHay = normalizeText(`${ev.title} ${ev.summary}`);
+        return (
+          matchedEventIds.has(ev.id) ||
+          (ev.relatedMemberIds || []).includes(member.id) ||
+          (ev.mentionedMemberIds || []).includes(member.id) ||
+          (ev.visibleToMemberIds || []).includes(member.id) ||
+          (member.linkedUid &&
+            (ev.createdBy === member.linkedUid ||
+              (ev.mentionedUids || []).includes(member.linkedUid) ||
+              (ev.visibleToUids || []).includes(member.linkedUid))) ||
+          (ev.mentionedNames || []).some((n) => normalizeText(n) === normMemberName) ||
+          (ev.relatedMemberNames || []).some((n) => normalizeText(n) === normMemberName) ||
+          (normMemberName.length >= 4 && textHay.includes(normMemberName)) ||
+          (normCode.length >= 4 && textHay.includes(normCode))
+        );
+      })
+      .sort((a, b) => compareDateAsc(a.date, b.date));
 
     const taggedPosts = [...(payload.posts || [])]
       .filter(
         (p) =>
           (p.relatedMemberIds || []).includes(member.id) ||
           (p.mentionedMemberIds || []).includes(member.id) ||
+          (p.visibleToMemberIds || []).includes(member.id) ||
           (member.linkedUid &&
-            (p.authorUid === member.linkedUid || (p.mentionedUids || []).includes(member.linkedUid))) ||
-          (p.mentionedNames || []).some((n) => normalizeText(n) === normMemberName)
+            (p.authorUid === member.linkedUid ||
+              (p.mentionedUids || []).includes(member.linkedUid) ||
+              (p.visibleToUids || []).includes(member.linkedUid))) ||
+          (p.mentionedNames || []).some((n) => normalizeText(n) === normMemberName) ||
+          (p.relatedMemberNames || []).some((n) => normalizeText(n) === normMemberName) ||
+          (normMemberName.length >= 4 &&
+            normalizeText(`${p.title || ''} ${p.content}`).includes(`@${normMemberName}`))
       )
       .sort((a, b) => compareDateAsc(getPostSortDate(a), getPostSortDate(b)));
 
-    const entries: EditablePreviewEntry[] = taggedPosts.map((p) => {
-      const sortDate = getPostSortDate(p);
-      return {
-        id: `post:${p.id}`,
-        kind: 'post',
-        title: p.title?.trim() || `Publicação de ${p.authorName}`,
-        date: sortDate !== '9999-99-99' ? sortDate : 'Sem data',
-        subtitle: p.authorName,
-        body: p.content || '',
-        comments: (postCommentsMap[p.id] || []).map((c) => ({
+    const entries: EditablePreviewEntry[] = [
+      ...matchedEvents.map((ev) => ({
+        id: `event:${ev.id}`,
+        kind: 'event' as const,
+        title: ev.title,
+        date: ev.date,
+        subtitle: `${ev.eventType} · ${ev.location}${ev.visibility === 'private_mentions' ? ' · Privado' : ''}`,
+        body: formatChronologicalSlicesText(ev.summary || '', ev.date),
+        comments: (eventCommentsMap[ev.id] || []).map((c) => ({
           id: c.id,
           authorName: c.authorName,
           dateLabel: formatCommentDateLabel(c.createdAt),
           text: c.text,
         })),
         photos: [],
-      };
-    });
+      })),
+      ...memberStories.map((s) => ({
+        id: `story:${s.id}`,
+        kind: 'story' as const,
+        title: s.title,
+        date: s.eraOrDate,
+        subtitle: `${s.category}${s.narrator ? ` · Narr.: ${s.narrator}` : ''}`,
+        body: formatChronologicalSlicesText(s.body || '', s.eraOrDate),
+        comments: [],
+        photos: [],
+      })),
+      ...taggedPosts.map((p) => {
+        const sortDate = getPostSortDate(p);
+        const dateLabel = sortDate !== '9999-99-99' ? sortDate : 'Sem data';
+        return {
+          id: `post:${p.id}`,
+          kind: 'post' as const,
+          title: p.title?.trim() || `Publicação de ${p.authorName}`,
+          date: dateLabel,
+          subtitle: `${p.authorName}${p.visibility === 'private_mentions' ? ' · Privada' : ''}`,
+          body: formatChronologicalSlicesText(
+            p.content || '',
+            dateLabel !== 'Sem data' ? dateLabel : undefined
+          ),
+          comments: (postCommentsMap[p.id] || []).map((c) => ({
+            id: c.id,
+            authorName: c.authorName,
+            dateLabel: formatCommentDateLabel(c.createdAt),
+            text: c.text,
+          })),
+          photos: [],
+        };
+      }),
+    ].sort((a, b) => compareDateAsc(a.date, b.date));
 
     const rawPhotos: EditablePreviewPhoto[] = [];
     for (const s of memberStories) {
@@ -329,13 +437,17 @@ function buildInitialDraft(
       }
     }
     for (const p of taggedPosts) {
-      if (p.approvedForOfficialDoc) {
+      if (p.approvedForOfficialDoc || p.visibility === 'private_mentions') {
         const urls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
         urls.forEach((url, idx) => {
           rawPhotos.push({
             id: `m_po_${p.id}_${idx}`,
             url,
-            caption: p.photoCaptions?.[idx] || p.title || p.content.slice(0, 72) || p.authorName,
+            caption:
+              p.photoCaptions?.[idx]?.trim() ||
+              p.title?.trim() ||
+              formatChronologicalSlicesText(p.content) ||
+              p.authorName,
             sourceLabel: p.title ? `${p.title} (${p.authorName})` : p.authorName,
             date: getPostSortDate(p),
           });
@@ -343,12 +455,12 @@ function buildInitialDraft(
       }
     }
     for (const ev of matchedEvents) {
-      if (ev.approvedForOfficialDoc !== false && ev.imageUrls?.length) {
+      if ((ev.approvedForOfficialDoc !== false || ev.visibility === 'private_mentions') && ev.imageUrls?.length) {
         ev.imageUrls.forEach((url, idx) => {
           rawPhotos.push({
             id: `m_ev_${ev.id}_${idx}`,
             url,
-            caption: ev.photoCaptions?.[idx] || ev.title,
+            caption: ev.photoCaptions?.[idx]?.trim() || ev.title,
             sourceLabel: ev.title,
             date: ev.date,
           });
@@ -356,7 +468,7 @@ function buildInitialDraft(
       }
     }
     for (const d of personalDocs) {
-      if (d.fileType === 'image' && d.approvedForOfficialDoc) {
+      if (d.fileType === 'image' && (d.approvedForOfficialDoc !== false || d.scope === 'self')) {
         rawPhotos.push({
           id: `m_dc_${d.id}`,
           url: d.fileUrl,
@@ -373,15 +485,20 @@ function buildInitialDraft(
       kind: 'member',
       documentTitle: `História Pessoal, Biografia & Linhagem — ${member.fullName}`,
       documentSubtitle: `Código Único: ${member.memberCode} · ${member.generation}ª Geração · ${member.originVillage}`,
-      bioText: member.biography || '',
-      autobiographyText: member.autobiography || '',
+      bioText: formatChronologicalSlicesText(member.biography || '', member.birthDate),
+      autobiographyText: formatChronologicalSlicesText(
+        member.autobiography || '',
+        member.birthDate
+      ),
       entries,
       photos,
     };
   }
 
-  // 'history' | 'dossier'
-  const sortedEvents = [...(payload.events || [])].sort((a, b) => compareDateAsc(a.date, b.date));
+  // 'history' | 'dossier' (strictly exclude private_mentions posts and events)
+  const sortedEvents = [...(payload.events || [])]
+    .filter(isEventEligibleForFamilyDossier)
+    .sort((a, b) => compareDateAsc(a.date, b.date));
   const sortedStories = [...(payload.stories || [])].sort((a, b) =>
     compareDateAsc(a.eraOrDate, b.eraOrDate)
   );
@@ -392,7 +509,7 @@ function buildInitialDraft(
     .filter((d) => d.scope === 'family' || d.approvedForOfficialDoc === true)
     .sort((a, b) => compareDateAsc(a.docDate, b.docDate));
   const approvedPosts = [...(payload.posts || [])]
-    .filter((p) => p.approvedForOfficialDoc)
+    .filter(isPostEligibleForFamilyDossier)
     .sort((a, b) => compareDateAsc(getPostSortDate(a), getPostSortDate(b)));
 
   const entries: EditablePreviewEntry[] = [
@@ -402,7 +519,7 @@ function buildInitialDraft(
       title: ev.title,
       date: ev.date,
       subtitle: `${ev.eventType} · ${ev.location}`,
-      body: ev.summary || '',
+      body: formatChronologicalSlicesText(ev.summary || '', ev.date),
       comments: (eventCommentsMap[ev.id] || []).map((c) => ({
         id: c.id,
         authorName: c.authorName,
@@ -412,7 +529,7 @@ function buildInitialDraft(
       photos: (ev.imageUrls || []).map((url, idx) => ({
         id: `ev_inline_${ev.id}_${idx}`,
         url,
-        caption: ev.photoCaptions?.[idx] || `Fotografia ${idx + 1} · ${ev.title}`,
+        caption: ev.photoCaptions?.[idx]?.trim() || `Fotografia ${idx + 1} · ${ev.title}`,
         sourceLabel: ev.title,
         date: ev.date,
       })),
@@ -423,7 +540,7 @@ function buildInitialDraft(
       title: s.title,
       date: s.eraOrDate,
       subtitle: `${s.category}${s.narrator ? ` · Narr.: ${s.narrator}` : ''}`,
-      body: s.body || '',
+      body: formatChronologicalSlicesText(s.body || '', s.eraOrDate),
       comments: [],
       photos: (s.photos || []).map((ph, idx) => ({
         id: `st_inline_${s.id}_${idx}`,
@@ -455,14 +572,18 @@ function buildInitialDraft(
     })),
     ...approvedPosts.map((p) => {
       const sortDate = getPostSortDate(p);
+      const dateLabel = sortDate !== '9999-99-99' ? sortDate : 'Sem data';
       const urls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
       return {
         id: `post:${p.id}`,
         kind: 'post' as const,
         title: p.title?.trim() || `Publicação de ${p.authorName}`,
-        date: sortDate !== '9999-99-99' ? sortDate : 'Sem data',
+        date: dateLabel,
         subtitle: p.authorName,
-        body: p.content || '',
+        body: formatChronologicalSlicesText(
+          p.content || '',
+          dateLabel !== 'Sem data' ? dateLabel : undefined
+        ),
         comments: (postCommentsMap[p.id] || []).map((c) => ({
           id: c.id,
           authorName: c.authorName,
@@ -472,7 +593,7 @@ function buildInitialDraft(
         photos: urls.map((url, idx) => ({
           id: `po_inline_${p.id}_${idx}`,
           url,
-          caption: p.photoCaptions?.[idx] || `Fotografia ${idx + 1} · ${p.title || p.authorName}`,
+          caption: p.photoCaptions?.[idx]?.trim() || `Fotografia ${idx + 1} · ${p.title || p.authorName}`,
           sourceLabel: p.title || p.authorName,
           date: sortDate,
         })),
@@ -500,7 +621,11 @@ function buildInitialDraft(
       rawGallery.push({
         id: `gal_po_${p.id}_${idx}`,
         url,
-        caption: p.photoCaptions?.[idx] || p.title || p.content.slice(0, 72) || p.authorName,
+        caption:
+          p.photoCaptions?.[idx]?.trim() ||
+          p.title?.trim() ||
+          formatChronologicalSlicesText(p.content) ||
+          p.authorName,
         sourceLabel: p.title ? `${p.title} (${p.authorName})` : p.authorName,
         date: getPostSortDate(p),
       });
@@ -512,7 +637,7 @@ function buildInitialDraft(
         rawGallery.push({
           id: `gal_ev_${ev.id}_${idx}`,
           url,
-          caption: ev.photoCaptions?.[idx] || ev.title,
+          caption: ev.photoCaptions?.[idx]?.trim() || ev.title,
           sourceLabel: ev.title,
           date: ev.date,
         });
@@ -577,14 +702,16 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
         const eventsList =
           payload.kind === 'event' && payload.event
             ? [payload.event]
-            : payload.kind === 'history' || payload.kind === 'dossier'
+            : payload.kind === 'member'
             ? payload.events || []
+            : payload.kind === 'history' || payload.kind === 'dossier'
+            ? (payload.events || []).filter(isEventEligibleForFamilyDossier)
             : [];
         const postsList =
           payload.kind === 'member'
             ? payload.posts || []
             : payload.kind === 'history' || payload.kind === 'dossier'
-            ? (payload.posts || []).filter((p) => p.approvedForOfficialDoc)
+            ? (payload.posts || []).filter(isPostEligibleForFamilyDossier)
             : [];
 
         const [evMap, poMap] = await Promise.all([
@@ -697,6 +824,7 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
             stories: payload.stories,
             memberDocuments: payload.memberDocuments,
             kinshipAssertions: payload.kinshipAssertions,
+            eventCommentsByEvent: eventCommentsCache as Record<string, never>,
             postCommentsByPost: postCommentsCache as Record<string, never>,
           },
           draft
@@ -756,6 +884,12 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
           payload.settings,
           payload.contributions || [],
           payload.expenses || [],
+          draft
+        );
+      } else if (payload.kind === 'remedies') {
+        await generateTraditionalRemediesPDF(
+          payload.remedies || [],
+          payload.settings,
           draft
         );
       }
@@ -1104,7 +1238,7 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
                                   <Trash2 className="w-4 h-4" />
                                 </button>
                               </div>
-                              <p className="text-xs text-slate-700 whitespace-pre-line line-clamp-4">
+                              <p className="text-xs text-slate-700 whitespace-pre-line">
                                 {entry.body || 'Sem descrição.'}
                               </p>
                               {(entry.comments.length > 0 || entry.photos.length > 0) && (
@@ -1212,7 +1346,7 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
                               </div>
-                              <div className="p-2 text-[11px] text-slate-700 font-medium line-clamp-2">
+                              <div className="p-2 text-[11px] text-slate-700 font-medium">
                                 {ph.caption}
                               </div>
                             </div>

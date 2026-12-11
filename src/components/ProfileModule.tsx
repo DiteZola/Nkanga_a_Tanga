@@ -14,7 +14,9 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   serverTimestamp,
+  setDoc,
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
@@ -65,12 +67,17 @@ import {
 } from '../lib/lineage';
 import { ensureLinkedFamilyMemberForUser } from '../lib/memberProvisioning';
 import { cloneFileToMemory, uploadFamilyImage } from '../lib/mediaUpload';
-import { fastCommit } from '../lib/offlineSyncQueue';
+import {
+  applyOptimisticCollectionCache,
+  enqueueOfflineReplay,
+  fastCommit,
+} from '../lib/offlineSyncQueue';
 import {
   claimOrUpdateUsernameIndex,
   isValidUsername,
   normalizeUsernameInput,
 } from '../lib/usernameIndex';
+import { ChronologicalMarkerBar, ChronologicalTextView } from './ChronologicalTextView';
 import { FamilyImage } from './FamilyImage';
 import { FamilyNameAutocomplete } from './FamilyNameAutocomplete';
 import { SmartSuggestInput, SmartSuggestOption } from './SmartSuggestInput';
@@ -450,41 +457,85 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
     setUploadingPhotoOnly(true);
     try {
       const uploaded = await uploadFamilyImage(bufferedFile);
-      const now = serverTimestamp();
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'users', currentUser.uid), {
-        photoUrl: uploaded.url,
-        updatedAt: now,
-      });
-      batch.set(
-        doc(db, 'memberDirectory', currentUser.uid),
-        {
-          uid: currentUser.uid,
-          familyId: FAMILY_ID,
-          displayName: currentUser.displayName,
-          role: currentUser.role,
-          profileCategory: currentUser.profileCategory || 'familia',
-          lineageType: currentUser.lineageType || 'familia_materna',
-          ...(currentUser.familyName ? { familyName: currentUser.familyName } : {}),
-          village: currentUser.village,
-          ...(currentUser.country ? { country: currentUser.country } : {}),
-          ...(currentUser.provinceOrCity
-            ? { provinceOrCity: currentUser.provinceOrCity }
-            : {}),
-          photoUrl: uploaded.url,
-          status: 'active',
-          updatedAt: now,
-        },
-        { merge: true }
-      );
-      await batch.commit();
-
+      const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
       const memberIdTarget = linkedMember?.id || currentUser.linkedMemberId;
-      if (memberIdTarget) {
-        await updateDoc(doc(db, 'members', memberIdTarget), {
+      const dirPayload = {
+        uid: currentUser.uid,
+        familyId: FAMILY_ID,
+        displayName: currentUser.displayName,
+        role: currentUser.role,
+        profileCategory: currentUser.profileCategory || 'familia',
+        lineageType: currentUser.lineageType || 'familia_materna',
+        ...(currentUser.familyName ? { familyName: currentUser.familyName } : {}),
+        village: currentUser.village,
+        ...(currentUser.country ? { country: currentUser.country } : {}),
+        ...(currentUser.provinceOrCity ? { provinceOrCity: currentUser.provinceOrCity } : {}),
+        photoUrl: uploaded.url,
+        status: 'active' as const,
+      };
+
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: 'Atualização da fotografia de perfil',
+          collectionName: 'users',
+          docId: currentUser.uid,
+          opType: 'update',
+          payload: { photoUrl: uploaded.url },
+          timestampFields: ['updatedAt'],
+        });
+        enqueueOfflineReplay({
+          label: 'Fotografia no diretório familiar',
+          collectionName: 'memberDirectory',
+          docId: currentUser.uid,
+          opType: 'set',
+          merge: true,
+          payload: dirPayload,
+          timestampFields: ['updatedAt'],
+        }, { silentToast: true });
+        if (memberIdTarget) {
+          enqueueOfflineReplay({
+            label: 'Fotografia na ficha familiar',
+            collectionName: 'members',
+            docId: memberIdTarget,
+            opType: 'update',
+            payload: { photoUrl: uploaded.url },
+            timestampFields: ['updatedAt'],
+          }, { silentToast: true });
+        }
+      } else {
+        const now = serverTimestamp();
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'users', currentUser.uid), {
           photoUrl: uploaded.url,
-          updatedAt: serverTimestamp(),
-        }).catch(() => undefined);
+          updatedAt: now,
+        });
+        batch.set(
+          doc(db, 'memberDirectory', currentUser.uid),
+          { ...dirPayload, updatedAt: now },
+          { merge: true }
+        );
+        await fastCommit(
+          'Atualização da fotografia de perfil',
+          `users/${currentUser.uid}`,
+          batch.commit()
+        );
+
+        if (memberIdTarget) {
+          await fastCommit(
+            'Sincronização da foto na ficha familiar',
+            `members/${memberIdTarget}`,
+            updateDoc(doc(db, 'members', memberIdTarget), {
+              photoUrl: uploaded.url,
+              updatedAt: serverTimestamp(),
+            })
+          );
+        }
+      }
+
+      if (memberIdTarget) {
+        applyOptimisticCollectionCache<FamilyMember>('members', (prev) =>
+          prev.map((m) => (m.id === memberIdTarget ? { ...m, photoUrl: uploaded.url } : m))
+        );
       }
 
       const updated: UserAccount = {
@@ -494,7 +545,11 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
       setPhotoFile(null);
       setPhotoPreview(uploaded.url);
       onProfileUpdated(updated);
-      setSuccess('Fotografia de perfil atualizada com sucesso!');
+      setSuccess(
+        isLiveOnline
+          ? 'Fotografia de perfil atualizada com sucesso!'
+          : 'Fotografia guardada localmente e colocada na fila para sincronização automática.'
+      );
     } catch (err) {
       setError(
         err instanceof Error
@@ -528,22 +583,23 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
       return;
     }
 
+    const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
     setSaving(true);
     try {
-      let nextPhotoUrl = currentUser.photoUrl;
+      let nextPhotoUrl = currentUser.photoUrl ? currentUser.photoUrl.slice(0, 400) : undefined;
       if (photoFile) {
         const uploaded = await uploadFamilyImage(photoFile);
-        nextPhotoUrl = uploaded.url;
+        nextPhotoUrl = uploaded.url.slice(0, 400);
       }
-      let nextFatherPhotoUrl = currentUser.fatherPhotoUrl || linkedMember?.fatherPhotoUrl;
+      let nextFatherPhotoUrl = (currentUser.fatherPhotoUrl || linkedMember?.fatherPhotoUrl)?.slice(0, 400);
       if (fatherPhotoFile) {
         const uploadedF = await uploadFamilyImage(fatherPhotoFile);
-        nextFatherPhotoUrl = uploadedF.url;
+        nextFatherPhotoUrl = uploadedF.url.slice(0, 400);
       }
-      let nextMotherPhotoUrl = currentUser.motherPhotoUrl || linkedMember?.motherPhotoUrl;
+      let nextMotherPhotoUrl = (currentUser.motherPhotoUrl || linkedMember?.motherPhotoUrl)?.slice(0, 400);
       if (motherPhotoFile) {
         const uploadedM = await uploadFamilyImage(motherPhotoFile);
-        nextMotherPhotoUrl = uploadedM.url;
+        nextMotherPhotoUrl = uploadedM.url.slice(0, 400);
       }
 
       const cleanUsernameRaw = normalizeUsernameInput(username);
@@ -556,12 +612,16 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
           setSaving(false);
           return;
         }
-        finalUsername = await claimOrUpdateUsernameIndex({
-          uid: currentUser.uid,
-          email: currentUser.email,
-          username: cleanUsernameRaw,
-          previousUsername: currentUser.username,
-        });
+        if (isLiveOnline) {
+          finalUsername = await claimOrUpdateUsernameIndex({
+            uid: currentUser.uid,
+            email: currentUser.email,
+            username: cleanUsernameRaw,
+            previousUsername: currentUser.username,
+          });
+        } else {
+          finalUsername = cleanUsernameRaw;
+        }
       }
 
       const cleanCountry = sanitizeField(country, FIELD_LIMITS.country) || 'Angola';
@@ -596,8 +656,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
           ? findExactMemberMatchByName(cleanMotherName, members, 'F', linkedMember?.id)?.id || ''
           : '');
 
-      const now = serverTimestamp();
-      const userUpdate: Record<string, unknown> = {
+      const userUpdatePlain: Record<string, unknown> = {
         ...(finalUsername ? { username: finalUsername } : {}),
         displayName: cleanName,
         familyName: cleanFamily,
@@ -605,89 +664,114 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         gender,
         country: cleanCountry,
         documentType,
-        updatedAt: now,
       };
-      if (cleanCity) userUpdate.provinceOrCity = cleanCity;
-      if (cleanMunicipality) userUpdate.municipality = cleanMunicipality;
-      if (cleanBirth) userUpdate.birthDate = cleanBirth;
-      if (cleanFatherName) userUpdate.fatherName = cleanFatherName;
-      if (cleanFatherFamily) userUpdate.fatherFamilyName = cleanFatherFamily;
-      if (cleanMotherName) userUpdate.motherName = cleanMotherName;
-      if (cleanMotherFamily) userUpdate.motherFamilyName = cleanMotherFamily;
-      if (cleanFatherVillage) userUpdate.fatherVillage = cleanFatherVillage;
-      if (cleanMotherVillage) userUpdate.motherVillage = cleanMotherVillage;
-      if (cleanFatherCountry) userUpdate.fatherCountry = cleanFatherCountry;
-      if (cleanFatherProvince) userUpdate.fatherProvince = cleanFatherProvince;
-      if (cleanFatherMunicipality) userUpdate.fatherMunicipality = cleanFatherMunicipality;
-      if (nextFatherPhotoUrl) userUpdate.fatherPhotoUrl = nextFatherPhotoUrl;
-      if (cleanMotherCountry) userUpdate.motherCountry = cleanMotherCountry;
-      if (cleanMotherProvince) userUpdate.motherProvince = cleanMotherProvince;
-      if (cleanMotherMunicipality) userUpdate.motherMunicipality = cleanMotherMunicipality;
-      if (nextMotherPhotoUrl) userUpdate.motherPhotoUrl = nextMotherPhotoUrl;
-      if (cleanPhone) userUpdate.phone = cleanPhone;
-      if (cleanAddress) userUpdate.address = cleanAddress;
-      if (cleanDocNum) userUpdate.documentNumber = cleanDocNum;
-      if (nextPhotoUrl) userUpdate.photoUrl = nextPhotoUrl;
+      if (cleanCity) userUpdatePlain.provinceOrCity = cleanCity;
+      if (cleanMunicipality) userUpdatePlain.municipality = cleanMunicipality;
+      if (cleanBirth) userUpdatePlain.birthDate = cleanBirth;
+      if (cleanFatherName) userUpdatePlain.fatherName = cleanFatherName;
+      if (cleanFatherFamily) userUpdatePlain.fatherFamilyName = cleanFatherFamily;
+      if (cleanMotherName) userUpdatePlain.motherName = cleanMotherName;
+      if (cleanMotherFamily) userUpdatePlain.motherFamilyName = cleanMotherFamily;
+      if (cleanFatherVillage) userUpdatePlain.fatherVillage = cleanFatherVillage;
+      if (cleanMotherVillage) userUpdatePlain.motherVillage = cleanMotherVillage;
+      if (cleanFatherCountry) userUpdatePlain.fatherCountry = cleanFatherCountry;
+      if (cleanFatherProvince) userUpdatePlain.fatherProvince = cleanFatherProvince;
+      if (cleanFatherMunicipality) userUpdatePlain.fatherMunicipality = cleanFatherMunicipality;
+      if (nextFatherPhotoUrl) userUpdatePlain.fatherPhotoUrl = nextFatherPhotoUrl;
+      if (cleanMotherCountry) userUpdatePlain.motherCountry = cleanMotherCountry;
+      if (cleanMotherProvince) userUpdatePlain.motherProvince = cleanMotherProvince;
+      if (cleanMotherMunicipality) userUpdatePlain.motherMunicipality = cleanMotherMunicipality;
+      if (nextMotherPhotoUrl) userUpdatePlain.motherPhotoUrl = nextMotherPhotoUrl;
+      if (cleanPhone) userUpdatePlain.phone = cleanPhone;
+      if (cleanAddress) userUpdatePlain.address = cleanAddress;
+      if (cleanDocNum) userUpdatePlain.documentNumber = cleanDocNum;
+      if (nextPhotoUrl) userUpdatePlain.photoUrl = nextPhotoUrl;
 
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'users', currentUser.uid), userUpdate);
-      batch.set(
-        doc(db, 'memberDirectory', currentUser.uid),
-        {
-          uid: currentUser.uid,
-          familyId: FAMILY_ID,
-          ...(finalUsername ? { username: finalUsername } : {}),
-          displayName: cleanName,
-          role: currentUser.role,
-          profileCategory: currentUser.profileCategory || 'familia',
-          lineageType: currentUser.lineageType || 'familia_materna',
-          familyName: cleanFamily,
-          village: cleanVillage,
-          country: cleanCountry,
-          ...(cleanCity ? { provinceOrCity: cleanCity } : {}),
-          ...(nextPhotoUrl ? { photoUrl: nextPhotoUrl } : {}),
-          status: 'active',
-          updatedAt: now,
-        },
-        { merge: true }
-      );
-      await fastCommit('Atualização do meu perfil', `users/${currentUser.uid}`, batch.commit(), {
-        toastOnSuccess: true,
-      });
+      const dirUpdatePlain: Record<string, unknown> = {
+        uid: currentUser.uid,
+        familyId: FAMILY_ID,
+        ...(finalUsername ? { username: finalUsername } : {}),
+        displayName: cleanName,
+        role: currentUser.role,
+        profileCategory: currentUser.profileCategory || 'familia',
+        lineageType: currentUser.lineageType || 'familia_materna',
+        familyName: cleanFamily,
+        village: cleanVillage,
+        country: cleanCountry,
+        ...(cleanCity ? { provinceOrCity: cleanCity } : {}),
+        ...(nextPhotoUrl ? { photoUrl: nextPhotoUrl } : {}),
+        status: 'active',
+      };
 
       let effectiveMemberId = linkedMember?.id || currentUser.linkedMemberId || null;
-      if (!effectiveMemberId && isCoreFamily && navigator.onLine) {
-        effectiveMemberId = await ensureLinkedFamilyMemberForUser(
-          {
-            ...currentUser,
-            displayName: cleanName,
-            familyName: cleanFamily,
-            village: cleanVillage,
-            gender,
-            country: cleanCountry,
-            ...(cleanCity ? { provinceOrCity: cleanCity } : {}),
-            ...(cleanMunicipality ? { municipality: cleanMunicipality } : {}),
-            ...(cleanBirth ? { birthDate: cleanBirth } : {}),
-            ...(cleanFatherName ? { fatherName: cleanFatherName } : {}),
-            ...(cleanFatherFamily ? { fatherFamilyName: cleanFatherFamily } : {}),
-            ...(cleanMotherName ? { motherName: cleanMotherName } : {}),
-            ...(cleanMotherFamily ? { motherFamilyName: cleanMotherFamily } : {}),
-            ...(cleanFatherVillage ? { fatherVillage: cleanFatherVillage } : {}),
-            ...(cleanMotherVillage ? { motherVillage: cleanMotherVillage } : {}),
-            ...(cleanFatherCountry ? { fatherCountry: cleanFatherCountry } : {}),
-            ...(cleanFatherProvince ? { fatherProvince: cleanFatherProvince } : {}),
-            ...(cleanFatherMunicipality ? { fatherMunicipality: cleanFatherMunicipality } : {}),
-            ...(nextFatherPhotoUrl ? { fatherPhotoUrl: nextFatherPhotoUrl } : {}),
-            ...(cleanMotherCountry ? { motherCountry: cleanMotherCountry } : {}),
-            ...(cleanMotherProvince ? { motherProvince: cleanMotherProvince } : {}),
-            ...(cleanMotherMunicipality ? { motherMunicipality: cleanMotherMunicipality } : {}),
-            ...(nextMotherPhotoUrl ? { motherPhotoUrl: nextMotherPhotoUrl } : {}),
-            ...(finalUsername ? { username: finalUsername } : {}),
-            ...(nextPhotoUrl ? { photoUrl: nextPhotoUrl } : {}),
-          },
-          members,
-          settings
+
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: 'Atualização do meu perfil',
+          collectionName: 'users',
+          docId: currentUser.uid,
+          opType: 'update',
+          payload: userUpdatePlain,
+          timestampFields: ['updatedAt'],
+        });
+        enqueueOfflineReplay({
+          label: 'Diretório do meu perfil',
+          collectionName: 'memberDirectory',
+          docId: currentUser.uid,
+          opType: 'set',
+          merge: true,
+          payload: dirUpdatePlain,
+          timestampFields: ['updatedAt'],
+        }, { silentToast: true });
+      } else {
+        const now = serverTimestamp();
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'users', currentUser.uid), {
+          ...userUpdatePlain,
+          updatedAt: now,
+        });
+        batch.set(
+          doc(db, 'memberDirectory', currentUser.uid),
+          { ...dirUpdatePlain, updatedAt: now },
+          { merge: true }
         );
+        await fastCommit('Atualização do meu perfil', `users/${currentUser.uid}`, batch.commit(), {
+          toastOnSuccess: true,
+        });
+
+        if (!effectiveMemberId && isCoreFamily) {
+          effectiveMemberId = await ensureLinkedFamilyMemberForUser(
+            {
+              ...currentUser,
+              displayName: cleanName,
+              familyName: cleanFamily,
+              village: cleanVillage,
+              gender,
+              country: cleanCountry,
+              ...(cleanCity ? { provinceOrCity: cleanCity } : {}),
+              ...(cleanMunicipality ? { municipality: cleanMunicipality } : {}),
+              ...(cleanBirth ? { birthDate: cleanBirth } : {}),
+              ...(cleanFatherName ? { fatherName: cleanFatherName } : {}),
+              ...(cleanFatherFamily ? { fatherFamilyName: cleanFatherFamily } : {}),
+              ...(cleanMotherName ? { motherName: cleanMotherName } : {}),
+              ...(cleanMotherFamily ? { motherFamilyName: cleanMotherFamily } : {}),
+              ...(cleanFatherVillage ? { fatherVillage: cleanFatherVillage } : {}),
+              ...(cleanMotherVillage ? { motherVillage: cleanMotherVillage } : {}),
+              ...(cleanFatherCountry ? { fatherCountry: cleanFatherCountry } : {}),
+              ...(cleanFatherProvince ? { fatherProvince: cleanFatherProvince } : {}),
+              ...(cleanFatherMunicipality ? { fatherMunicipality: cleanFatherMunicipality } : {}),
+              ...(nextFatherPhotoUrl ? { fatherPhotoUrl: nextFatherPhotoUrl } : {}),
+              ...(cleanMotherCountry ? { motherCountry: cleanMotherCountry } : {}),
+              ...(cleanMotherProvince ? { motherProvince: cleanMotherProvince } : {}),
+              ...(cleanMotherMunicipality ? { motherMunicipality: cleanMotherMunicipality } : {}),
+              ...(nextMotherPhotoUrl ? { motherPhotoUrl: nextMotherPhotoUrl } : {}),
+              ...(finalUsername ? { username: finalUsername } : {}),
+              ...(nextPhotoUrl ? { photoUrl: nextPhotoUrl } : {}),
+            },
+            members,
+            settings
+          );
+        }
       }
 
       if (effectiveMemberId) {
@@ -711,7 +795,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
           })
           .slice(0, 25);
 
-        const memberUpdatePayload: Record<string, unknown> = {
+        const memberUpdatePlain: Record<string, unknown> = {
           country: cleanCountry,
           ...(cleanCity ? { provinceOrCity: cleanCity } : {}),
           ...(cleanMunicipality ? { municipality: cleanMunicipality } : {}),
@@ -734,20 +818,50 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
           ...(cleanMotherProvince ? { motherProvince: cleanMotherProvince } : {}),
           ...(cleanMotherMunicipality ? { motherMunicipality: cleanMotherMunicipality } : {}),
           ...(nextMotherPhotoUrl ? { motherPhotoUrl: nextMotherPhotoUrl } : {}),
-          ...(cleanOccupation ? { occupation: cleanOccupation } : {}),
-          ...(cleanBio ? { biography: cleanBio } : {}),
-          ...(cleanAutobio ? { autobiography: cleanAutobio } : {}),
+          occupation: cleanOccupation,
+          biography: cleanBio,
+          autobiography: cleanAutobio,
           customFields: sanitizedCustomFields,
           ...(nextPhotoUrl ? { photoUrl: nextPhotoUrl } : {}),
-          updatedAt: serverTimestamp(),
         };
 
-        await fastCommit(
-          'Sincronização da ficha familiar',
-          `members/${effectiveMemberId}`,
-          updateDoc(doc(db, 'members', effectiveMemberId), memberUpdatePayload).catch(() => undefined)
+        if (!isLiveOnline) {
+          enqueueOfflineReplay({
+            label: `Biografia e ficha familiar (${cleanName})`,
+            collectionName: 'members',
+            docId: effectiveMemberId,
+            opType: 'update',
+            payload: memberUpdatePlain,
+            timestampFields: ['updatedAt'],
+          }, { silentToast: true });
+        } else {
+          await fastCommit(
+            'Sincronização da ficha familiar',
+            `members/${effectiveMemberId}`,
+            updateDoc(doc(db, 'members', effectiveMemberId), {
+              ...memberUpdatePlain,
+              updatedAt: serverTimestamp(),
+            }),
+            { toastOnSuccess: true }
+          );
+        }
+
+        applyOptimisticCollectionCache<FamilyMember>('members', (prev) =>
+          prev.map((m) =>
+            m.id === effectiveMemberId
+              ? ({ ...m, ...memberUpdatePlain } as FamilyMember)
+              : m
+          )
         );
       }
+
+      applyOptimisticCollectionCache<MemberDirectoryEntry>('memberDirectory', (prev) => {
+        const idx = prev.findIndex((d) => d.uid === currentUser.uid);
+        if (idx === -1) return prev;
+        const copy = [...prev];
+        copy[idx] = { ...copy[idx], ...(dirUpdatePlain as Partial<MemberDirectoryEntry>) };
+        return copy;
+      });
 
       const updatedAccount: UserAccount = {
         ...currentUser,
@@ -793,10 +907,14 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
       void recordAuditLog(
         auditActor,
         'UPDATE_PROFILE',
-        `Perfil pessoal e filiação de ${cleanName} atualizados.`,
+        `Perfil pessoal, filiação e biografia de ${cleanName} atualizados.`,
         currentUser.uid
       );
-      setSuccess('Perfil, filiação e história atualizados!');
+      setSuccess(
+        isLiveOnline
+          ? 'Perfil, filiação, biografia e história sincronizados com sucesso!'
+          : 'Perfil e biografia guardados no dispositivo e colocados na fila de sincronização automática!'
+      );
     } catch (err) {
       if (err instanceof Error && !err.message.includes('Firestore')) {
         setError(err.message);
@@ -861,11 +979,24 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
       return;
     }
 
+    const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
+    const effectiveActorUid = auth.currentUser?.uid || currentUser.uid;
     setSavingRelative(true);
     try {
+      if (isLiveOnline && auth.currentUser) {
+        try {
+          const tokenRes = await auth.currentUser.getIdTokenResult();
+          if (!tokenRes.claims.email_verified) {
+            await auth.currentUser.getIdToken(true);
+          }
+        } catch {
+          // Proceed normally if offline
+        }
+      }
+
       // 1. Ensure current user has a linked FamilyMember document
       let myMemberId = linkedMember?.id || currentUser.linkedMemberId || null;
-      if (!myMemberId) {
+      if (!myMemberId && isLiveOnline) {
         myMemberId = await ensureLinkedFamilyMemberForUser(currentUser, members, settings);
       }
       if (!myMemberId) {
@@ -946,18 +1077,42 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         let existingSigSnap = null;
         if (navigator.onLine) {
           try {
-            existingSigSnap = await getDoc(doc(db, 'memberIdentityIndex', sig));
-          } catch (sigErr: unknown) {
-            const code = (sigErr as { code?: string })?.code || '';
-            if (code !== 'unavailable' && code !== 'failed-precondition') {
-              throw sigErr;
+            existingSigSnap = await getDocFromServer(doc(db, 'memberIdentityIndex', sig));
+          } catch {
+            try {
+              existingSigSnap = await getDoc(doc(db, 'memberIdentityIndex', sig));
+            } catch (sigErr: unknown) {
+              const code = (sigErr as { code?: string })?.code || '';
+              if (code !== 'unavailable' && code !== 'failed-precondition') {
+                throw sigErr;
+              }
             }
           }
         }
-        if (existingSigSnap && existingSigSnap.exists()) {
-          finalTargetId = (existingSigSnap.data().memberId as string) || '';
+        const sigMemberId = existingSigSnap?.exists()
+          ? (existingSigSnap.data().memberId as string | undefined)
+          : undefined;
+        let sigMemberExists = false;
+        if (sigMemberId) {
+          if (members.some((m) => m.id === sigMemberId)) {
+            sigMemberExists = true;
+          } else if (navigator.onLine) {
+            try {
+              const mSnap = await getDocFromServer(doc(db, 'members', sigMemberId));
+              sigMemberExists = mSnap.exists();
+            } catch (err: unknown) {
+              const code = (err as { code?: string })?.code || '';
+              sigMemberExists = code !== 'unavailable' && code !== 'failed-precondition';
+            }
+          }
+        }
+        if (sigMemberId && sigMemberExists && existingSigSnap?.exists()) {
+          finalTargetId = sigMemberId;
           finalTargetName = (existingSigSnap.data().fullName as string) || cleanRelName;
         } else {
+          if (existingSigSnap?.exists() && isLiveOnline) {
+            await deleteDoc(doc(db, 'memberIdentityIndex', sig));
+          }
           const newId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
           const newCode = `NNK-${String(members.length + 1).padStart(3, '0')}`;
           const targetGen =
@@ -1004,7 +1159,6 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
           }
 
           const now = serverTimestamp();
-          const createBatch = writeBatch(db);
           const childParentLinks: Record<string, unknown> = {};
           if (cleanRelFatherName) childParentLinks.fatherName = cleanRelFatherName;
           if (cleanRelFatherFamily) childParentLinks.fatherFamilyName = cleanRelFatherFamily;
@@ -1012,14 +1166,14 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
           if (cleanRelFatherCountry) childParentLinks.fatherCountry = cleanRelFatherCountry;
           if (cleanRelFatherProvince) childParentLinks.fatherProvince = cleanRelFatherProvince;
           if (cleanRelFatherMunicipality) childParentLinks.fatherMunicipality = cleanRelFatherMunicipality;
-          if (uploadedRelFatherPhotoUrl) childParentLinks.fatherPhotoUrl = uploadedRelFatherPhotoUrl;
+          if (uploadedRelFatherPhotoUrl) childParentLinks.fatherPhotoUrl = uploadedRelFatherPhotoUrl.slice(0, 400);
           if (cleanRelMotherName) childParentLinks.motherName = cleanRelMotherName;
           if (cleanRelMotherFamily) childParentLinks.motherFamilyName = cleanRelMotherFamily;
           if (cleanRelMotherVillage) childParentLinks.motherVillage = cleanRelMotherVillage;
           if (cleanRelMotherCountry) childParentLinks.motherCountry = cleanRelMotherCountry;
           if (cleanRelMotherProvince) childParentLinks.motherProvince = cleanRelMotherProvince;
           if (cleanRelMotherMunicipality) childParentLinks.motherMunicipality = cleanRelMotherMunicipality;
-          if (uploadedRelMotherPhotoUrl) childParentLinks.motherPhotoUrl = uploadedRelMotherPhotoUrl;
+          if (uploadedRelMotherPhotoUrl) childParentLinks.motherPhotoUrl = uploadedRelMotherPhotoUrl.slice(0, 400);
 
           if (relType === 'Filho(a)') {
             if (currentUser.gender === 'F') {
@@ -1048,7 +1202,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
             childParentLinks.spouseNames = [currentUser.displayName];
           }
 
-          createBatch.set(doc(db, 'members', newId), {
+          const newMemberPlain: Record<string, unknown> = {
             familyId: FAMILY_ID,
             memberCode: newCode,
             fullName: cleanRelName,
@@ -1068,39 +1222,95 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
             provinceOrCity: cleanRelCity,
             ...(cleanRelMunicipality ? { municipality: cleanRelMunicipality } : {}),
             originVillage: cleanRelVillage,
-            ...(uploadedRelPhotoUrl ? { photoUrl: uploadedRelPhotoUrl } : {}),
+            ...(uploadedRelPhotoUrl ? { photoUrl: uploadedRelPhotoUrl.slice(0, 400) } : {}),
             identitySignature: sig,
             ...(relVitalStatus === 'deceased' ? { approvedForOfficialDoc: true } : {}),
-            createdBy: currentUser.uid,
-            createdAt: now,
-            updatedAt: now,
-          });
+            createdBy: effectiveActorUid,
+          };
 
-          createBatch.set(doc(db, 'memberIdentityIndex', sig), {
+          const sigPlain: Record<string, unknown> = {
             familyId: FAMILY_ID,
             indexType: 'signature',
             memberId: newId,
             fullName: cleanRelName,
             country: cleanRelCountry,
             provinceOrCity: cleanRelCity,
-            createdBy: currentUser.uid,
-            createdAt: now,
-          });
+            createdBy: effectiveActorUid,
+          };
 
-          createBatch.set(doc(db, 'memberContacts', newId), {
+          const contactPlain: Record<string, unknown> = {
             familyId: FAMILY_ID,
             memberId: newId,
-            ownerUid: currentUser.uid,
+            ownerUid: effectiveActorUid,
             documentType: 'BI',
-            updatedAt: now,
-          });
+          };
 
-          await fastCommit(
-            `Cadastro de familiar (${cleanRelName})`,
-            `members/${newId}`,
-            createBatch.commit(),
-            { toastOnSuccess: true }
-          );
+          if (!isLiveOnline) {
+            enqueueOfflineReplay({
+              label: `Índice de identidade (${cleanRelName})`,
+              collectionName: 'memberIdentityIndex',
+              docId: sig,
+              opType: 'set',
+              payload: sigPlain,
+              timestampFields: ['createdAt'],
+            }, { silentToast: true });
+            enqueueOfflineReplay({
+              label: `Cadastro de familiar (${cleanRelName})`,
+              collectionName: 'members',
+              docId: newId,
+              opType: 'set',
+              payload: newMemberPlain,
+              timestampFields: ['createdAt', 'updatedAt'],
+            });
+            enqueueOfflineReplay({
+              label: `Contacto inicial (${cleanRelName})`,
+              collectionName: 'memberContacts',
+              docId: newId,
+              opType: 'set',
+              payload: contactPlain,
+              timestampFields: ['updatedAt'],
+            }, { silentToast: true });
+          } else {
+            await setDoc(doc(db, 'memberIdentityIndex', sig), {
+              ...sigPlain,
+              createdAt: serverTimestamp(),
+            });
+
+            const createMemberAndContact = async () => {
+              const writeNow = serverTimestamp();
+              await setDoc(doc(db, 'members', newId), {
+                ...newMemberPlain,
+                createdAt: writeNow,
+                updatedAt: writeNow,
+              });
+              await setDoc(doc(db, 'memberContacts', newId), {
+                ...contactPlain,
+                updatedAt: serverTimestamp(),
+              });
+            };
+
+            try {
+              await fastCommit(
+                `Cadastro de familiar (${cleanRelName})`,
+                `members/${newId}`,
+                createMemberAndContact(),
+                { toastOnSuccess: true }
+              );
+            } catch (createErr) {
+              await deleteDoc(doc(db, 'memberIdentityIndex', sig)).catch(() => undefined);
+              throw createErr;
+            }
+          }
+
+          applyOptimisticCollectionCache<FamilyMember>('members', (prev) => [
+            {
+              id: newId,
+              ...(newMemberPlain as Omit<FamilyMember, 'id'>),
+              createdAt: { seconds: Math.floor(Date.now() / 1000) },
+            },
+            ...prev.filter((m) => m.id !== newId),
+          ]);
+
           finalTargetId = newId;
           finalTargetName = cleanRelName;
           createdNewMember = true;
@@ -1120,23 +1330,49 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
       );
 
       if (!alreadyRecorded && finalTargetId) {
-        await fastCommit(
-          'Ligação de parentesco',
-          'kinshipAssertions',
-          addDoc(collection(db, 'kinshipAssertions'), {
-            familyId: FAMILY_ID,
-            fromMemberId: myMemberId,
-            fromMemberName: sanitizeField(currentUser.displayName, FIELD_LIMITS.fullName),
-            toMemberId: finalTargetId,
-            toMemberName: sanitizeField(finalTargetName, FIELD_LIMITS.fullName),
-            relationLabel: relationPreset,
-            reverseRelationLabel: inversePreset,
-            ...(cleanNote ? { notes: cleanNote } : {}),
-            createdByUid: currentUser.uid,
-            createdByName: sanitizeField(currentUser.displayName, 120),
-            createdAt: serverTimestamp(),
-          })
-        );
+        const kinshipId = `kin_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const kinshipPlain: Record<string, unknown> = {
+          familyId: FAMILY_ID,
+          fromMemberId: myMemberId,
+          fromMemberName: sanitizeField(currentUser.displayName, FIELD_LIMITS.fullName),
+          toMemberId: finalTargetId,
+          toMemberName: sanitizeField(finalTargetName, FIELD_LIMITS.fullName),
+          relationLabel: relationPreset,
+          reverseRelationLabel: inversePreset,
+          ...(cleanNote ? { notes: cleanNote } : {}),
+          createdByUid: effectiveActorUid,
+          createdByName:
+            sanitizeField(currentUser.displayName || 'Familiar', 120).length >= 2
+              ? sanitizeField(currentUser.displayName || 'Familiar', 120)
+              : 'Familiar',
+        };
+        if (!isLiveOnline) {
+          enqueueOfflineReplay({
+            label: `Ligação de parentesco (${finalTargetName})`,
+            collectionName: 'kinshipAssertions',
+            docId: kinshipId,
+            opType: 'set',
+            payload: kinshipPlain,
+            timestampFields: ['createdAt'],
+          }, { silentToast: true });
+        } else {
+          await fastCommit(
+            'Ligação de parentesco',
+            'kinshipAssertions',
+            addDoc(collection(db, 'kinshipAssertions'), {
+              ...kinshipPlain,
+              createdAt: serverTimestamp(),
+            })
+          );
+        }
+        applyOptimisticCollectionCache<KinshipAssertion>('kinshipAssertions', (prev) => [
+          {
+            id: kinshipId,
+            ...(kinshipPlain as Omit<KinshipAssertion, 'id'>),
+            createdAt: { seconds: Math.floor(Date.now() / 1000) },
+          },
+          ...prev,
+        ]);
       }
 
       // Update structural link on current user's FamilyMember record
@@ -1150,21 +1386,35 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
           if (cleanRelCity) setFatherProvince(cleanRelCity);
           if (cleanRelMunicipality) setFatherMunicipality(cleanRelMunicipality);
           if (uploadedRelPhotoUrl) setFatherPhotoPreview(uploadedRelPhotoUrl);
-          await fastCommit(
-            'Vínculo de Pai',
-            `members/${myMemberId}`,
-            updateDoc(doc(db, 'members', myMemberId), {
-              fatherId: finalTargetId,
-              fatherName: finalTargetName,
-              fatherFamilyName: cleanRelFamily,
-              fatherVillage: cleanRelVillage,
-              ...(cleanRelCountry ? { fatherCountry: cleanRelCountry } : {}),
-              ...(cleanRelCity ? { fatherProvince: cleanRelCity } : {}),
-              ...(cleanRelMunicipality ? { fatherMunicipality: cleanRelMunicipality } : {}),
-              ...(uploadedRelPhotoUrl ? { fatherPhotoUrl: uploadedRelPhotoUrl } : {}),
-              updatedAt: serverTimestamp(),
-            }).catch(() => undefined)
-          );
+          const patch = {
+            fatherId: finalTargetId,
+            fatherName: finalTargetName,
+            fatherFamilyName: cleanRelFamily,
+            fatherVillage: cleanRelVillage,
+            ...(cleanRelCountry ? { fatherCountry: cleanRelCountry } : {}),
+            ...(cleanRelCity ? { fatherProvince: cleanRelCity } : {}),
+            ...(cleanRelMunicipality ? { fatherMunicipality: cleanRelMunicipality } : {}),
+            ...(uploadedRelPhotoUrl ? { fatherPhotoUrl: uploadedRelPhotoUrl } : {}),
+          };
+          if (!isLiveOnline) {
+            enqueueOfflineReplay({
+              label: 'Vínculo de Pai',
+              collectionName: 'members',
+              docId: myMemberId,
+              opType: 'update',
+              payload: patch,
+              timestampFields: ['updatedAt'],
+            }, { silentToast: true });
+          } else {
+            await fastCommit(
+              'Vínculo de Pai',
+              `members/${myMemberId}`,
+              updateDoc(doc(db, 'members', myMemberId), {
+                ...patch,
+                updatedAt: serverTimestamp(),
+              })
+            );
+          }
         } else if (relType === 'Mãe') {
           setMotherId(finalTargetId);
           setMotherName(finalTargetName);
@@ -1174,37 +1424,65 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
           if (cleanRelCity) setMotherProvince(cleanRelCity);
           if (cleanRelMunicipality) setMotherMunicipality(cleanRelMunicipality);
           if (uploadedRelPhotoUrl) setMotherPhotoPreview(uploadedRelPhotoUrl);
-          await fastCommit(
-            'Vínculo de Mãe',
-            `members/${myMemberId}`,
-            updateDoc(doc(db, 'members', myMemberId), {
-              motherId: finalTargetId,
-              motherName: finalTargetName,
-              motherFamilyName: cleanRelFamily,
-              motherVillage: cleanRelVillage,
-              ...(cleanRelCountry ? { motherCountry: cleanRelCountry } : {}),
-              ...(cleanRelCity ? { motherProvince: cleanRelCity } : {}),
-              ...(cleanRelMunicipality ? { motherMunicipality: cleanRelMunicipality } : {}),
-              ...(uploadedRelPhotoUrl ? { motherPhotoUrl: uploadedRelPhotoUrl } : {}),
-              updatedAt: serverTimestamp(),
-            }).catch(() => undefined)
-          );
+          const patch = {
+            motherId: finalTargetId,
+            motherName: finalTargetName,
+            motherFamilyName: cleanRelFamily,
+            motherVillage: cleanRelVillage,
+            ...(cleanRelCountry ? { motherCountry: cleanRelCountry } : {}),
+            ...(cleanRelCity ? { motherProvince: cleanRelCity } : {}),
+            ...(cleanRelMunicipality ? { motherMunicipality: cleanRelMunicipality } : {}),
+            ...(uploadedRelPhotoUrl ? { motherPhotoUrl: uploadedRelPhotoUrl } : {}),
+          };
+          if (!isLiveOnline) {
+            enqueueOfflineReplay({
+              label: 'Vínculo de Mãe',
+              collectionName: 'members',
+              docId: myMemberId,
+              opType: 'update',
+              payload: patch,
+              timestampFields: ['updatedAt'],
+            }, { silentToast: true });
+          } else {
+            await fastCommit(
+              'Vínculo de Mãe',
+              `members/${myMemberId}`,
+              updateDoc(doc(db, 'members', myMemberId), {
+                ...patch,
+                updatedAt: serverTimestamp(),
+              })
+            );
+          }
         } else if (relType === 'Cônjuge') {
           const existingSpouseIds = getMemberSpouseIds(myMemberObj);
           const nextSpouseIds = Array.from(new Set([...existingSpouseIds, finalTargetId])).slice(0, 10);
           const nextSpouseNames = Array.from(
             new Set([...(myMemberObj.spouseNames || []), finalTargetName])
           ).slice(0, 10);
-          await fastCommit(
-            'Vínculo Conjugal',
-            `members/${myMemberId}`,
-            updateDoc(doc(db, 'members', myMemberId), {
-              spouseId: nextSpouseIds[0],
-              spouseIds: nextSpouseIds,
-              spouseNames: nextSpouseNames,
-              updatedAt: serverTimestamp(),
-            }).catch(() => undefined)
-          );
+          const patch = {
+            spouseId: nextSpouseIds[0],
+            spouseIds: nextSpouseIds,
+            spouseNames: nextSpouseNames,
+          };
+          if (!isLiveOnline) {
+            enqueueOfflineReplay({
+              label: 'Vínculo Conjugal',
+              collectionName: 'members',
+              docId: myMemberId,
+              opType: 'update',
+              payload: patch,
+              timestampFields: ['updatedAt'],
+            }, { silentToast: true });
+          } else {
+            await fastCommit(
+              'Vínculo Conjugal',
+              `members/${myMemberId}`,
+              updateDoc(doc(db, 'members', myMemberId), {
+                ...patch,
+                updatedAt: serverTimestamp(),
+              })
+            );
+          }
         }
       }
 
@@ -1217,13 +1495,27 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         if (canEditTarget) {
           const patch =
             currentUser.gender === 'F'
-              ? { motherId: myMemberId, motherName: currentUser.displayName, updatedAt: serverTimestamp() }
-              : { fatherId: myMemberId, fatherName: currentUser.displayName, updatedAt: serverTimestamp() };
-          await fastCommit(
-            'Vínculo Parental do Filho(a)',
-            `members/${targetMember.id}`,
-            updateDoc(doc(db, 'members', targetMember.id), patch).catch(() => undefined)
-          );
+              ? { motherId: myMemberId, motherName: currentUser.displayName }
+              : { fatherId: myMemberId, fatherName: currentUser.displayName };
+          if (!isLiveOnline) {
+            enqueueOfflineReplay({
+              label: 'Vínculo Parental do Filho(a)',
+              collectionName: 'members',
+              docId: targetMember.id,
+              opType: 'update',
+              payload: patch,
+              timestampFields: ['updatedAt'],
+            }, { silentToast: true });
+          } else {
+            await fastCommit(
+              'Vínculo Parental do Filho(a)',
+              `members/${targetMember.id}`,
+              updateDoc(doc(db, 'members', targetMember.id), {
+                ...patch,
+                updatedAt: serverTimestamp(),
+              })
+            );
+          }
         }
       }
 
@@ -2000,36 +2292,60 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Biografia Familiar (Nota Biográfica)
-                </label>
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Biografia Familiar (Nota Biográfica · use @1980 ou @12/04/2001 para ordenar por datas)
+                  </label>
+                </div>
+                <ChronologicalMarkerBar value={biography} onChange={setBiography} />
                 <MentionTextarea
-                  rows={3}
+                  rows={4}
                   value={biography}
                   onValueChange={setBiography}
                   members={members}
                   directory={directory}
                   maxLength={FIELD_LIMITS.biography}
-                  placeholder="Resumo biográfico, função na família, feitos e @nome de familiares..."
+                  placeholder="Ex: @1968 Nasceu na Aldeia Tanga.&#10;@1986 Iniciou estudos com @NomeDoFamiliar..."
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                 />
+                {biography.trim() && (
+                  <div className="p-3 rounded-xl bg-[#F8FAFC] border border-[#DCE6F5]">
+                    <ChronologicalTextView
+                      text={biography}
+                      title="Pré-visualização Cronológica da Biografia"
+                      compact
+                    />
+                  </div>
+                )}
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Minha Autobiografia (História de Vida)
-                </label>
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Minha Autobiografia (História de Vida · organizada automaticamente do mais antigo ao mais novo)
+                  </label>
+                </div>
+                <ChronologicalMarkerBar value={autobiography} onChange={setAutobiography} />
                 <MentionTextarea
-                  rows={4}
+                  rows={5}
                   value={autobiography}
                   onValueChange={setAutobiography}
                   members={members}
                   directory={directory}
                   maxLength={FIELD_LIMITS.autobiography}
-                  placeholder="Escreva na primeira pessoa a sua trajetória e use @nome para citar familiares..."
+                  placeholder="Ex: @1975 A minha infância em Tanga com @Pai...&#10;@12/04/2001 Formação e união familiar..."
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                 />
+                {autobiography.trim() && (
+                  <div className="p-3 rounded-xl bg-[#F8FAFC] border border-[#DCE6F5]">
+                    <ChronologicalTextView
+                      text={autobiography}
+                      title="Pré-visualização Cronológica da Autobiografia"
+                      compact
+                    />
+                  </div>
+                )}
               </div>
             </div>
 

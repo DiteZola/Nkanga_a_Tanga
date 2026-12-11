@@ -6,6 +6,7 @@ import {
   GitBranch,
   Home,
   Landmark,
+  Leaf,
   LogOut,
   MessageSquare,
   Settings,
@@ -44,6 +45,7 @@ const NAV_ITEMS: {
   { id: 'caixa', label: 'Caixa & Empresas', icon: Landmark },
   { id: 'eventos', label: 'Eventos', icon: Calendar },
   { id: 'historias', label: 'Histórias', icon: BookOpen },
+  { id: 'receitas', label: 'Receitas Tradicionais', icon: Leaf },
   { id: 'documentos', label: 'Documentos', icon: FileText },
   { id: 'comunicacoes', label: 'Comunicações', icon: MessageSquare },
   { id: 'definicoes', label: 'Definições', icon: Settings },
@@ -68,6 +70,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           item.id !== 'membros' &&
           item.id !== 'caixa' &&
           item.id !== 'historias' &&
+          item.id !== 'receitas' &&
           item.id !== 'documentos'
       );
   const navContent = (

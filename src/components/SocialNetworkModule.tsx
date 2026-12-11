@@ -25,6 +25,7 @@ import {
   FileCheck2,
   Heart,
   Image as ImageIcon,
+  Lock,
   MessageCircle,
   MessageSquare,
   Paperclip,
@@ -41,7 +42,8 @@ import {
 } from 'lucide-react';
 import { normalizeText, sanitizeField } from '../lib/antiDuplication';
 import { recordAuditLog } from '../lib/auditLogger';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { parseChronologicalSlices } from '../lib/chronology';
+import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { getLineageBadgeClasses, getLineageShortLabel } from '../lib/lineage';
 import { markFsMediaPublic } from '../lib/mediaResolver';
 import {
@@ -50,8 +52,19 @@ import {
   uploadFamilyImage,
   uploadFamilyImages,
 } from '../lib/mediaUpload';
-import { fastCommit } from '../lib/offlineSyncQueue';
+import { readOfflineSnapshot, writeOfflineSnapshot } from '../lib/offlineCache';
+import {
+  applyOptimisticCollectionCache,
+  enqueueOfflineReplay,
+  fastCommit,
+} from '../lib/offlineSyncQueue';
+import {
+  buildPrivacyViewer,
+  isPostVisibleToViewer,
+  resolveEventParticipantsLabel,
+} from '../lib/privacyFilter';
 import { AnimatedCommentTicker } from './AnimatedCommentTicker';
+import { ChronologicalMarkerBar, ChronologicalTextView } from './ChronologicalTextView';
 import { FamilyImage } from './FamilyImage';
 import { PhotoGalleryGrid } from './PhotoGalleryGrid';
 import {
@@ -213,6 +226,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   const [selectedPhotoCaptions, setSelectedPhotoCaptions] = useState<string[]>([]);
   const [postRelatedToSelf, setPostRelatedToSelf] = useState(false);
   const [postRelatedMemberIds, setPostRelatedMemberIds] = useState<string[]>([]);
+  const [postVisibility, setPostVisibility] = useState<'family' | 'private_mentions'>('family');
   const [postTagSearch, setPostTagSearch] = useState('');
   const [posting, setPosting] = useState(false);
   const [postError, setPostError] = useState<string | null>(null);
@@ -225,6 +239,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   const [editPostContent, setEditPostContent] = useState('');
   const [editPostRelatedToSelf, setEditPostRelatedToSelf] = useState(false);
   const [editPostRelatedMemberIds, setEditPostRelatedMemberIds] = useState<string[]>([]);
+  const [editPostVisibility, setEditPostVisibility] = useState<'family' | 'private_mentions'>('family');
   const [editTagSearch, setEditTagSearch] = useState('');
   const [savingPostEdit, setSavingPostEdit] = useState(false);
   const [processingPendingId, setProcessingPendingId] = useState<string | null>(null);
@@ -252,6 +267,10 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   const [sendingChat, setSendingChat] = useState(false);
 
   const canModerate = currentUser.role === 'super_admin' || currentUser.role === 'elder';
+  const safeCurrentAuthorName = (() => {
+    const clean = sanitizeField(currentUser.displayName || '', 120);
+    return clean.length >= 2 ? clean : 'Membro Familiar';
+  })();
 
   const authorDirectoryByUid = useMemo(() => {
     const map = new Map<string, { photoUrl?: string; username?: string }>();
@@ -414,12 +433,26 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
     return { postId: activeCommentPostId, ...trigger, matches };
   }, [activeCommentPostId, commentInputs, commentCursorPos, mentionCatalog]);
 
-  // Subscribe to Social Posts
+  // Subscribe to Social Posts (offline snapshot + live updates up to 250 posts)
   useEffect(() => {
+    const cached = readOfflineSnapshot<SocialPost[]>('posts');
+    if (cached && cached.length > 0) {
+      setPosts(cached);
+    }
+
+    const onCacheUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ key?: string }>).detail;
+      if (detail?.key === 'posts') {
+        const nextCached = readOfflineSnapshot<SocialPost[]>('posts');
+        if (nextCached) setPosts(nextCached);
+      }
+    };
+    window.addEventListener('nkanga-offline-cache-updated', onCacheUpdated);
+
     const q = query(
       collection(db, 'posts'),
       where('familyId', '==', FAMILY_ID),
-      limit(60)
+      limit(250)
     );
     const unsub = onSnapshot(
       q,
@@ -433,11 +466,15 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
           const tb = (b.createdAt as { seconds?: number })?.seconds || 0;
           return tb - ta;
         });
+        writeOfflineSnapshot('posts', list);
         setPosts(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'posts')
     );
-    return unsub;
+    return () => {
+      window.removeEventListener('nkanga-offline-cache-updated', onCacheUpdated);
+      unsub();
+    };
   }, []);
 
   // Load user's reactions for visible posts
@@ -722,6 +759,8 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       }
 
       const postId = `post_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
+      const effectiveActorUid = auth.currentUser?.uid || currentUser.uid;
       const now = serverTimestamp();
       const cleanBody = sanitizeField(
         postContent.trim() || 'Partilha fotográfica familiar',
@@ -746,15 +785,29 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         .map((n) => sanitizeField(n, 140))
         .slice(0, 25);
 
+      const allParticipantMemberIds = Array.from(
+        new Set([...mentionedMemberIds, ...finalRelatedIds])
+      );
+      const scopeResolved = resolveEventParticipantsLabel(allParticipantMemberIds, members);
+      const visibleToUids = Array.from(
+        new Set([effectiveActorUid, ...mentionedUids, ...scopeResolved.visibleToUids])
+      ).slice(0, 30);
+      const visibleToMemberIds = Array.from(
+        new Set([
+          ...(currentUser.linkedMemberId ? [currentUser.linkedMemberId] : []),
+          ...scopeResolved.visibleToMemberIds,
+        ])
+      ).slice(0, 30);
+
       const cleanCaptions = uploadedUrls.map((_, idx) =>
         sanitizeField(selectedPhotoCaptions[idx] || '', FIELD_LIMITS.photoCaption)
       );
       const hasAnyCaption = cleanCaptions.some((c) => c.length > 0);
       const cleanReferenceDate = sanitizeField(postReferenceDate, 20);
 
-      const basePayload = {
+      const basePayload: Record<string, unknown> = {
         familyId: FAMILY_ID,
-        authorUid: currentUser.uid,
+        authorUid: effectiveActorUid,
         authorName: currentUser.displayName,
         authorRole: currentUser.role,
         ...(postLocation.trim()
@@ -769,6 +822,10 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         relatedToSelf: postRelatedToSelf,
         ...(finalRelatedIds.length > 0 ? { relatedMemberIds: finalRelatedIds } : {}),
         ...(finalRelatedNames.length > 0 ? { relatedMemberNames: finalRelatedNames } : {}),
+        visibility: postVisibility,
+        ...(postVisibility === 'private_mentions'
+          ? { visibleToUids, visibleToMemberIds }
+          : {}),
         ...(uploadedUrls.length > 0
           ? {
               imageUrl: uploadedUrls[0],
@@ -780,45 +837,87 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       };
 
       if (!isCoreFamilyMember && !canModerate) {
-        await fastCommit(
-          'Submissão de publicação para aprovação',
-          `pendingPosts/${postId}`,
-          setDoc(doc(db, 'pendingPosts', postId), {
-            ...basePayload,
-            moderationStatus: 'pending',
-            createdAt: now,
-            updatedAt: now,
-          })
-        );
+        const pendingPlain = {
+          ...basePayload,
+          moderationStatus: 'pending' as const,
+        };
+        if (!isLiveOnline) {
+          enqueueOfflineReplay({
+            label: 'Submissão de publicação pendente',
+            collectionName: 'pendingPosts',
+            docId: postId,
+            opType: 'set',
+            payload: pendingPlain,
+            timestampFields: ['createdAt', 'updatedAt'],
+          });
+        } else {
+          await fastCommit(
+            'Submissão de publicação para aprovação',
+            `pendingPosts/${postId}`,
+            setDoc(doc(db, 'pendingPosts', postId), {
+              ...pendingPlain,
+              createdAt: now,
+              updatedAt: now,
+            })
+          );
+        }
         setPostFeedback(
           'A sua publicação foi enviada e aguarda aprovação do Administrador ou Mais Velho da Família.'
         );
         void recordAuditLog(
-          { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+          { uid: effectiveActorUid, displayName: currentUser.displayName, role: currentUser.role },
           'SUBMETER_PUBLICACAO_PENDENTE',
           `Publicação submetida para moderação: ${postTitle || postContent.slice(0, 80)}`,
           postId
         );
       } else {
-        await fastCommit(
-          'Nova publicação familiar',
-          `posts/${postId}`,
-          setDoc(doc(db, 'posts', postId), {
-            ...basePayload,
-            reactionsCount: 0,
-            commentsCount: 0,
-            approvedForHome: false,
-            approvedForOfficialDoc: false,
-            moderationStatus: 'approved',
-            createdAt: now,
-            updatedAt: now,
-          })
+        const postPlain = {
+          ...basePayload,
+          reactionsCount: 0,
+          commentsCount: 0,
+          approvedForHome: false,
+          approvedForOfficialDoc: false,
+          moderationStatus: 'approved' as const,
+        };
+        if (!isLiveOnline) {
+          enqueueOfflineReplay({
+            label: `Nova publicação "${postTitle || currentUser.displayName}"`,
+            collectionName: 'posts',
+            docId: postId,
+            opType: 'set',
+            payload: postPlain,
+            timestampFields: ['createdAt', 'updatedAt'],
+          });
+        } else {
+          await fastCommit(
+            'Nova publicação familiar',
+            `posts/${postId}`,
+            setDoc(doc(db, 'posts', postId), {
+              ...postPlain,
+              createdAt: now,
+              updatedAt: now,
+            })
+          );
+        }
+        applyOptimisticCollectionCache<SocialPost>('posts', (prev) => [
+          {
+            id: postId,
+            ...(postPlain as Omit<SocialPost, 'id'>),
+            createdAt: { seconds: Math.floor(Date.now() / 1000) },
+          },
+          ...prev.filter((p) => p.id !== postId),
+        ]);
+        setPostFeedback(
+          postVisibility === 'private_mentions'
+            ? 'Publicação privada partilhada apenas para os membros mencionados (e seus documentos pessoais).'
+            : isLiveOnline
+            ? 'Publicação partilhada na Rede Familiar.'
+            : 'Publicação guardada offline e adicionada à fila para sincronização automática.'
         );
-        setPostFeedback('Publicação partilhada na Rede Familiar.');
         void recordAuditLog(
-          { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+          { uid: effectiveActorUid, displayName: currentUser.displayName, role: currentUser.role },
           'NOVA_PUBLICACAO',
-          `Nova publicação no mural: ${postTitle || postContent.slice(0, 80)}`,
+          `Nova publicação no mural (${postVisibility === 'private_mentions' ? 'Privada' : 'Família'}): ${postTitle || postContent.slice(0, 80)}`,
           postId
         );
       }
@@ -831,6 +930,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       setSelectedPhotoCaptions([]);
       setPostRelatedToSelf(false);
       setPostRelatedMemberIds([]);
+      setPostVisibility('family');
       setPostTagSearch('');
     } catch (err) {
       setPostError(err instanceof Error ? err.message : 'Erro ao publicar.');
@@ -859,7 +959,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
           familyId: FAMILY_ID,
           postId: post.id,
           uid: currentUser.uid,
-          authorName: currentUser.displayName,
+          authorName: safeCurrentAuthorName,
           reactionType,
           createdAt: serverTimestamp(),
         };
@@ -867,7 +967,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
           familyId: FAMILY_ID,
           postId: post.id,
           uid: currentUser.uid,
-          authorName: currentUser.displayName,
+          authorName: safeCurrentAuthorName,
           reactionType,
           createdAt: serverTimestamp(),
         });
@@ -906,7 +1006,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         familyId: FAMILY_ID,
         postId: post.id,
         authorUid: currentUser.uid,
-        authorName: currentUser.displayName,
+        authorName: safeCurrentAuthorName,
         authorRole: currentUser.role,
         text: cleanComment,
         ...(mentionedNames.length > 0 ? { mentionedNames } : {}),
@@ -929,6 +1029,10 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
 
   const handleToggleHomeApproval = async (post: SocialPost) => {
     if (!canModerate) return;
+    if (post.visibility === 'private_mentions') {
+      setPostError('Publicações privadas não podem ser destacadas na Página Principal.');
+      return;
+    }
     const postImages = getPostImages(post);
     if (!post.approvedForHome && postImages.length === 0) {
       setPostError(
@@ -966,20 +1070,29 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
           }
         }
 
+        const rawTitle = sanitizeField(post.title || '', 160);
+        const safeHighlightTitle =
+          rawTitle.length >= 2 ? rawTitle : sanitizeField(`Momento por ${post.authorName || 'Familiar'}`, 160);
+        const rawCaption = sanitizeField(post.content || '', 580);
+        const safeHighlightCaption =
+          rawCaption.length >= 2 ? rawCaption : 'Registo fotográfico da Família Ne Nkanga.';
+        const rawPostAuthor = sanitizeField(post.authorName || '', 120);
+        const safePostAuthor = rawPostAuthor.length >= 2 ? rawPostAuthor : 'Membro Familiar';
+
         batch.set(doc(db, 'publicHighlights', post.id), {
           familyId: FAMILY_ID,
           sourcePostId: post.id,
-          title: post.title || `Momento por ${post.authorName}`,
-          caption: post.content.slice(0, 580),
+          title: safeHighlightTitle,
+          caption: safeHighlightCaption,
           imageUrl: postImages[0],
           imageUrls: postImages,
-          authorName: post.authorName,
+          authorName: safePostAuthor,
           reactionsCount: post.reactionsCount,
           commentsCount: post.commentsCount,
           ...(topCommentText ? { featuredComment: topCommentText } : {}),
           approvedForPublic: true,
           approvedByUid: currentUser.uid,
-          approvedByName: currentUser.displayName,
+          approvedByName: safeCurrentAuthorName,
           publishedAt: serverTimestamp(),
         });
       } else {
@@ -1005,6 +1118,10 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
 
   const handleToggleOfficialApproval = async (post: SocialPost) => {
     if (!canModerate) return;
+    if (post.visibility === 'private_mentions') {
+      setPostError('Publicações privadas apenas entram nos documentos pessoais dos membros mencionados.');
+      return;
+    }
     try {
       const nextOfficial = !post.approvedForOfficialDoc;
       await fastCommit(
@@ -1034,6 +1151,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       setPostError('O conteúdo da publicação não pode ficar vazio.');
       return;
     }
+    const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
     setSavingPostEdit(true);
     setPostError(null);
     try {
@@ -1054,22 +1172,71 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         .map((n) => sanitizeField(n, 140))
         .slice(0, 25);
 
-      await fastCommit(
-        'Edição de publicação',
-        `posts/${post.id}`,
-        updateDoc(doc(db, 'posts', post.id), {
-          title: sanitizeField(editPostTitle, 160),
-          referenceDate: sanitizeField(editPostReferenceDate, 20),
-          content: cleanBody,
-          mentionedNames,
-          mentionedMemberIds,
-          mentionedUids,
-          relatedToSelf: editPostRelatedToSelf,
-          relatedMemberIds: finalRelatedIds,
-          relatedMemberNames: finalRelatedNames,
-          updatedAt: serverTimestamp(),
-        })
+      const allParticipantIds = Array.from(
+        new Set([...mentionedMemberIds, ...finalRelatedIds])
       );
+      const scopeResolved = resolveEventParticipantsLabel(allParticipantIds, members);
+      const visibleToUids =
+        editPostVisibility === 'private_mentions'
+          ? Array.from(
+              new Set([post.authorUid, currentUser.uid, ...mentionedUids, ...scopeResolved.visibleToUids])
+            ).slice(0, 30)
+          : [];
+      const visibleToMemberIds =
+        editPostVisibility === 'private_mentions'
+          ? Array.from(
+              new Set([
+                ...(currentUser.linkedMemberId ? [currentUser.linkedMemberId] : []),
+                ...scopeResolved.visibleToMemberIds,
+              ])
+            ).slice(0, 30)
+          : [];
+
+      const updatePlain: Record<string, unknown> = {
+        title: sanitizeField(editPostTitle, 160),
+        referenceDate: sanitizeField(editPostReferenceDate, 20),
+        content: cleanBody,
+        mentionedNames,
+        mentionedMemberIds,
+        mentionedUids,
+        relatedToSelf: editPostRelatedToSelf,
+        relatedMemberIds: finalRelatedIds,
+        relatedMemberNames: finalRelatedNames,
+        visibility: editPostVisibility,
+        visibleToUids,
+        visibleToMemberIds,
+        ...(canModerate && editPostVisibility === 'private_mentions'
+          ? { approvedForHome: false, approvedForOfficialDoc: false }
+          : {}),
+      };
+
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: 'Edição de publicação',
+          collectionName: 'posts',
+          docId: post.id,
+          opType: 'update',
+          payload: updatePlain,
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          'Edição de publicação',
+          `posts/${post.id}`,
+          updateDoc(doc(db, 'posts', post.id), {
+            ...updatePlain,
+            updatedAt: serverTimestamp(),
+          })
+        );
+        if (canModerate && editPostVisibility === 'private_mentions' && post.approvedForHome) {
+          void deleteDoc(doc(db, 'publicHighlights', post.id)).catch(() => undefined);
+        }
+      }
+
+      applyOptimisticCollectionCache<SocialPost>('posts', (prev) =>
+        prev.map((p) => (p.id === post.id ? ({ ...p, ...updatePlain } as SocialPost) : p))
+      );
+
       setEditingPostId(null);
       void recordAuditLog(
         { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
@@ -1086,15 +1253,28 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
 
   const handleDeletePost = async (post: SocialPost) => {
     if (!canModerate && post.authorUid !== currentUser.uid) return;
+    const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
     try {
-      await fastCommit(
-        'Remoção de publicação',
-        `posts/${post.id}`,
-        deleteDoc(doc(db, 'posts', post.id))
-      );
-      if (post.approvedForHome) {
-        void deleteDoc(doc(db, 'publicHighlights', post.id)).catch(() => undefined);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: 'Remoção de publicação',
+          collectionName: 'posts',
+          docId: post.id,
+          opType: 'delete',
+        });
+      } else {
+        await fastCommit(
+          'Remoção de publicação',
+          `posts/${post.id}`,
+          deleteDoc(doc(db, 'posts', post.id))
+        );
+        if (post.approvedForHome) {
+          void deleteDoc(doc(db, 'publicHighlights', post.id)).catch(() => undefined);
+        }
       }
+      applyOptimisticCollectionCache<SocialPost>('posts', (prev) =>
+        prev.filter((p) => p.id !== post.id)
+      );
       void recordAuditLog(
         { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
         'ELIMINAR_PUBLICACAO',
@@ -1237,7 +1417,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         familyId: FAMILY_ID,
         convId: activeConvId,
         senderUid: currentUser.uid,
-        senderName: currentUser.displayName,
+        senderName: safeCurrentAuthorName,
         text: sanitizeField(chatText.trim() || 'Fotografia enviada', 1500),
         ...(imageUrl ? { imageUrl } : {}),
         createdAt: now,
@@ -1283,9 +1463,19 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
     [activeDirectoryPeers]
   );
 
+  const privacyViewer = useMemo(
+    () => buildPrivacyViewer(currentUser, members),
+    [currentUser, members]
+  );
+
+  const visiblePosts = useMemo(
+    () => posts.filter((p) => isPostVisibleToViewer(p, privacyViewer)),
+    [posts, privacyViewer]
+  );
+
   const filteredPosts = useMemo(() => {
     const q = normalizeText(postSearchQuery);
-    return posts.filter((p) => {
+    return visiblePosts.filter((p) => {
       if (feedFilter === 'photos' && getPostImages(p).length === 0) return false;
       if (feedFilter === 'home' && !p.approvedForHome) return false;
       if (feedFilter === 'official' && !p.approvedForOfficialDoc) return false;
@@ -1302,7 +1492,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       );
       return hay.includes(q);
     });
-  }, [posts, feedFilter, postSearchQuery]);
+  }, [visiblePosts, feedFilter, postSearchQuery]);
 
   const otherMembers = useMemo(() => {
     const q = memberSearch.trim().toLowerCase();
@@ -1350,7 +1540,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
               tab === 'feed' ? 'bg-[#155EEF] text-white' : 'text-slate-600 hover:text-[#0A2E6E]'
             }`}
           >
-            Mural & Publicações ({posts.length})
+            Mural & Publicações ({visiblePosts.length})
           </button>
           {isCoreFamilyMember && (
             <button
@@ -1439,6 +1629,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                   </button>
                 )}
               </div>
+              <ChronologicalMarkerBar value={postContent} onChange={setPostContent} className="mb-1.5" />
               <textarea
                 rows={4}
                 value={postContent}
@@ -1655,6 +1846,43 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                   )}
                 </div>
               )}
+
+              {isCoreFamilyMember && (
+                <div className="pt-2 border-t border-[#DCE6F5] space-y-1.5">
+                  <span className="block text-xs font-bold text-[#0A2E6E]">
+                    Privacidade da Publicação
+                  </span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPostVisibility('family')}
+                      className={`px-3 py-2 rounded-lg text-left text-xs border transition-colors ${
+                        postVisibility === 'family'
+                          ? 'bg-[#0A2E6E] text-white border-[#0A2E6E] font-bold'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-blue-50'
+                      }`}
+                    >
+                      Toda a Família
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPostVisibility('private_mentions')}
+                      className={`px-3 py-2 rounded-lg text-left text-xs border transition-colors ${
+                        postVisibility === 'private_mentions'
+                          ? 'bg-amber-600 text-white border-amber-600 font-bold'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-amber-50'
+                      }`}
+                    >
+                      Privado · Apenas Membros Mencionados (@)
+                    </button>
+                  </div>
+                  {postVisibility === 'private_mentions' && (
+                    <p className="text-[11px] text-amber-800 leading-snug">
+                      Apenas o autor e os membros identificados (@nome ou selecionados acima) vêem esta publicação, entrando apenas nos respetivos dossiês pessoais.
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             <button
@@ -1674,7 +1902,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
                   {[
-                    { id: 'all', label: `Todas (${posts.length})` },
+                    { id: 'all', label: `Todas (${visiblePosts.length})` },
                     { id: 'photos', label: 'Com Fotos' },
                     { id: 'home', label: 'Página Principal' },
                     { id: 'official', label: 'Doc. Oficial' },
@@ -1919,6 +2147,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                               setEditPostContent(post.content);
                               setEditPostRelatedToSelf(Boolean(post.relatedToSelf));
                               setEditPostRelatedMemberIds(post.relatedMemberIds || []);
+                              setEditPostVisibility(post.visibility || 'family');
                               setEditTagSearch('');
                             }
                           }}
@@ -2049,6 +2278,32 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                               )}
                             </div>
                           )}
+                          {isCoreFamilyMember && (
+                            <div className="pt-2 border-t border-[#DCE6F5] flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setEditPostVisibility('family')}
+                                className={`px-2.5 py-1 rounded-md text-xs border ${
+                                  editPostVisibility === 'family'
+                                    ? 'bg-[#0A2E6E] text-white border-[#0A2E6E] font-bold'
+                                    : 'bg-white text-slate-700 border-slate-200'
+                                }`}
+                              >
+                                Toda a Família
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditPostVisibility('private_mentions')}
+                                className={`px-2.5 py-1 rounded-md text-xs border ${
+                                  editPostVisibility === 'private_mentions'
+                                    ? 'bg-amber-600 text-white border-amber-600 font-bold'
+                                    : 'bg-white text-slate-700 border-slate-200'
+                                }`}
+                              >
+                                Privado · Apenas Mencionados (@)
+                              </button>
+                            </div>
+                          )}
                         </div>
                         <div className="flex justify-end gap-2">
                           <button
@@ -2070,9 +2325,19 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                       </div>
                     ) : (
                       <>
-                        <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">
-                          {renderTextWithMentions(post.content)}
-                        </p>
+                        {post.visibility === 'private_mentions' && (
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-bold mb-1">
+                            <Lock className="w-3 h-3" />
+                            <span>Privado · Apenas Membros Mencionados</span>
+                          </div>
+                        )}
+                        {parseChronologicalSlices(post.content).some((s) => s.hasExplicitDate) ? (
+                          <ChronologicalTextView text={post.content} compact />
+                        ) : (
+                          <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">
+                            {renderTextWithMentions(post.content)}
+                          </p>
+                        )}
                         {(post.relatedToSelf ||
                           (post.relatedMemberIds && post.relatedMemberIds.length > 0)) && (
                           <div className="flex flex-wrap items-center gap-1.5 pt-1">
@@ -2149,7 +2414,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                         )}
                       </div>
 
-                      {canModerate && (
+                      {canModerate && post.visibility !== 'private_mentions' && (
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"

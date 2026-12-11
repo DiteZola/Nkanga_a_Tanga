@@ -2,13 +2,16 @@
   "entities": {
     "SystemBootstrap": {
       "title": "SystemBootstrap",
-      "description": "One-time lock recording the first registered administrator.",
+      "description": "Bootstrap lock recording up to the first four registered system administrators.",
       "type": "object",
       "properties": {
         "familyId": { "type": "string", "enum": ["ne-nkanga"] },
         "adminUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "adminEmail": { "type": "string", "format": "email", "maxLength": 160 },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "adminUids": { "type": "array", "maxItems": 4 },
+        "adminCount": { "type": "integer", "minimum": 1, "maximum": 4 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["familyId", "adminUid", "adminEmail", "createdAt"]
     },
@@ -200,7 +203,7 @@
         "authorLocation": { "type": "string", "maxLength": 100 },
         "title": { "type": "string", "maxLength": 160 },
         "referenceDate": { "type": "string", "maxLength": 20 },
-        "content": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 4000 },
         "imageUrl": { "type": "string", "maxLength": 400 },
         "imageUrls": { "type": "array" },
         "photoCaptions": { "type": "array" },
@@ -208,6 +211,9 @@
         "mentionedNames": { "type": "array" },
         "mentionedMemberIds": { "type": "array" },
         "mentionedUids": { "type": "array" },
+        "visibility": { "type": "string", "enum": ["family", "private_mentions"] },
+        "visibleToUids": { "type": "array" },
+        "visibleToMemberIds": { "type": "array" },
         "relatedToSelf": { "type": "boolean" },
         "relatedMemberIds": { "type": "array" },
         "relatedMemberNames": { "type": "array" },
@@ -234,7 +240,7 @@
         "authorLocation": { "type": "string", "maxLength": 100 },
         "title": { "type": "string", "maxLength": 160 },
         "referenceDate": { "type": "string", "maxLength": 20 },
-        "content": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 4000 },
         "imageUrl": { "type": "string", "maxLength": 400 },
         "imageUrls": { "type": "array" },
         "photoCaptions": { "type": "array" },
@@ -242,6 +248,9 @@
         "mentionedNames": { "type": "array" },
         "mentionedMemberIds": { "type": "array" },
         "mentionedUids": { "type": "array" },
+        "visibility": { "type": "string", "enum": ["family", "private_mentions"] },
+        "visibleToUids": { "type": "array" },
+        "visibleToMemberIds": { "type": "array" },
         "relatedToSelf": { "type": "boolean" },
         "relatedMemberIds": { "type": "array" },
         "relatedMemberNames": { "type": "array" },
@@ -359,8 +368,8 @@
         "municipality": { "type": "string", "maxLength": 100 },
         "originVillage": { "type": "string", "minLength": 2, "maxLength": 80 },
         "occupation": { "type": "string", "maxLength": 120 },
-        "biography": { "type": "string", "maxLength": 3000 },
-        "autobiography": { "type": "string", "maxLength": 3000 },
+        "biography": { "type": "string", "maxLength": 8000 },
+        "autobiography": { "type": "string", "maxLength": 8000 },
         "customFields": { "type": "array" },
         "documentHash": { "type": "string", "maxLength": 128 },
         "identitySignature": { "type": "string", "minLength": 6, "maxLength": 128 },
@@ -542,9 +551,17 @@
         "eventStatus": { "type": "string", "enum": ["planned", "completed", "cancelled"] },
         "approvedForPublic": { "type": "boolean" },
         "approvedForOfficialDoc": { "type": "boolean" },
-        "summary": { "type": "string", "minLength": 5, "maxLength": 1200 },
+        "summary": { "type": "string", "minLength": 5, "maxLength": 4000 },
         "imageUrls": { "type": "array" },
         "photoCaptions": { "type": "array" },
+        "mentionedNames": { "type": "array" },
+        "mentionedMemberIds": { "type": "array" },
+        "mentionedUids": { "type": "array" },
+        "relatedMemberIds": { "type": "array" },
+        "relatedMemberNames": { "type": "array" },
+        "visibility": { "type": "string", "enum": ["family", "private_mentions"] },
+        "visibleToUids": { "type": "array" },
+        "visibleToMemberIds": { "type": "array" },
         "attendeesCount": { "type": "integer" },
         "commentsCount": { "type": "integer" },
         "createdBy": { "type": "string", "maxLength": 128 },
@@ -576,11 +593,11 @@
         "familyId": { "type": "string", "enum": ["ne-nkanga"] },
         "title": { "type": "string", "minLength": 3, "maxLength": 160 },
         "category": { "type": "string", "enum": ["Origem & Aldeia", "Linhagem & Ancestrais", "Tradicao & Cultura", "Biografia Coletiva", "Diaspora & Superacao", "Outro"] },
-        "eraOrDate": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "eraOrDate": { "type": "string", "minLength": 1, "maxLength": 80 },
         "location": { "type": "string", "minLength": 2, "maxLength": 120 },
         "village": { "type": "string", "maxLength": 80 },
         "narrator": { "type": "string", "maxLength": 120 },
-        "body": { "type": "string", "minLength": 10, "maxLength": 6000 },
+        "body": { "type": "string", "minLength": 5, "maxLength": 12000 },
         "photos": { "type": "array" },
         "relatedMemberIds": { "type": "array" },
         "relatedMemberNames": { "type": "array" },
@@ -770,6 +787,44 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["familyId", "fromMemberId", "fromMemberName", "toMemberId", "toMemberName", "relationLabel", "createdByUid", "createdByName", "createdAt"]
+    },
+    "TraditionalDisease": {
+      "title": "TraditionalDisease",
+      "description": "Registered health conditions and ailments treated by family traditional recipes.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "normalizedName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 600 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "name", "normalizedName", "createdBy", "createdByName", "createdAt", "updatedAt"]
+    },
+    "TraditionalRemedy": {
+      "title": "TraditionalRemedy",
+      "description": "Ancestral and traditional medicinal recipe with ingredients, preparation, and dosage.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "enum": ["ne-nkanga"] },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "diseaseId": { "type": "string", "maxLength": 128 },
+        "diseaseName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "ingredients": { "type": "string", "minLength": 3, "maxLength": 4000 },
+        "preparation": { "type": "string", "minLength": 3, "maxLength": 6000 },
+        "dosage": { "type": "string", "minLength": 2, "maxLength": 1500 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "originOrSource": { "type": "string", "maxLength": 160 },
+        "photoUrl": { "type": "string", "maxLength": 400 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "title", "diseaseName", "ingredients", "preparation", "dosage", "createdBy", "authorName", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -912,6 +967,14 @@
     "/kinshipAssertions/{assertionId}": {
       "schema": { "$ref": "#/entities/KinshipAssertion" },
       "description": "Explicitly identified kinship assertions recorded by members."
+    },
+    "/traditionalDiseases/{diseaseId}": {
+      "schema": { "$ref": "#/entities/TraditionalDisease" },
+      "description": "Diseases and health conditions cataloged for traditional medicinal recipes."
+    },
+    "/traditionalRemedies/{remedyId}": {
+      "schema": { "$ref": "#/entities/TraditionalRemedy" },
+      "description": "Ancestral and traditional medicinal recipes passed down in Família Ne Nkanga."
     }
   }
 }

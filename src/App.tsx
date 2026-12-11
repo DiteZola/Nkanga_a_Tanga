@@ -13,6 +13,7 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -51,16 +52,20 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { OurFamilyView } from './components/OurFamilyView';
 import { ProfileModule } from './components/ProfileModule';
 import { PublicHomePage } from './components/PublicHomePage';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { SettingsAdminModule } from './components/SettingsAdminModule';
 import { Sidebar } from './components/Sidebar';
 import { SocialNetworkModule } from './components/SocialNetworkModule';
 import { StoriesModule } from './components/StoriesModule';
 import { SyncHeaderControl } from './components/SyncHeaderControl';
+import { TraditionalRemediesModule } from './components/TraditionalRemediesModule';
 import { TreasuryModule } from './components/TreasuryModule';
 import {
   auth,
   BOOTSTRAPPED_ADMIN_EMAIL,
   db,
+  FIREBASE_WEB_CONFIG,
+  isPermissionDeniedError,
 } from './lib/firebase';
 import {
   cacheKnownFamilyNames,
@@ -69,7 +74,6 @@ import {
   extractUniqueFamilyNames,
   extractUniqueVillages,
 } from './lib/familyIntelligence';
-import { recordAuditLog } from './lib/auditLogger';
 import { getLineageBadgeClasses, getLineageShortLabel } from './lib/lineage';
 import { ensureLinkedFamilyMemberForUser } from './lib/memberProvisioning';
 import { prewarmFamilyMedia } from './lib/mediaResolver';
@@ -85,6 +89,7 @@ import {
   saveOfflineSession,
 } from './lib/offlineAuth';
 import { readOfflineSnapshot, writeOfflineSnapshot } from './lib/offlineCache';
+import { replayOfflineMutationsNow } from './lib/offlineSyncQueue';
 import {
   claimOrUpdateUsernameIndex,
   isUsernameAvailable,
@@ -117,6 +122,8 @@ import {
   PublicEvent,
   PublicHighlight,
   SocialPost,
+  TraditionalDisease,
+  TraditionalRemedy,
   UserAccount,
   UserRole,
 } from './types/family';
@@ -206,9 +213,13 @@ function FamilyPlatformApp() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userAccount, setUserAccount] = useState<UserAccount | null>(null);
   const [offlineAccount, setOfflineAccount] = useState<UserAccount | null>(() =>
-    typeof navigator !== 'undefined' && !navigator.onLine ? readOfflineSession() : null
+    readOfflineSession()
+  );
+  const [isDeviceOnline, setIsDeviceOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
   );
   const [bootProfileError, setBootProfileError] = useState<string | null>(null);
+  const [firebasePermissionBlocked, setFirebasePermissionBlocked] = useState(false);
 
   // Public landing vs Auth screen toggle (auth only opens when clicking Entrar / Cadastrar-se)
   const [showAuthScreen, setShowAuthScreen] = useState(false);
@@ -297,6 +308,12 @@ function FamilyPlatformApp() {
   const [passwordRequests, setPasswordRequests] = useState<PasswordSupportRequest[]>(
     () => readOfflineSnapshot<PasswordSupportRequest[]>('passwordSupportRequests') ?? []
   );
+  const [traditionalDiseases, setTraditionalDiseases] = useState<TraditionalDisease[]>(
+    () => readOfflineSnapshot<TraditionalDisease[]>('traditionalDiseases') ?? []
+  );
+  const [traditionalRemedies, setTraditionalRemedies] = useState<TraditionalRemedy[]>(
+    () => readOfflineSnapshot<TraditionalRemedy[]>('traditionalRemedies') ?? []
+  );
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
 
   // 1. Public Landing Subscriptions (only real approved data + offline-first sync)
@@ -304,13 +321,17 @@ function FamilyPlatformApp() {
     const unsubSettings = onSnapshot(
       doc(db, 'familySettings', 'main'),
       (snap) => {
+        setFirebasePermissionBlocked(false);
         if (snap.exists()) {
           const next = snap.data() as FamilySettings;
           setSettings(next);
           writeOfflineSnapshot('familySettings', next);
         }
       },
-      () => {
+      (err) => {
+        if (isPermissionDeniedError(err)) {
+          setFirebasePermissionBlocked(true);
+        }
         // Keep cached/default settings when offline
       }
     );
@@ -386,7 +407,360 @@ function FamilyPlatformApp() {
     void prewarmFamilyMedia(urls);
   }, [publicHighlights]);
 
-  // 2. Auth State, Registration Hydration & First-Admin Bootstrap vs Pending Approval
+  useEffect(() => {
+    const onOnline = () => setIsDeviceOnline(true);
+    const onOffline = () => setIsDeviceOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  const MAX_INITIAL_SYSTEM_ADMINS = 4;
+
+  const claimInitialAdminSlotIfAvailable = async (
+    uid: string,
+    safeEmail: string
+  ): Promise<boolean> => {
+    const initRef = doc(db, 'systemBootstrap', 'init');
+    return runTransaction(db, async (tx) => {
+      const initSnap = await tx.get(initRef);
+      const now = serverTimestamp();
+      if (!initSnap.exists()) {
+        tx.set(initRef, {
+          familyId: FAMILY_ID,
+          adminUid: uid,
+          adminEmail: safeEmail,
+          adminUids: [uid],
+          adminCount: 1,
+          createdAt: now,
+          updatedAt: now,
+        });
+        return true;
+      }
+
+      const data = initSnap.data() as {
+        adminUid?: string;
+        adminUids?: string[];
+      };
+      const existingUids = Array.isArray(data.adminUids)
+        ? data.adminUids.filter((id): id is string => typeof id === 'string' && id.length > 0)
+        : data.adminUid
+          ? [data.adminUid]
+          : [];
+
+      if (existingUids.includes(uid)) {
+        return true;
+      }
+
+      if (existingUids.length < MAX_INITIAL_SYSTEM_ADMINS) {
+        const nextUids = [...existingUids, uid];
+        tx.update(initRef, {
+          adminUids: nextUids,
+          adminCount: nextUids.length,
+          updatedAt: now,
+        });
+        return true;
+      }
+
+      return false;
+    });
+  };
+
+  const hydrateAuthenticatedUser = async (user: User) => {
+    setBootProfileError(null);
+    setFirebasePermissionBlocked(false);
+
+    try {
+      const tokenRes = await user.getIdTokenResult();
+      if (!tokenRes.claims.email_verified) {
+        await user.getIdToken(true);
+      }
+    } catch {
+      // Ignore offline token check errors
+    }
+
+    const cached = readCachedUserAccount(user.uid);
+    if (cached) {
+      setUserAccount(cached);
+      setAuthReady(true);
+    }
+
+    try {
+      const userRef = doc(db, 'users', user.uid);
+      const snap = await getDoc(userRef);
+
+      if (snap.exists()) {
+        let fresh = snap.data() as UserAccount;
+        const safeEmail = (fresh.email || user.email || 'membro@nkanga.ao').slice(0, 160);
+        const isBootAdmin =
+          user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+
+        if (fresh.status === 'pending' && fresh.role === 'member') {
+          const claimedSlot = await claimInitialAdminSlotIfAvailable(user.uid, safeEmail).catch(
+            () => false
+          );
+          if (claimedSlot || isBootAdmin) {
+            const now = serverTimestamp();
+            const safeVillage =
+              fresh.village && fresh.village.trim().length >= 2 ? fresh.village.trim() : 'Tanga';
+            const batch = writeBatch(db);
+            batch.set(doc(db, 'admins', user.uid), {
+              uid: user.uid,
+              email: safeEmail,
+              grantedBy: 'system_bootstrap',
+              createdAt: now,
+            });
+            batch.update(userRef, {
+              role: 'super_admin',
+              status: 'active',
+              updatedAt: now,
+            });
+            batch.set(
+              doc(db, 'memberDirectory', user.uid),
+              {
+                uid: user.uid,
+                familyId: FAMILY_ID,
+                ...(fresh.username ? { username: fresh.username } : {}),
+                displayName: fresh.displayName,
+                role: 'super_admin',
+                profileCategory: fresh.profileCategory || 'familia',
+                lineageType: fresh.lineageType || 'familia_materna',
+                ...(fresh.familyName ? { familyName: fresh.familyName } : {}),
+                village: safeVillage,
+                ...(fresh.country ? { country: fresh.country } : {}),
+                ...(fresh.provinceOrCity ? { provinceOrCity: fresh.provinceOrCity } : {}),
+                ...(fresh.photoUrl ? { photoUrl: fresh.photoUrl } : {}),
+                status: 'active',
+                isOnline: true,
+                lastSeenAt: now,
+                updatedAt: now,
+              },
+              { merge: true }
+            );
+            await batch.commit();
+            fresh = { ...fresh, role: 'super_admin', status: 'active' };
+          }
+        }
+
+        cacheUserAccount(fresh);
+        setUserAccount(fresh);
+        setFirebasePermissionBlocked(false);
+      } else {
+        const safeEmail = (user.email || 'membro@nkanga.ao').slice(0, 160);
+        const draft = readPendingRegistrationDraft(safeEmail);
+
+        const rawName = (
+          draft?.displayName ||
+          user.displayName ||
+          user.email?.split('@')[0] ||
+          'Familiar Ne Nkanga'
+        )
+          .trim()
+          .slice(0, 120);
+        const safeDisplayName = rawName.length >= 2 ? rawName : 'Familiar Ne Nkanga';
+        const rawVillage = (draft?.village || 'Tanga').trim().slice(0, 80);
+        const safeVillage = rawVillage.length >= 2 ? rawVillage : 'Tanga';
+
+        // Optional profile & parent photographs upload from pending registration buffer
+        let uploadedPhotoUrl: string | undefined = user.photoURL || undefined;
+        let uploadedFatherPhotoUrl: string | undefined;
+        let uploadedMotherPhotoUrl: string | undefined;
+        try {
+          const pendingPhotoData = sessionStorage.getItem(PENDING_PHOTO_STORAGE_KEY);
+          if (pendingPhotoData) {
+            const photoFile = dataUrlToImageFile(pendingPhotoData, `perfil_${user.uid}.jpg`);
+            if (photoFile) {
+              const uploaded = await uploadFamilyImage(photoFile);
+              uploadedPhotoUrl = uploaded.url;
+            }
+          }
+          const pendingFatherPhoto = sessionStorage.getItem(PENDING_FATHER_PHOTO_KEY);
+          if (pendingFatherPhoto) {
+            const fFile = dataUrlToImageFile(pendingFatherPhoto, `pai_${user.uid}.jpg`);
+            if (fFile) {
+              const uploadedF = await uploadFamilyImage(fFile);
+              uploadedFatherPhotoUrl = uploadedF.url;
+            }
+          }
+          const pendingMotherPhoto = sessionStorage.getItem(PENDING_MOTHER_PHOTO_KEY);
+          if (pendingMotherPhoto) {
+            const mFile = dataUrlToImageFile(pendingMotherPhoto, `mae_${user.uid}.jpg`);
+            if (mFile) {
+              const uploadedM = await uploadFamilyImage(mFile);
+              uploadedMotherPhotoUrl = uploadedM.url;
+            }
+          }
+        } catch {
+          // Non-blocking: user can also upload photo later
+        }
+
+        const isBootAdmin =
+          user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+
+        const claimedAdminSlot = await claimInitialAdminSlotIfAvailable(user.uid, safeEmail);
+        const shouldBeSuperAdmin = claimedAdminSlot || isBootAdmin;
+        const now = serverTimestamp();
+
+        const rawUsernameCandidate = draft?.username
+          ? normalizeUsernameInput(draft.username)
+          : suggestUsernameFromName(safeDisplayName);
+        const baseUsername = isValidUsername(rawUsernameCandidate)
+          ? rawUsernameCandidate
+          : suggestUsernameFromName(safeDisplayName);
+        const usernameFree = await isUsernameAvailable(baseUsername, user.uid);
+        const chosenUsername = usernameFree
+          ? baseUsername
+          : `${baseUsername.slice(0, 34)}_${user.uid.slice(0, 4).toLowerCase()}`;
+
+        const draftFields: Partial<UserAccount> = {
+          username: chosenUsername,
+          ...(draft?.familyName ? { familyName: draft.familyName } : { familyName: 'Ne Nkanga' }),
+          ...(draft?.fatherFamilyName ? { fatherFamilyName: draft.fatherFamilyName } : {}),
+          ...(draft?.motherFamilyName ? { motherFamilyName: draft.motherFamilyName } : {}),
+          ...(draft?.profileCategory
+            ? { profileCategory: draft.profileCategory }
+            : { profileCategory: 'familia' }),
+          ...(draft?.lineageType
+            ? { lineageType: draft.lineageType }
+            : { lineageType: 'familia_materna' }),
+          ...(draft?.fatherName ? { fatherName: draft.fatherName } : {}),
+          ...(draft?.motherName ? { motherName: draft.motherName } : {}),
+          ...(draft?.fatherVillage ? { fatherVillage: draft.fatherVillage } : {}),
+          ...(draft?.motherVillage ? { motherVillage: draft.motherVillage } : {}),
+          ...(draft?.fatherCountry ? { fatherCountry: draft.fatherCountry } : {}),
+          ...(draft?.fatherProvince ? { fatherProvince: draft.fatherProvince } : {}),
+          ...(draft?.fatherMunicipality ? { fatherMunicipality: draft.fatherMunicipality } : {}),
+          ...(uploadedFatherPhotoUrl ? { fatherPhotoUrl: uploadedFatherPhotoUrl } : {}),
+          ...(draft?.motherCountry ? { motherCountry: draft.motherCountry } : {}),
+          ...(draft?.motherProvince ? { motherProvince: draft.motherProvince } : {}),
+          ...(draft?.motherMunicipality ? { motherMunicipality: draft.motherMunicipality } : {}),
+          ...(uploadedMotherPhotoUrl ? { motherPhotoUrl: uploadedMotherPhotoUrl } : {}),
+          ...(draft?.country ? { country: draft.country } : { country: 'Angola' }),
+          ...(draft?.provinceOrCity ? { provinceOrCity: draft.provinceOrCity } : {}),
+          ...(draft?.municipality ? { municipality: draft.municipality } : {}),
+          ...(draft?.phone ? { phone: draft.phone.replace(/\D/g, '').slice(0, 15) } : {}),
+          ...(draft?.address ? { address: draft.address } : {}),
+          ...(draft?.birthDate ? { birthDate: draft.birthDate } : {}),
+          ...(draft?.gender ? { gender: draft.gender } : {}),
+          ...(draft?.documentType ? { documentType: draft.documentType } : {}),
+          ...(draft?.documentNumber ? { documentNumber: draft.documentNumber } : {}),
+          ...(uploadedPhotoUrl ? { photoUrl: uploadedPhotoUrl } : {}),
+        };
+
+        if (shouldBeSuperAdmin) {
+          // One of the first 4 registrations (or bootstrapped admin) becomes General System Administrator
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'admins', user.uid), {
+            uid: user.uid,
+            email: safeEmail,
+            grantedBy: 'system_bootstrap',
+            createdAt: now,
+          });
+          const adminProfile: UserAccount = {
+            uid: user.uid,
+            familyId: FAMILY_ID,
+            displayName: safeDisplayName,
+            email: safeEmail,
+            role: 'super_admin',
+            status: 'active',
+            village: safeVillage,
+            ...draftFields,
+            profileCategory: 'familia',
+            lineageType:
+              draft?.lineageType && draft.profileCategory === 'familia'
+                ? draft.lineageType
+                : 'familia_materna',
+          };
+          batch.set(userRef, {
+            ...adminProfile,
+            createdAt: now,
+            updatedAt: now,
+          });
+          batch.set(doc(db, 'memberDirectory', user.uid), {
+            uid: user.uid,
+            familyId: FAMILY_ID,
+            username: chosenUsername,
+            displayName: safeDisplayName,
+            role: 'super_admin',
+            profileCategory: adminProfile.profileCategory,
+            lineageType: adminProfile.lineageType,
+            familyName: adminProfile.familyName || 'Ne Nkanga',
+            village: adminProfile.village,
+            ...(adminProfile.country ? { country: adminProfile.country } : {}),
+            ...(adminProfile.provinceOrCity
+              ? { provinceOrCity: adminProfile.provinceOrCity }
+              : {}),
+            ...(uploadedPhotoUrl ? { photoUrl: uploadedPhotoUrl } : {}),
+            status: 'active',
+            isOnline: true,
+            lastSeenAt: now,
+            updatedAt: now,
+          });
+          await batch.commit();
+          setUserAccount(adminProfile);
+        } else {
+          // 5th+ registrations start pending approval from System Admin or Elders
+          const pendingProfile: UserAccount = {
+            uid: user.uid,
+            familyId: FAMILY_ID,
+            displayName: safeDisplayName,
+            email: safeEmail,
+            role: 'member',
+            status: 'pending',
+            village: safeVillage,
+            ...draftFields,
+          };
+          await setDoc(userRef, {
+            ...pendingProfile,
+            createdAt: now,
+            updatedAt: now,
+          });
+          setUserAccount(pendingProfile);
+        }
+
+        void claimOrUpdateUsernameIndex({
+          uid: user.uid,
+          email: safeEmail,
+          username: chosenUsername,
+        }).catch(() => undefined);
+
+        const savedSnap = await getDoc(userRef);
+        if (savedSnap.exists()) {
+          cacheUserAccount(savedSnap.data() as UserAccount);
+        }
+        localStorage.removeItem(PENDING_REG_STORAGE_KEY);
+        sessionStorage.removeItem(PENDING_PHOTO_STORAGE_KEY);
+        sessionStorage.removeItem(PENDING_FATHER_PHOTO_KEY);
+        sessionStorage.removeItem(PENDING_MOTHER_PHOTO_KEY);
+      }
+    } catch (error) {
+      if (isPermissionDeniedError(error)) {
+        setFirebasePermissionBlocked(true);
+        setUserAccount(null);
+        setBootProfileError(
+          `Permissão recusada no Firebase (projeto "${FIREBASE_WEB_CONFIG.projectId}"). Publique o ficheiro firestore.rules no Firebase Console (Firestore Database → Regras → Publicar) para permitir guardar e ler os dados.`
+        );
+        return;
+      }
+      const fallback = readCachedUserAccount(user.uid);
+      if (fallback) {
+        setUserAccount(fallback);
+      } else {
+        setBootProfileError(
+          error instanceof Error
+            ? `Não foi possível guardar ou carregar o seu perfil no Firebase (${error.message}).`
+            : 'Erro ao carregar o perfil familiar.'
+        );
+      }
+    } finally {
+      setAuthReady(true);
+    }
+  };
+
+  // 2. Auth State, Registration Hydration & First-4 Admins Bootstrap vs Pending Approval
   useEffect(() => {
     void getRedirectResult(auth).catch(() => undefined);
     const unsub = onAuthStateChanged(auth, async (user) => {
@@ -394,10 +768,6 @@ function FamilyPlatformApp() {
       setBootProfileError(null);
       if (!user) {
         setUserAccount(null);
-        if (navigator.onLine) {
-          setOfflineAccount(null);
-          clearOfflineSession();
-        }
         setShowAuthScreen(false);
         setAuthReady(true);
         return;
@@ -411,301 +781,7 @@ function FamilyPlatformApp() {
         return;
       }
 
-      try {
-        const tokenRes = await user.getIdTokenResult();
-        if (!tokenRes.claims.email_verified) {
-          await user.getIdToken(true);
-        }
-      } catch {
-        // Ignore offline token check errors
-      }
-
-      const cached = readCachedUserAccount(user.uid);
-      if (cached) {
-        setUserAccount(cached);
-        setAuthReady(true);
-      }
-
-      try {
-        const userRef = doc(db, 'users', user.uid);
-        const snap = await getDoc(userRef);
-
-        if (snap.exists()) {
-          const fresh = snap.data() as UserAccount;
-          cacheUserAccount(fresh);
-          setUserAccount(fresh);
-        } else {
-          const safeEmail = (user.email || 'membro@nkanga.ao').slice(0, 160);
-          const draft = readPendingRegistrationDraft(safeEmail);
-
-          const rawName = (
-            draft?.displayName ||
-            user.displayName ||
-            user.email?.split('@')[0] ||
-            'Familiar Ne Nkanga'
-          )
-            .trim()
-            .slice(0, 120);
-          const safeDisplayName = rawName.length >= 2 ? rawName : 'Familiar Ne Nkanga';
-
-          // Optional profile & parent photographs upload from pending registration buffer
-          let uploadedPhotoUrl: string | undefined = user.photoURL || undefined;
-          let uploadedFatherPhotoUrl: string | undefined;
-          let uploadedMotherPhotoUrl: string | undefined;
-          try {
-            const pendingPhotoData = sessionStorage.getItem(PENDING_PHOTO_STORAGE_KEY);
-            if (pendingPhotoData) {
-              const photoFile = dataUrlToImageFile(pendingPhotoData, `perfil_${user.uid}.jpg`);
-              if (photoFile) {
-                const uploaded = await uploadFamilyImage(photoFile);
-                uploadedPhotoUrl = uploaded.url;
-              }
-            }
-            const pendingFatherPhoto = sessionStorage.getItem(PENDING_FATHER_PHOTO_KEY);
-            if (pendingFatherPhoto) {
-              const fFile = dataUrlToImageFile(pendingFatherPhoto, `pai_${user.uid}.jpg`);
-              if (fFile) {
-                const uploadedF = await uploadFamilyImage(fFile);
-                uploadedFatherPhotoUrl = uploadedF.url;
-              }
-            }
-            const pendingMotherPhoto = sessionStorage.getItem(PENDING_MOTHER_PHOTO_KEY);
-            if (pendingMotherPhoto) {
-              const mFile = dataUrlToImageFile(pendingMotherPhoto, `mae_${user.uid}.jpg`);
-              if (mFile) {
-                const uploadedM = await uploadFamilyImage(mFile);
-                uploadedMotherPhotoUrl = uploadedM.url;
-              }
-            }
-          } catch {
-            // Non-blocking: user can also upload photo later
-          }
-
-          const isBootAdmin =
-            user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
-
-          const initRef = doc(db, 'systemBootstrap', 'init');
-          const initSnap = await getDoc(initRef);
-          const now = serverTimestamp();
-
-          const rawUsernameCandidate = draft?.username
-            ? normalizeUsernameInput(draft.username)
-            : suggestUsernameFromName(safeDisplayName);
-          const baseUsername = isValidUsername(rawUsernameCandidate)
-            ? rawUsernameCandidate
-            : suggestUsernameFromName(safeDisplayName);
-          const usernameFree = await isUsernameAvailable(baseUsername, user.uid);
-          const chosenUsername = usernameFree
-            ? baseUsername
-            : `${baseUsername.slice(0, 34)}_${user.uid.slice(0, 4).toLowerCase()}`;
-
-          const draftFields: Partial<UserAccount> = {
-            username: chosenUsername,
-            ...(draft?.familyName ? { familyName: draft.familyName } : { familyName: 'Ne Nkanga' }),
-            ...(draft?.fatherFamilyName ? { fatherFamilyName: draft.fatherFamilyName } : {}),
-            ...(draft?.motherFamilyName ? { motherFamilyName: draft.motherFamilyName } : {}),
-            ...(draft?.profileCategory
-              ? { profileCategory: draft.profileCategory }
-              : { profileCategory: 'familia' }),
-            ...(draft?.lineageType
-              ? { lineageType: draft.lineageType }
-              : { lineageType: 'familia_materna' }),
-            ...(draft?.fatherName ? { fatherName: draft.fatherName } : {}),
-            ...(draft?.motherName ? { motherName: draft.motherName } : {}),
-            ...(draft?.fatherVillage ? { fatherVillage: draft.fatherVillage } : {}),
-            ...(draft?.motherVillage ? { motherVillage: draft.motherVillage } : {}),
-            ...(draft?.fatherCountry ? { fatherCountry: draft.fatherCountry } : {}),
-            ...(draft?.fatherProvince ? { fatherProvince: draft.fatherProvince } : {}),
-            ...(draft?.fatherMunicipality ? { fatherMunicipality: draft.fatherMunicipality } : {}),
-            ...(uploadedFatherPhotoUrl ? { fatherPhotoUrl: uploadedFatherPhotoUrl } : {}),
-            ...(draft?.motherCountry ? { motherCountry: draft.motherCountry } : {}),
-            ...(draft?.motherProvince ? { motherProvince: draft.motherProvince } : {}),
-            ...(draft?.motherMunicipality ? { motherMunicipality: draft.motherMunicipality } : {}),
-            ...(uploadedMotherPhotoUrl ? { motherPhotoUrl: uploadedMotherPhotoUrl } : {}),
-            ...(draft?.country ? { country: draft.country } : { country: 'Angola' }),
-            ...(draft?.provinceOrCity ? { provinceOrCity: draft.provinceOrCity } : {}),
-            ...(draft?.municipality ? { municipality: draft.municipality } : {}),
-            ...(draft?.phone ? { phone: draft.phone.replace(/\D/g, '').slice(0, 15) } : {}),
-            ...(draft?.address ? { address: draft.address } : {}),
-            ...(draft?.birthDate ? { birthDate: draft.birthDate } : {}),
-            ...(draft?.gender ? { gender: draft.gender } : {}),
-            ...(draft?.documentType ? { documentType: draft.documentType } : {}),
-            ...(draft?.documentNumber ? { documentNumber: draft.documentNumber } : {}),
-            ...(uploadedPhotoUrl ? { photoUrl: uploadedPhotoUrl } : {}),
-          };
-
-          if (!initSnap.exists()) {
-            // Very first user becomes System Administrator atomically
-            const batch = writeBatch(db);
-            batch.set(initRef, {
-              familyId: FAMILY_ID,
-              adminUid: user.uid,
-              adminEmail: safeEmail,
-              createdAt: now,
-            });
-            batch.set(doc(db, 'admins', user.uid), {
-              uid: user.uid,
-              email: safeEmail,
-              grantedBy: 'system_bootstrap',
-              createdAt: now,
-            });
-            const adminProfile: UserAccount = {
-              uid: user.uid,
-              familyId: FAMILY_ID,
-              username: chosenUsername,
-              displayName: safeDisplayName,
-              email: safeEmail,
-              role: 'super_admin',
-              status: 'active',
-              village: draft?.village || 'Tanga',
-              profileCategory: 'familia',
-              lineageType:
-                draft?.lineageType && draft.profileCategory === 'familia'
-                  ? draft.lineageType
-                  : 'familia_materna',
-              familyName: draft?.familyName || 'Ne Nkanga',
-              ...(draft?.fatherFamilyName ? { fatherFamilyName: draft.fatherFamilyName } : {}),
-              ...(draft?.motherFamilyName ? { motherFamilyName: draft.motherFamilyName } : {}),
-              ...(draft?.fatherName ? { fatherName: draft.fatherName } : {}),
-              ...(draft?.motherName ? { motherName: draft.motherName } : {}),
-              ...(draft?.fatherVillage ? { fatherVillage: draft.fatherVillage } : {}),
-              ...(draft?.motherVillage ? { motherVillage: draft.motherVillage } : {}),
-              ...(draft?.fatherCountry ? { fatherCountry: draft.fatherCountry } : {}),
-              ...(draft?.fatherProvince ? { fatherProvince: draft.fatherProvince } : {}),
-              ...(draft?.fatherMunicipality ? { fatherMunicipality: draft.fatherMunicipality } : {}),
-              ...(uploadedFatherPhotoUrl ? { fatherPhotoUrl: uploadedFatherPhotoUrl } : {}),
-              ...(draft?.motherCountry ? { motherCountry: draft.motherCountry } : {}),
-              ...(draft?.motherProvince ? { motherProvince: draft.motherProvince } : {}),
-              ...(draft?.motherMunicipality ? { motherMunicipality: draft.motherMunicipality } : {}),
-              ...(uploadedMotherPhotoUrl ? { motherPhotoUrl: uploadedMotherPhotoUrl } : {}),
-              ...(draft?.country ? { country: draft.country } : { country: 'Angola' }),
-              ...(draft?.provinceOrCity ? { provinceOrCity: draft.provinceOrCity } : {}),
-              ...(draft?.municipality ? { municipality: draft.municipality } : {}),
-              ...(draft?.phone ? { phone: draft.phone.replace(/\D/g, '').slice(0, 15) } : {}),
-              ...(draft?.address ? { address: draft.address } : {}),
-              ...(draft?.birthDate ? { birthDate: draft.birthDate } : {}),
-              ...(draft?.gender ? { gender: draft.gender } : {}),
-              ...(draft?.documentType ? { documentType: draft.documentType } : {}),
-              ...(draft?.documentNumber ? { documentNumber: draft.documentNumber } : {}),
-              ...(uploadedPhotoUrl ? { photoUrl: uploadedPhotoUrl } : {}),
-            };
-            batch.set(userRef, {
-              ...adminProfile,
-              createdAt: now,
-              updatedAt: now,
-            });
-            batch.set(doc(db, 'memberDirectory', user.uid), {
-              uid: user.uid,
-              familyId: FAMILY_ID,
-              username: chosenUsername,
-              displayName: safeDisplayName,
-              role: 'super_admin',
-              profileCategory: adminProfile.profileCategory,
-              lineageType: adminProfile.lineageType,
-              familyName: adminProfile.familyName,
-              village: adminProfile.village,
-              ...(adminProfile.country ? { country: adminProfile.country } : {}),
-              ...(adminProfile.provinceOrCity
-                ? { provinceOrCity: adminProfile.provinceOrCity }
-                : {}),
-              ...(uploadedPhotoUrl ? { photoUrl: uploadedPhotoUrl } : {}),
-              status: 'active',
-              isOnline: true,
-              lastSeenAt: now,
-              updatedAt: now,
-            });
-            await batch.commit();
-            setUserAccount(adminProfile);
-          } else if (isBootAdmin) {
-            const batch = writeBatch(db);
-            const bootProfile: UserAccount = {
-              uid: user.uid,
-              familyId: FAMILY_ID,
-              displayName: safeDisplayName,
-              email: safeEmail,
-              role: 'super_admin',
-              status: 'active',
-              village: draft?.village || 'Tanga',
-              ...draftFields,
-              profileCategory: 'familia',
-              lineageType: 'familia_materna',
-            };
-            batch.set(userRef, {
-              ...bootProfile,
-              createdAt: now,
-              updatedAt: now,
-            });
-            batch.set(doc(db, 'memberDirectory', user.uid), {
-              uid: user.uid,
-              familyId: FAMILY_ID,
-              username: chosenUsername,
-              displayName: safeDisplayName,
-              role: 'super_admin',
-              profileCategory: 'familia',
-              lineageType: 'familia_materna',
-              ...(bootProfile.familyName ? { familyName: bootProfile.familyName } : {}),
-              village: bootProfile.village,
-              ...(bootProfile.country ? { country: bootProfile.country } : {}),
-              ...(bootProfile.provinceOrCity
-                ? { provinceOrCity: bootProfile.provinceOrCity }
-                : {}),
-              ...(uploadedPhotoUrl ? { photoUrl: uploadedPhotoUrl } : {}),
-              status: 'active',
-              isOnline: true,
-              lastSeenAt: now,
-              updatedAt: now,
-            });
-            await batch.commit();
-            setUserAccount(bootProfile);
-          } else {
-            // Subsequent registrations start pending approval from System Admin or Elders
-            const pendingProfile: UserAccount = {
-              uid: user.uid,
-              familyId: FAMILY_ID,
-              displayName: safeDisplayName,
-              email: safeEmail,
-              role: 'member',
-              status: 'pending',
-              village: draft?.village || 'Tanga',
-              ...draftFields,
-            };
-            await setDoc(userRef, {
-              ...pendingProfile,
-              createdAt: now,
-              updatedAt: now,
-            });
-            setUserAccount(pendingProfile);
-          }
-
-          void claimOrUpdateUsernameIndex({
-            uid: user.uid,
-            email: safeEmail,
-            username: chosenUsername,
-          }).catch(() => undefined);
-
-          const savedSnap = await getDoc(userRef);
-          if (savedSnap.exists()) {
-            cacheUserAccount(savedSnap.data() as UserAccount);
-          }
-          localStorage.removeItem(PENDING_REG_STORAGE_KEY);
-          sessionStorage.removeItem(PENDING_PHOTO_STORAGE_KEY);
-          sessionStorage.removeItem(PENDING_FATHER_PHOTO_KEY);
-          sessionStorage.removeItem(PENDING_MOTHER_PHOTO_KEY);
-        }
-      } catch (error) {
-        const fallback = readCachedUserAccount(user.uid);
-        if (fallback) {
-          setUserAccount(fallback);
-        } else {
-          setBootProfileError(
-            error instanceof Error
-              ? 'Não foi possível carregar o seu perfil familiar (verifique a ligação à internet).'
-              : 'Erro ao carregar o perfil familiar.'
-          );
-        }
-      } finally {
-        setAuthReady(true);
-      }
+      await hydrateAuthenticatedUser(user);
     });
 
     return unsub;
@@ -744,6 +820,109 @@ function FamilyPlatformApp() {
           effectiveAccount.lineageType !== 'amigo' &&
           effectiveAccount.lineageType !== 'convidado'))
   );
+
+  // Sync React state live when local optimistic mutations update offline cache snapshots
+  useEffect(() => {
+    const onCacheUpdated = (ev: Event) => {
+      const key = (ev as CustomEvent<{ key?: string }>).detail?.key;
+      if (!key) return;
+      switch (key) {
+        case 'members': {
+          const next = readOfflineSnapshot<FamilyMember[]>('members');
+          if (next) {
+            setMembers(next);
+            setMembersLoaded(true);
+          }
+          break;
+        }
+        case 'posts': {
+          const next = readOfflineSnapshot<SocialPost[]>('posts');
+          if (next) setPosts(next);
+          break;
+        }
+        case 'pendingPosts': {
+          const next = readOfflineSnapshot<PendingPost[]>('pendingPosts');
+          if (next) setPendingPosts(next);
+          break;
+        }
+        case 'contributions': {
+          const next = readOfflineSnapshot<Contribution[]>('contributions');
+          if (next) setContributions(next);
+          break;
+        }
+        case 'expenses': {
+          const next = readOfflineSnapshot<Expense[]>('expenses');
+          if (next) setExpenses(next);
+          break;
+        }
+        case 'loans': {
+          const next = readOfflineSnapshot<FamilyLoan[]>('loans');
+          if (next) setLoans(next);
+          break;
+        }
+        case 'enterprises': {
+          const next = readOfflineSnapshot<FamilyEnterprise[]>('enterprises');
+          if (next) setEnterprises(next);
+          break;
+        }
+        case 'events': {
+          const next = readOfflineSnapshot<FamilyEvent[]>('events');
+          if (next) setEvents(next);
+          break;
+        }
+        case 'stories': {
+          const next = readOfflineSnapshot<FamilyStory[]>('stories');
+          if (next) setStories(next);
+          break;
+        }
+        case 'documents': {
+          const next = readOfflineSnapshot<FamilyDocument[]>('documents');
+          if (next) setDocuments(next);
+          break;
+        }
+        case 'memberDocuments': {
+          const next = readOfflineSnapshot<MemberUploadedDocument[]>('memberDocuments');
+          if (next) setMemberDocuments(next);
+          break;
+        }
+        case 'kinshipAssertions': {
+          const next = readOfflineSnapshot<KinshipAssertion[]>('kinshipAssertions');
+          if (next) setKinshipAssertions(next);
+          break;
+        }
+        case 'communications': {
+          const next = readOfflineSnapshot<FamilyCommunication[]>('communications');
+          if (next) setCommunications(next);
+          break;
+        }
+        case 'traditionalDiseases': {
+          const next = readOfflineSnapshot<TraditionalDisease[]>('traditionalDiseases');
+          if (next) setTraditionalDiseases(next);
+          break;
+        }
+        case 'traditionalRemedies': {
+          const next = readOfflineSnapshot<TraditionalRemedy[]>('traditionalRemedies');
+          if (next) setTraditionalRemedies(next);
+          break;
+        }
+        case 'familySettings': {
+          const next = readOfflineSnapshot<FamilySettings>('familySettings');
+          if (next) setSettings(next);
+          break;
+        }
+        default:
+          break;
+      }
+    };
+    window.addEventListener('nkanga-offline-cache-updated', onCacheUpdated);
+    return () => window.removeEventListener('nkanga-offline-cache-updated', onCacheUpdated);
+  }, []);
+
+  // Replay queued offline mutations whenever online Firebase session is ready
+  useEffect(() => {
+    if (!authReady || !firebaseUser?.emailVerified || !isDeviceOnline) return;
+    void replayOfflineMutationsNow();
+  }, [authReady, firebaseUser, isDeviceOnline]);
 
   // 3. Online Presence Synchronization for Chat & Active Directory
   useEffect(() => {
@@ -921,7 +1100,7 @@ function FamilyPlatformApp() {
     const qPosts = query(
       collection(db, 'posts'),
       where('familyId', '==', FAMILY_ID),
-      limit(60)
+      limit(250)
     );
     const unsubPosts = onSnapshot(
       qPosts,
@@ -1011,6 +1190,8 @@ function FamilyPlatformApp() {
     let unsubKinships: (() => void) | undefined;
     let unsubFileReqs: (() => void) | undefined;
     let unsubDeathReports: (() => void) | undefined;
+    let unsubTraditionalDiseases: (() => void) | undefined;
+    let unsubTraditionalRemedies: (() => void) | undefined;
 
     if (isCoreFamilyMember) {
       unsubMemberDocs = onSnapshot(
@@ -1182,6 +1363,32 @@ function FamilyPlatformApp() {
           // Keep offline snapshot
         }
       );
+
+      unsubTraditionalDiseases = onSnapshot(
+        query(collection(db, 'traditionalDiseases'), where('familyId', '==', FAMILY_ID), limit(250)),
+        (snap) => {
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<TraditionalDisease, 'id'>),
+          }));
+          setTraditionalDiseases(list);
+          writeOfflineSnapshot('traditionalDiseases', list);
+        },
+        (err) => console.warn('traditionalDiseases snapshot warning:', err.message)
+      );
+
+      unsubTraditionalRemedies = onSnapshot(
+        query(collection(db, 'traditionalRemedies'), where('familyId', '==', FAMILY_ID), limit(250)),
+        (snap) => {
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<TraditionalRemedy, 'id'>),
+          }));
+          setTraditionalRemedies(list);
+          writeOfflineSnapshot('traditionalRemedies', list);
+        },
+        (err) => console.warn('traditionalRemedies snapshot warning:', err.message)
+      );
     } else {
       setMembers([]);
       setContributions([]);
@@ -1194,6 +1401,8 @@ function FamilyPlatformApp() {
       setFileRequests([]);
       setDeathReports([]);
       setKinshipAssertions([]);
+      setTraditionalDiseases([]);
+      setTraditionalRemedies([]);
     }
 
     const qPasswordReqs =
@@ -1256,6 +1465,8 @@ function FamilyPlatformApp() {
       if (unsubKinships) unsubKinships();
       if (unsubFileReqs) unsubFileReqs();
       if (unsubDeathReports) unsubDeathReports();
+      if (unsubTraditionalDiseases) unsubTraditionalDiseases();
+      if (unsubTraditionalRemedies) unsubTraditionalRemedies();
       unsubPasswordReqs();
       if (unsubPending) unsubPending();
     };
@@ -1322,18 +1533,8 @@ function FamilyPlatformApp() {
     if (!firebaseUser) return;
     setCheckingStatus(true);
     setBootProfileError(null);
-    try {
-      const snap = await getDoc(doc(db, 'users', firebaseUser.uid));
-      if (snap.exists()) {
-        const fresh = snap.data() as UserAccount;
-        cacheUserAccount(fresh);
-        setUserAccount(fresh);
-      }
-    } catch {
-      setBootProfileError('Ainda sem ligação ao servidor. Tente novamente quando houver internet.');
-    } finally {
-      setCheckingStatus(false);
-    }
+    await hydrateAuthenticatedUser(firebaseUser);
+    setCheckingStatus(false);
   };
 
   const handlePendingPhotoUpload = async (rawFile: File) => {
@@ -1392,25 +1593,27 @@ function FamilyPlatformApp() {
     );
   }
 
+  // Allow explicit reconnect/login flow from offline banner without losing offline session if cancelled
+  if (showAuthScreen && !firebaseUser) {
+    return (
+      <>
+        <AuthScreen
+          initialMode={authMode}
+          logoImageUrl={settings.logoImageUrl}
+          onBackToHome={() => setShowAuthScreen(false)}
+          onOfflineLoginSuccess={(account) => {
+            saveOfflineSession(account);
+            setOfflineAccount(account);
+            setShowAuthScreen(false);
+          }}
+        />
+        <OfflineIndicator />
+      </>
+    );
+  }
+
   // Logged-out experience: ALWAYS start on PublicHomePage; AuthScreen only opens on button click
   if (!firebaseUser && !offlineAccount) {
-    if (showAuthScreen) {
-      return (
-        <>
-          <AuthScreen
-            initialMode={authMode}
-            logoImageUrl={settings.logoImageUrl}
-            onBackToHome={() => setShowAuthScreen(false)}
-            onOfflineLoginSuccess={(account) => {
-              saveOfflineSession(account);
-              setOfflineAccount(account);
-              setShowAuthScreen(false);
-            }}
-          />
-          <OfflineIndicator />
-        </>
-      );
-    }
     return (
       <>
         <PublicHomePage
@@ -1445,20 +1648,7 @@ function FamilyPlatformApp() {
             }
             await refreshed.getIdToken(true);
             setFirebaseUser(refreshed);
-            const snap = await getDoc(doc(db, 'users', refreshed.uid));
-            if (snap.exists()) {
-              const fresh = snap.data() as UserAccount;
-              cacheUserAccount(fresh);
-              setUserAccount(fresh);
-              void recordAuditLog(
-                { uid: refreshed.uid, displayName: fresh.displayName, role: fresh.role },
-                'EMAIL_VERIFICADO',
-                `Verificação de e-mail concluída por ${fresh.displayName}`,
-                refreshed.uid
-              );
-            } else {
-              window.location.reload();
-            }
+            await hydrateAuthenticatedUser(refreshed);
             return true;
           }}
           onSignOutPending={async () => {
@@ -1475,10 +1665,26 @@ function FamilyPlatformApp() {
   if (!activeAccount) {
     return (
       <div className="min-h-screen bg-[#F2F6FC] flex items-center justify-center p-6">
-        <div className="max-w-md w-full bg-white border border-[#DCE6F5] rounded-2xl p-6 text-center space-y-4 shadow-sm">
+        <div className="max-w-lg w-full bg-white border border-[#DCE6F5] rounded-2xl p-6 text-center space-y-4 shadow-sm">
+          {firebasePermissionBlocked && (
+            <div className="w-12 h-12 rounded-full bg-red-50 text-red-600 flex items-center justify-center mx-auto">
+              <ShieldAlert className="w-6 h-6" />
+            </div>
+          )}
           <p className="text-sm font-semibold text-[#0A2E6E]">
             {bootProfileError || 'A carregar perfil familiar...'}
           </p>
+          {firebasePermissionBlocked && (
+            <div className="text-left p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1.5">
+              <p className="font-bold">Como resolver no Firebase Console ({FIREBASE_WEB_CONFIG.projectId}):</p>
+              <ol className="list-decimal list-inside space-y-1">
+                <li>Abra o projeto <strong>{FIREBASE_WEB_CONFIG.projectId}</strong> no Firebase Console.</li>
+                <li>Aceda a <strong>Firestore Database → Regras (Rules)</strong>.</li>
+                <li>Cole o conteúdo do ficheiro <code>firestore.rules</code> do projeto e clique em <strong>Publicar</strong>.</li>
+                <li>Depois clique em <strong>Tentar Novamente</strong> abaixo.</li>
+              </ol>
+            </div>
+          )}
           <div className="flex flex-wrap items-center justify-center gap-2.5">
             <button
               type="button"
@@ -1702,10 +1908,13 @@ function FamilyPlatformApp() {
               posts={posts}
               events={events}
               stories={stories}
+              remedies={traditionalRemedies}
+              diseases={traditionalDiseases}
               documents={documents}
               memberDocuments={memberDocuments}
               kinshipAssertions={kinshipAssertions}
               communications={communications}
+              currentUser={activeAccount}
               isCoreFamilyMember={isCoreFamilyMember}
               onSelectResult={handleGlobalSearchSelect}
             />
@@ -1727,6 +1936,8 @@ function FamilyPlatformApp() {
               <ShieldCheck className="w-3.5 h-3.5 text-[#155EEF]" />
               {HEADER_ROLE_LABELS[activeAccount.role]}
             </span>
+
+            <PWAInstallButton variant="header" />
 
             <SyncHeaderControl />
 
@@ -1765,6 +1976,45 @@ function FamilyPlatformApp() {
 
         {/* Main Viewport */}
         <main className="flex-1 p-4 sm:p-8 max-w-7xl w-full mx-auto">
+          {firebasePermissionBlocked && (
+            <div className="mb-5 bg-red-50 border border-red-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs text-red-900 space-y-1">
+                <p className="font-bold">
+                  O Firebase ({FIREBASE_WEB_CONFIG.projectId}) recusou a leitura/gravação (PERMISSION_DENIED).
+                </p>
+                <p>
+                  Para que todos os dados sejam gravados na nuvem, abra o Firebase Console do projeto{' '}
+                  <strong>{FIREBASE_WEB_CONFIG.projectId}</strong> → <strong>Firestore Database → Regras</strong>, cole o conteúdo de{' '}
+                  <code>firestore.rules</code> e clique em <strong>Publicar</strong>.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={checkingStatus}
+                onClick={() => void handleRefreshAccountStatus()}
+                className="px-3.5 py-2 rounded-lg bg-red-700 text-white text-xs font-bold hover:bg-red-800 disabled:opacity-60 shrink-0"
+              >
+                {checkingStatus ? 'A verificar...' : 'Verificar Novamente'}
+              </button>
+            </div>
+          )}
+          {offlineAccount && !firebaseUser && isDeviceOnline && (
+            <div className="mb-5 bg-[#FFF8E6] border border-[#F4B400]/60 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs text-[#0A2E6E]">
+                <strong className="font-bold">Ligação à internet restabelecida:</strong> A sua sessão foi iniciada no cofre offline. Entre brevemente com a sua conta Google ou E-mail para sincronizar novos registos no servidor.
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('login');
+                  setShowAuthScreen(true);
+                }}
+                className="px-3.5 py-2 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF] shrink-0"
+              >
+                Ligar Conta para Sincronizar
+              </button>
+            </div>
+          )}
           {activeSection === 'inicio' && (
             <DashboardHome
               settings={settings}
@@ -1943,6 +2193,29 @@ function FamilyPlatformApp() {
                 </h2>
                 <p className="text-sm text-slate-600">
                   Esta área destina-se apenas aos membros familiares. Utilize a Rede Social para acompanhar e reagir às publicações.
+                </p>
+              </div>
+            ))}
+
+          {activeSection === 'receitas' &&
+            (isCoreFamilyMember ? (
+              <TraditionalRemediesModule
+                diseases={traditionalDiseases}
+                remedies={traditionalRemedies}
+                settings={settings}
+                currentUid={activeAccount.uid}
+                authorName={activeAccount.displayName}
+                userRole={activeAccount.role}
+                isCoreFamilyMember={isCoreFamilyMember}
+              />
+            ) : (
+              <div className="bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center space-y-3 max-w-xl mx-auto">
+                <Lock className="w-8 h-8 text-[#0A2E6E] mx-auto" />
+                <h2 className="text-lg font-bold text-[#0A2E6E]">
+                  Receitas Tradicionais da Família
+                </h2>
+                <p className="text-sm text-slate-600">
+                  Esta área destina-se apenas aos membros familiares para preservar as receitas medicinais ancestrais da Aldeia Tanga.
                 </p>
               </div>
             ))}

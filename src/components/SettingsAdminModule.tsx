@@ -6,6 +6,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   orderBy,
@@ -663,23 +664,73 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
         chosenCategory === 'familia' &&
         !linkedMemberId
       ) {
+        const rawTargetName = sanitizeField(target.displayName || 'Membro Ne Nkanga', 140);
+        const safeTargetName =
+          rawTargetName.length >= 3 ? rawTargetName : `${rawTargetName} Ne Nkanga`.slice(0, 140);
         const effectiveBirthDate =
           target.birthDate && target.birthDate.trim().length >= 4
-            ? target.birthDate.trim()
+            ? target.birthDate.trim().slice(0, 16)
             : '1980-01-01';
         const identitySignature = await buildIdentitySignature(
-          target.displayName,
+          safeTargetName,
           effectiveBirthDate
         );
-        const existingSigSnap = await getDoc(
-          doc(db, 'memberIdentityIndex', identitySignature)
-        );
+        const readIdxServer = async (key: string) => {
+          const ref = doc(db, 'memberIdentityIndex', key);
+          if (navigator.onLine) {
+            try {
+              return await getDocFromServer(ref);
+            } catch {
+              return await getDoc(ref);
+            }
+          }
+          return await getDoc(ref);
+        };
+        const checkMemberDocExists = async (mId?: string) => {
+          if (!mId) return false;
+          if (members.some((m) => m.id === mId)) return true;
+          try {
+            const snap = await getDocFromServer(doc(db, 'members', mId));
+            return snap.exists();
+          } catch {
+            return false;
+          }
+        };
 
-        if (existingSigSnap.exists()) {
-          const existingMemberId = existingSigSnap.data().memberId as string | undefined;
-          if (existingMemberId) {
-            linkedMemberId = existingMemberId;
-            batch.update(doc(db, 'members', existingMemberId), {
+        const existingSigSnap = await readIdxServer(identitySignature);
+        const sigMemberId = existingSigSnap.exists()
+          ? (existingSigSnap.data().memberId as string | undefined)
+          : undefined;
+        const sigMemberExists = await checkMemberDocExists(sigMemberId);
+
+        if (sigMemberId && sigMemberExists) {
+          linkedMemberId = sigMemberId;
+          batch.update(doc(db, 'members', sigMemberId), {
+            platformAccessStatus: 'active_user',
+            linkedUid: target.uid,
+            ...(target.username ? { username: target.username } : {}),
+            ...(target.fatherFamilyName
+              ? { fatherFamilyName: target.fatherFamilyName }
+              : {}),
+            ...(target.motherFamilyName
+              ? { motherFamilyName: target.motherFamilyName }
+              : {}),
+            ...(target.photoUrl ? { photoUrl: target.photoUrl.slice(0, 400) } : {}),
+            updatedAt: now,
+          });
+        } else {
+          const docHash = target.documentNumber
+            ? await buildDocumentHash(target.documentNumber)
+            : '';
+          const existingDocSnap = docHash ? await readIdxServer(docHash) : null;
+          const docMemberId = existingDocSnap?.exists()
+            ? (existingDocSnap.data().memberId as string | undefined)
+            : undefined;
+          const docMemberExists = await checkMemberDocExists(docMemberId);
+
+          if (docMemberId && docMemberExists) {
+            linkedMemberId = docMemberId;
+            batch.update(doc(db, 'members', docMemberId), {
               platformAccessStatus: 'active_user',
               linkedUid: target.uid,
               ...(target.username ? { username: target.username } : {}),
@@ -689,51 +740,56 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
               ...(target.motherFamilyName
                 ? { motherFamilyName: target.motherFamilyName }
                 : {}),
-              ...(target.photoUrl ? { photoUrl: target.photoUrl } : {}),
+              ...(target.photoUrl ? { photoUrl: target.photoUrl.slice(0, 400) } : {}),
               updatedAt: now,
             });
-          }
-        } else {
-          const docHash = target.documentNumber
-            ? await buildDocumentHash(target.documentNumber)
-            : '';
-          const existingDocSnap = docHash
-            ? await getDoc(doc(db, 'memberIdentityIndex', docHash))
-            : null;
-
-          if (existingDocSnap?.exists()) {
-            const existingMemberId = existingDocSnap.data().memberId as string | undefined;
-            if (existingMemberId) {
-              linkedMemberId = existingMemberId;
-              batch.update(doc(db, 'members', existingMemberId), {
-                platformAccessStatus: 'active_user',
-                linkedUid: target.uid,
-                ...(target.username ? { username: target.username } : {}),
-                ...(target.fatherFamilyName
-                  ? { fatherFamilyName: target.fatherFamilyName }
-                  : {}),
-                ...(target.motherFamilyName
-                  ? { motherFamilyName: target.motherFamilyName }
-                  : {}),
-                ...(target.photoUrl ? { photoUrl: target.photoUrl } : {}),
-                updatedAt: now,
-              });
-            }
           } else {
             const memberId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
             const memberCode = `NNK-${String(totalMembersFallback + 1).padStart(3, '0')}`;
-            const residesInAngola =
-              (target.country || 'Angola').trim().toLowerCase() === 'angola';
-            const cleanCountry = target.country || 'Angola';
-            const cleanCity = target.provinceOrCity || target.village || 'Tanga';
+            const rawCountry = sanitizeField(target.country || 'Angola', 80);
+            const cleanCountry = rawCountry.length >= 2 ? rawCountry : 'Angola';
+            const residesInAngola = cleanCountry.trim().toLowerCase() === 'angola';
+            const rawCity = sanitizeField(target.provinceOrCity || target.village || 'Tanga', 100);
+            const cleanCity = rawCity.length >= 2 ? rawCity : 'Tanga';
+            const rawVillage = sanitizeField(target.village || settings.village || 'Tanga', 80);
+            const cleanVillage = rawVillage.length >= 2 ? rawVillage : 'Tanga';
+            const rawFamily = sanitizeField(target.familyName || settings.familyName || 'Ne Nkanga', 80);
+            const cleanFamily = rawFamily.length >= 2 ? rawFamily : 'Ne Nkanga';
+
+            const createdAdminLockIds: string[] = [];
+            await setDoc(doc(db, 'memberIdentityIndex', identitySignature), {
+              familyId: FAMILY_ID,
+              indexType: 'signature',
+              memberId,
+              fullName: safeTargetName,
+              country: cleanCountry,
+              provinceOrCity: cleanCity,
+              createdBy: currentUserAccount.uid,
+              createdAt: serverTimestamp(),
+            });
+            createdAdminLockIds.push(identitySignature);
+
+            if (docHash) {
+              await setDoc(doc(db, 'memberIdentityIndex', docHash), {
+                familyId: FAMILY_ID,
+                indexType: 'document',
+                memberId,
+                fullName: safeTargetName,
+                country: cleanCountry,
+                provinceOrCity: cleanCity,
+                createdBy: currentUserAccount.uid,
+                createdAt: serverTimestamp(),
+              });
+              createdAdminLockIds.push(docHash);
+            }
 
             batch.set(doc(db, 'members', memberId), {
               familyId: FAMILY_ID,
               memberCode,
-              fullName: target.displayName,
-              normalizedName: normalizeText(target.displayName),
+              fullName: safeTargetName,
+              normalizedName: normalizeText(safeTargetName),
               ...(target.username ? { username: target.username } : {}),
-              familyName: target.familyName || settings.familyName,
+              familyName: cleanFamily,
               ...(target.fatherFamilyName
                 ? { fatherFamilyName: target.fatherFamilyName }
                 : {}),
@@ -747,7 +803,7 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
               platformAccessStatus: 'active_user',
               linkedUid: target.uid,
               generation: chosenLineage === 'neto_geracao' ? 3 : 2,
-              branchName: `Ramo Aldeia ${target.village || settings.village}`,
+              branchName: `Ramo Aldeia ${cleanVillage}`.slice(0, 100),
               ...(target.fatherName ? { fatherName: target.fatherName } : {}),
               ...(target.motherName ? { motherName: target.motherName } : {}),
               ...(target.fatherVillage ? { fatherVillage: target.fatherVillage } : {}),
@@ -755,8 +811,8 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
               residesInAngola,
               country: cleanCountry,
               provinceOrCity: cleanCity,
-              originVillage: target.village || settings.village,
-              ...(target.photoUrl ? { photoUrl: target.photoUrl } : {}),
+              originVillage: cleanVillage,
+              ...(target.photoUrl ? { photoUrl: target.photoUrl.slice(0, 400) } : {}),
               ...(docHash ? { documentHash: docHash } : {}),
               identitySignature,
               approvedForOfficialDoc: true,
@@ -764,30 +820,6 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
               createdAt: now,
               updatedAt: now,
             });
-
-            batch.set(doc(db, 'memberIdentityIndex', identitySignature), {
-              familyId: FAMILY_ID,
-              indexType: 'signature',
-              memberId,
-              fullName: target.displayName,
-              country: cleanCountry,
-              provinceOrCity: cleanCity,
-              createdBy: currentUserAccount.uid,
-              createdAt: now,
-            });
-
-            if (docHash) {
-              batch.set(doc(db, 'memberIdentityIndex', docHash), {
-                familyId: FAMILY_ID,
-                indexType: 'document',
-                memberId,
-                fullName: target.displayName,
-                country: cleanCountry,
-                provinceOrCity: cleanCity,
-                createdBy: currentUserAccount.uid,
-                createdAt: now,
-              });
-            }
 
             batch.set(doc(db, 'memberContacts', memberId), {
               familyId: FAMILY_ID,
@@ -802,6 +834,68 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
             });
 
             linkedMemberId = memberId;
+
+            batch.update(doc(db, 'users', target.uid), {
+              status: nextStatus,
+              lineageType: chosenLineage,
+              profileCategory: chosenCategory,
+              approvedBy: currentUserAccount.uid,
+              ...(linkedMemberId ? { linkedMemberId } : {}),
+              updatedAt: now,
+            });
+
+            if (nextStatus === 'active') {
+              batch.set(doc(db, 'memberDirectory', target.uid), {
+                uid: target.uid,
+                familyId: FAMILY_ID,
+                displayName: target.displayName,
+                ...(target.username ? { username: target.username } : {}),
+                role: target.role,
+                profileCategory: chosenCategory,
+                lineageType: chosenLineage,
+                ...(target.familyName ? { familyName: target.familyName } : {}),
+                village: target.village,
+                ...(target.country ? { country: target.country } : {}),
+                ...(target.provinceOrCity ? { provinceOrCity: target.provinceOrCity } : {}),
+                ...(target.photoUrl ? { photoUrl: target.photoUrl } : {}),
+                status: 'active',
+                isOnline: false,
+                updatedAt: now,
+              });
+            }
+
+            try {
+              await batch.commit();
+            } catch (err) {
+              await Promise.allSettled(
+                createdAdminLockIds.map((lId) => deleteDoc(doc(db, 'memberIdentityIndex', lId)))
+              );
+              throw err;
+            }
+            setUsersList((prev) =>
+              prev.map((u) =>
+                u.uid === target.uid
+                  ? {
+                      ...u,
+                      status: nextStatus,
+                      lineageType: chosenLineage,
+                      profileCategory: chosenCategory,
+                      approvedBy: currentUserAccount.uid,
+                      ...(linkedMemberId ? { linkedMemberId } : {}),
+                    }
+                  : u
+              )
+            );
+            await appendAuditLog(
+              'APPROVE_MEMBER',
+              `Aprovado: ${target.displayName} (${getLineageShortLabel(
+                chosenLineage,
+                chosenCategory
+              )})`,
+              target.uid
+            );
+            setActionNotice(`Conta de ${target.displayName} aprovada e integrada na plataforma.`);
+            return;
           }
         }
       }

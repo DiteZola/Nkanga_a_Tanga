@@ -30,6 +30,8 @@ export const BACKUP_COLLECTIONS = [
   'loans',
   'enterprises',
   'communications',
+  'traditionalDiseases',
+  'traditionalRemedies',
   'familySettings',
   'securityAuditLogs',
 ] as const;
@@ -50,6 +52,8 @@ const SHEET_LABELS: Record<BackupCollectionName, string> = {
   loans: 'Emprestimos_Dividas',
   enterprises: 'Empresas',
   communications: 'Comunicacoes',
+  traditionalDiseases: 'Doencas_Tradicionais',
+  traditionalRemedies: 'Receitas_Tradicionais',
   familySettings: 'Configuracoes',
   securityAuditLogs: 'Auditoria',
 };
@@ -437,6 +441,8 @@ export async function restoreBackupToFirestore(
     'expenses',
     'loans',
     'enterprises',
+    'traditionalDiseases',
+    'traditionalRemedies',
     'familySettings',
   ]);
   const createOnlyCollections = new Set<BackupCollectionName>([
@@ -468,6 +474,8 @@ export async function restoreBackupToFirestore(
         })
       );
 
+      const lockBatch = writeBatch(db);
+      let lockOpsInBatch = 0;
       const batch = writeBatch(db);
       let opsInBatch = 0;
       const now = serverTimestamp();
@@ -508,7 +516,9 @@ export async function restoreBackupToFirestore(
             col === 'events' ||
             col === 'stories' ||
             col === 'documents' ||
-            col === 'enterprises'
+            col === 'enterprises' ||
+            col === 'traditionalDiseases' ||
+            col === 'traditionalRemedies'
           ) {
             payload.createdBy = actor.uid;
           } else if (
@@ -530,7 +540,7 @@ export async function restoreBackupToFirestore(
             }
           }
 
-          // Atomic uniqueness index requirement when restoring missing members
+          // Uniqueness index requirement when restoring missing members (committed first in lockBatch)
           if (col === 'members') {
             const sig = typeof payload.identitySignature === 'string' ? payload.identitySignature : '';
             const fullNameStr =
@@ -546,7 +556,7 @@ export async function restoreBackupToFirestore(
                 ? payload.provinceOrCity
                 : 'Zaire';
             if (sig) {
-              batch.set(
+              lockBatch.set(
                 doc(db, 'memberIdentityIndex', sig),
                 {
                   familyId: FAMILY_ID,
@@ -560,12 +570,12 @@ export async function restoreBackupToFirestore(
                 },
                 { merge: true }
               );
-              opsInBatch += 1;
+              lockOpsInBatch += 1;
             }
             const docHash =
               typeof payload.documentHash === 'string' ? payload.documentHash : '';
             if (docHash) {
-              batch.set(
+              lockBatch.set(
                 doc(db, 'memberIdentityIndex', docHash),
                 {
                   familyId: FAMILY_ID,
@@ -579,7 +589,7 @@ export async function restoreBackupToFirestore(
                 },
                 { merge: true }
               );
-              opsInBatch += 1;
+              lockOpsInBatch += 1;
             }
           }
         }
@@ -596,6 +606,9 @@ export async function restoreBackupToFirestore(
         restoredCount += 1;
       }
 
+      if (lockOpsInBatch > 0) {
+        await lockBatch.commit();
+      }
       if (opsInBatch > 0) {
         await batch.commit();
       }
@@ -614,7 +627,9 @@ export async function restoreBackupToFirestore(
       col === 'loans' ||
       col === 'enterprises' ||
       col === 'kinshipAssertions' ||
-      col === 'communications'
+      col === 'communications' ||
+      col === 'traditionalDiseases' ||
+      col === 'traditionalRemedies'
     ) {
       writeOfflineSnapshot(col, items);
     }

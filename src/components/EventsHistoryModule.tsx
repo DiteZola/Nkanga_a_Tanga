@@ -9,6 +9,7 @@ import {
   onSnapshot,
   query,
   serverTimestamp,
+  setDoc,
   updateDoc,
   where,
   writeBatch,
@@ -42,7 +43,8 @@ import {
 } from 'lucide-react';
 import { normalizeText, sanitizeField } from '../lib/antiDuplication';
 import { recordAuditLog } from '../lib/auditLogger';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { parseChronologicalSlices } from '../lib/chronology';
+import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { getLineageShortLabel } from '../lib/lineage';
 import {
   cloneFileListToMemory,
@@ -50,13 +52,22 @@ import {
   uploadFamilyImage,
 } from '../lib/mediaUpload';
 import { writeOfflineSnapshot } from '../lib/offlineCache';
-import { fastCommit } from '../lib/offlineSyncQueue';
+import {
+  applyOptimisticCollectionCache,
+  enqueueOfflineReplay,
+  fastCommit,
+} from '../lib/offlineSyncQueue';
+import {
+  isEventVisibleToViewer,
+  resolveEventParticipantsLabel,
+} from '../lib/privacyFilter';
 import { formatAOA } from '../lib/pdfGenerator';
 import { PdfPreviewSourcePayload } from '../lib/pdfPreviewTypes';
+import { ChronologicalMarkerBar, ChronologicalTextView } from './ChronologicalTextView';
 import { DocumentPreviewModal } from './DocumentPreviewModal';
 import { AnimatedCommentTicker } from './AnimatedCommentTicker';
 import { FamilyImage } from './FamilyImage';
-import { MentionTextarea } from './MentionTextarea';
+import { extractMentionedMembersFromText, MentionTextarea } from './MentionTextarea';
 import { PhotoGalleryGrid } from './PhotoGalleryGrid';
 import {
   Contribution,
@@ -154,6 +165,9 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
   const [location, setLocation] = useState('Aldeia Tanga, Zaire');
   const [isHistorical, setIsHistorical] = useState(false);
   const [summary, setSummary] = useState('');
+  const [eventVisibility, setEventVisibility] = useState<'family' | 'private_mentions'>('family');
+  const [eventRelatedMemberIds, setEventRelatedMemberIds] = useState<string[]>([]);
+  const [eventTagSearch, setEventTagSearch] = useState('');
   const [newEventFiles, setNewEventFiles] = useState<File[]>([]);
   const [newEventPreviews, setNewEventPreviews] = useState<string[]>([]);
   const [newEventCaptions, setNewEventCaptions] = useState<string[]>([]);
@@ -181,6 +195,9 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
   const [editLocation, setEditLocation] = useState('');
   const [editHistorical, setEditHistorical] = useState(false);
   const [editSummary, setEditSummary] = useState('');
+  const [editVisibility, setEditVisibility] = useState<'family' | 'private_mentions'>('family');
+  const [editRelatedMemberIds, setEditRelatedMemberIds] = useState<string[]>([]);
+  const [editTagSearch, setEditTagSearch] = useState('');
   const [editSaving, setEditSaving] = useState(false);
 
   useEffect(() => {
@@ -296,9 +313,32 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
     return map;
   }, [contributions, expenses]);
 
+  const viewerLinkedMemberId = useMemo(
+    () =>
+      members.find(
+        (m) => m.linkedUid === currentUid || (authorName && m.normalizedName === normalizeText(authorName))
+      )?.id,
+    [members, currentUid, authorName]
+  );
+
+  const privacyViewer = useMemo(
+    () => ({
+      uid: currentUid,
+      linkedMemberId: viewerLinkedMemberId,
+      displayName: authorName,
+      isElderOrAdmin: userRole === 'super_admin' || userRole === 'elder',
+    }),
+    [currentUid, viewerLinkedMemberId, authorName, userRole]
+  );
+
+  const visibleEvents = useMemo(
+    () => events.filter((ev) => isEventVisibleToViewer(ev, privacyViewer)),
+    [events, privacyViewer]
+  );
+
   const filtered = useMemo(() => {
     const todayIso = new Date().toISOString().slice(0, 10);
-    const list = [...events].filter((ev) => {
+    const list = [...visibleEvents].filter((ev) => {
       const isPlanned =
         ev.eventStatus === 'planned' ||
         (!ev.isHistorical && ev.date >= todayIso && ev.eventStatus !== 'cancelled');
@@ -308,7 +348,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
       return true;
     });
     return list.sort((a, b) => a.date.localeCompare(b.date));
-  }, [events, filter]);
+  }, [visibleEvents, filter]);
 
   const directoryByUid = useMemo(() => {
     const map = new Map<string, { photoUrl?: string }>();
@@ -539,14 +579,30 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
-    if (!title.trim() || !summary.trim()) return;
+    const cleanTitle = sanitizeField(title, 160);
+    const cleanLocation = sanitizeField(location, 120);
+    const cleanSummary = sanitizeField(summary, FIELD_LIMITS.eventSummary);
+    if (cleanTitle.length < 3) {
+      setFormError('Indique um título com pelo menos 3 caracteres.');
+      return;
+    }
+    if (cleanLocation.length < 2) {
+      setFormError('Indique o local do evento (mínimo 2 caracteres).');
+      return;
+    }
+    if (cleanSummary.length < 5) {
+      setFormError('Escreva um resumo do evento (mínimo 5 caracteres).');
+      return;
+    }
+    const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
+    const effectiveActorUid = auth.currentUser?.uid || currentUid;
     setSaving(true);
     try {
       const uploadedUrls: string[] = [];
       if (newEventFiles.length > 0) {
         for (const f of newEventFiles) {
           const r = await uploadFamilyImage(f);
-          uploadedUrls.push(r.url);
+          uploadedUrls.push(r.url.slice(0, 400));
         }
       }
 
@@ -555,46 +611,121 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
       );
       const hasAnyCaption = cleanCaptions.some((c) => c.length > 0);
       const cleanTime = plannedTime.trim().slice(0, 16);
-      const now = serverTimestamp();
-      const createdRef = await addDoc(collection(db, 'events'), {
+      const cleanDate = date.trim().slice(0, 20);
+      const safeDate = cleanDate.length >= 4 ? cleanDate : new Date().toISOString().slice(0, 10);
+
+      const textMentions = extractMentionedMembersFromText(cleanSummary, members, directory);
+      const mergedMemberIds = Array.from(
+        new Set([...eventRelatedMemberIds, ...textMentions.mentionedMemberIds])
+      ).slice(0, 25);
+      const membersById = new Map(members.map((m) => [m.id, m]));
+      const mergedRelatedNames = mergedMemberIds
+        .map((id) => membersById.get(id)?.fullName || '')
+        .filter(Boolean)
+        .map((n) => sanitizeField(n, 140))
+        .slice(0, 25);
+      const scopeResolved = resolveEventParticipantsLabel(mergedMemberIds, members);
+      const visibleToUids =
+        eventVisibility === 'private_mentions'
+          ? Array.from(
+              new Set([effectiveActorUid, ...textMentions.mentionedUids, ...scopeResolved.visibleToUids])
+            ).slice(0, 30)
+          : [];
+      const visibleToMemberIds =
+        eventVisibility === 'private_mentions'
+          ? Array.from(
+              new Set([
+                ...(viewerLinkedMemberId ? [viewerLinkedMemberId] : []),
+                ...scopeResolved.visibleToMemberIds,
+              ])
+            ).slice(0, 30)
+          : [];
+
+      const eventId = `ev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const newPlain: Record<string, unknown> = {
         familyId: FAMILY_ID,
-        title: sanitizeField(title, 160),
+        title: cleanTitle,
         eventType,
-        date,
+        date: safeDate,
         ...(cleanTime ? { plannedTime: cleanTime } : {}),
         eventStatus,
-        location: sanitizeField(location, 120),
+        location: cleanLocation,
         isHistorical,
         approvedForPublic: false,
-        approvedForOfficialDoc: canModerate,
-        summary: sanitizeField(summary, 1200),
+        approvedForOfficialDoc: eventVisibility === 'private_mentions' ? false : canModerate,
+        summary: cleanSummary,
+        ...(textMentions.mentionedNames.length > 0 ? { mentionedNames: textMentions.mentionedNames } : {}),
+        ...(textMentions.mentionedMemberIds.length > 0 ? { mentionedMemberIds: textMentions.mentionedMemberIds } : {}),
+        ...(textMentions.mentionedUids.length > 0 ? { mentionedUids: textMentions.mentionedUids } : {}),
+        ...(mergedMemberIds.length > 0 ? { relatedMemberIds: mergedMemberIds } : {}),
+        ...(mergedRelatedNames.length > 0 ? { relatedMemberNames: mergedRelatedNames } : {}),
+        visibility: eventVisibility,
+        ...(eventVisibility === 'private_mentions'
+          ? { visibleToUids, visibleToMemberIds }
+          : {}),
         ...(uploadedUrls.length > 0 ? { imageUrls: uploadedUrls } : {}),
         ...(uploadedUrls.length > 0 && hasAnyCaption ? { photoCaptions: cleanCaptions } : {}),
         attendeesCount: 0,
         commentsCount: 0,
-        createdBy: currentUid,
-        createdAt: now,
-        updatedAt: now,
-      });
+        createdBy: effectiveActorUid,
+      };
+
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `Novo evento "${cleanTitle}"`,
+          collectionName: 'events',
+          docId: eventId,
+          opType: 'set',
+          payload: newPlain,
+          timestampFields: ['createdAt', 'updatedAt'],
+        });
+      } else {
+        const now = serverTimestamp();
+        await fastCommit(
+          `Registo do evento "${cleanTitle}"`,
+          `events/${eventId}`,
+          setDoc(doc(db, 'events', eventId), {
+            ...newPlain,
+            createdAt: now,
+            updatedAt: now,
+          }),
+          { toastOnSuccess: true }
+        );
+      }
+
+      applyOptimisticCollectionCache<FamilyEvent>('events', (prev) => [
+        {
+          id: eventId,
+          ...(newPlain as Omit<FamilyEvent, 'id'>),
+          createdAt: { seconds: Math.floor(Date.now() / 1000) },
+        },
+        ...prev.filter((ev) => ev.id !== eventId),
+      ]);
+
       void recordAuditLog(
-        { uid: currentUid, displayName: authorName || 'Membro', role: userRole },
+        { uid: effectiveActorUid, displayName: authorName.trim().length >= 2 ? authorName : 'Membro', role: userRole },
         'CRIAR_EVENTO',
-        `Novo evento (${eventStatus}): "${sanitizeField(title, 120)}" em ${date}`,
-        createdRef.id
+        `Novo evento (${eventStatus} · ${eventVisibility === 'private_mentions' ? 'Privado' : 'Família'}): "${cleanTitle.slice(0, 120)}" em ${safeDate}`,
+        eventId
       );
       setShowForm(false);
       setTitle('');
       setSummary('');
       setPlannedTime('');
+      setEventVisibility('family');
+      setEventRelatedMemberIds([]);
+      setEventTagSearch('');
       setNewEventFiles([]);
       setNewEventPreviews([]);
       setNewEventCaptions([]);
     } catch (error) {
-      if (error instanceof Error && !error.message.includes('Firestore')) {
-        setFormError(error.message);
-      } else {
-        handleFirestoreError(error, OperationType.CREATE, 'events');
-      }
+      const errMsg = error instanceof Error ? error.message : String(error);
+      setFormError(
+        /permission|insufficient/i.test(errMsg)
+          ? 'Permissão recusada ao gravar o evento. Verifique a sua sessão e os campos obrigatórios.'
+          : errMsg
+      );
+      console.error('Erro ao criar evento:', error);
     } finally {
       setSaving(false);
     }
@@ -611,29 +742,108 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
     setEditLocation(ev.location);
     setEditHistorical(ev.isHistorical);
     setEditSummary(ev.summary);
+    setEditVisibility(ev.visibility || 'family');
+    setEditRelatedMemberIds(ev.relatedMemberIds || []);
+    setEditTagSearch('');
   };
 
   const handleSaveEditEvent = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingEvent) return;
+    const cleanTitle = sanitizeField(editTitle, 160);
+    const cleanLocation = sanitizeField(editLocation, 120);
+    const cleanSummary = sanitizeField(editSummary, FIELD_LIMITS.eventSummary);
+    if (cleanTitle.length < 3 || cleanLocation.length < 2 || cleanSummary.length < 5) {
+      setEventActionError('Título (mín. 3), local (mín. 2) e resumo (mín. 5) são obrigatórios.');
+      return;
+    }
+    const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
     setEditSaving(true);
     try {
       const cleanTime = editPlannedTime.trim().slice(0, 16);
-      await updateDoc(doc(db, 'events', editingEvent.id), {
-        title: sanitizeField(editTitle, 160),
+      const cleanDate = editDate.trim().slice(0, 20);
+      const textMentions = extractMentionedMembersFromText(cleanSummary, members, directory);
+      const mergedMemberIds = Array.from(
+        new Set([...editRelatedMemberIds, ...textMentions.mentionedMemberIds])
+      ).slice(0, 25);
+      const membersById = new Map(members.map((m) => [m.id, m]));
+      const mergedRelatedNames = mergedMemberIds
+        .map((id) => membersById.get(id)?.fullName || '')
+        .filter(Boolean)
+        .map((n) => sanitizeField(n, 140))
+        .slice(0, 25);
+      const scopeResolved = resolveEventParticipantsLabel(mergedMemberIds, members);
+      const visibleToUids =
+        editVisibility === 'private_mentions'
+          ? Array.from(
+              new Set([
+                editingEvent.createdBy,
+                currentUid,
+                ...textMentions.mentionedUids,
+                ...scopeResolved.visibleToUids,
+              ])
+            ).slice(0, 30)
+          : [];
+      const visibleToMemberIds =
+        editVisibility === 'private_mentions'
+          ? Array.from(
+              new Set([
+                ...(viewerLinkedMemberId ? [viewerLinkedMemberId] : []),
+                ...scopeResolved.visibleToMemberIds,
+              ])
+            ).slice(0, 30)
+          : [];
+
+      const updatePlain: Record<string, unknown> = {
+        title: cleanTitle,
         eventType: editType,
         eventStatus: editStatus,
-        date: editDate,
+        date: cleanDate.length >= 4 ? cleanDate : editingEvent.date,
         ...(cleanTime ? { plannedTime: cleanTime } : {}),
-        location: sanitizeField(editLocation, 120),
+        location: cleanLocation,
         isHistorical: editHistorical,
-        summary: sanitizeField(editSummary, 1200),
-        updatedAt: serverTimestamp(),
-      });
+        summary: cleanSummary,
+        mentionedNames: textMentions.mentionedNames,
+        mentionedMemberIds: textMentions.mentionedMemberIds,
+        mentionedUids: textMentions.mentionedUids,
+        relatedMemberIds: mergedMemberIds,
+        relatedMemberNames: mergedRelatedNames,
+        visibility: editVisibility,
+        visibleToUids,
+        visibleToMemberIds,
+      };
+
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `Edição do evento "${cleanTitle}"`,
+          collectionName: 'events',
+          docId: editingEvent.id,
+          opType: 'update',
+          payload: updatePlain,
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          `Atualização do evento "${cleanTitle}"`,
+          `events/${editingEvent.id}`,
+          updateDoc(doc(db, 'events', editingEvent.id), {
+            ...updatePlain,
+            updatedAt: serverTimestamp(),
+          }),
+          { toastOnSuccess: true }
+        );
+      }
+
+      applyOptimisticCollectionCache<FamilyEvent>('events', (prev) =>
+        prev.map((ev) =>
+          ev.id === editingEvent.id ? ({ ...ev, ...updatePlain } as FamilyEvent) : ev
+        )
+      );
+
       void recordAuditLog(
-        { uid: currentUid, displayName: authorName || 'Membro', role: userRole },
+        { uid: currentUid, displayName: authorName.trim().length >= 2 ? authorName : 'Membro', role: userRole },
         'EDITAR_EVENTO',
-        `Evento editado: "${sanitizeField(editTitle, 120)}" (${editDate})`,
+        `Evento editado: "${cleanTitle.slice(0, 120)}" (${cleanDate})`,
         editingEvent.id
       );
       setEditingEvent(null);
@@ -1196,7 +1406,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
             filter === 'all' ? 'bg-[#155EEF] text-white' : 'text-slate-600'
           }`}
         >
-          Todos ({events.length})
+          Todos ({visibleEvents.length})
         </button>
         <button
           type="button"
@@ -1335,21 +1545,117 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
               <span>Classificar como marco do Histórico Familiar (memória das gerações)</span>
             </label>
           </div>
-          <div className="sm:col-span-2">
-            <label className="block text-xs font-semibold text-slate-700 mb-1">
-              Descrição / Informações do Evento *
+          <div className="sm:col-span-2 space-y-1.5">
+            <label className="block text-xs font-semibold text-slate-700">
+              Descrição / Informações do Evento * (use @nome para identificar membros e @1980 ou @12/04/2001 para datas)
             </label>
+            <ChronologicalMarkerBar value={summary} onChange={setSummary} />
             <MentionTextarea
-              rows={3}
+              rows={4}
               value={summary}
               onValueChange={setSummary}
               members={members}
               directory={directory}
-              maxLength={1200}
+              maxLength={FIELD_LIMITS.eventSummary}
               placeholder="Descreva o evento e escreva @nome para identificar membros..."
               className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
               required
             />
+          </div>
+
+          {/* Participantes / Visibilidade do Evento */}
+          <div className="sm:col-span-2 p-3.5 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] space-y-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setEventVisibility('family')}
+                className={`px-3 py-2 rounded-lg text-left text-xs border transition-colors ${
+                  eventVisibility === 'family'
+                    ? 'bg-[#0A2E6E] text-white border-[#0A2E6E] font-bold'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-blue-50'
+                }`}
+              >
+                Toda a Família (Visível para todos)
+              </button>
+              <button
+                type="button"
+                onClick={() => setEventVisibility('private_mentions')}
+                className={`px-3 py-2 rounded-lg text-left text-xs border transition-colors ${
+                  eventVisibility === 'private_mentions'
+                    ? 'bg-amber-600 text-white border-amber-600 font-bold'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-amber-50'
+                }`}
+              >
+                Privado · Apenas Membros Mencionados (@)
+              </button>
+            </div>
+            {eventVisibility === 'private_mentions' && (
+              <p className="text-[11px] text-amber-800">
+                Apenas o criador e os membros mencionados (@nome ou associados abaixo) vêem este evento e o recebem nos respetivos dossiês pessoais.
+              </p>
+            )}
+            {members.length > 0 && (
+              <div className="space-y-1.5">
+                <input
+                  type="text"
+                  value={eventTagSearch}
+                  onChange={(e) => setEventTagSearch(e.target.value)}
+                  placeholder="Associar membro participante ao evento..."
+                  className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                />
+                {eventRelatedMemberIds.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {eventRelatedMemberIds.map((id) => {
+                      const m = members.find((item) => item.id === id);
+                      if (!m) return null;
+                      return (
+                        <span
+                          key={id}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-[#DCE6F5] text-[11px] font-semibold text-[#0A2E6E]"
+                        >
+                          <span>{m.fullName}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEventRelatedMemberIds((prev) => prev.filter((x) => x !== id))
+                            }
+                            className="text-slate-400 hover:text-red-600"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+                {eventTagSearch.trim().length > 0 && (
+                  <div className="bg-white border border-slate-200 rounded-lg max-h-32 overflow-y-auto divide-y divide-slate-100">
+                    {members
+                      .filter((m) =>
+                        normalizeText(m.fullName).includes(normalizeText(eventTagSearch))
+                      )
+                      .filter((m) => !eventRelatedMemberIds.includes(m.id))
+                      .slice(0, 6)
+                      .map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            setEventRelatedMemberIds((prev) =>
+                              prev.length < 25 ? [...prev, m.id] : prev
+                            );
+                            setEventTagSearch('');
+                          }}
+                          className="w-full text-left px-3 py-1.5 text-xs hover:bg-blue-50 flex items-center justify-between"
+                        >
+                          <span className="font-semibold text-[#0A2E6E]">{m.fullName}</span>
+                          <span className="text-[10px] text-slate-500">{m.memberCode}</span>
+                        </button>
+                      ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="sm:col-span-2">
@@ -1504,6 +1810,15 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                         </span>
                       </>
                     )}
+                    {ev.visibility === 'private_mentions' && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 font-bold text-amber-800">
+                          <Lock className="w-3 h-3" />
+                          Privado · Mencionados
+                        </span>
+                      </>
+                    )}
                     {ev.approvedForPublic && (
                       <>
                         <span aria-hidden="true">·</span>
@@ -1514,9 +1829,13 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                     )}
                   </div>
                   <h3 className="text-lg font-bold text-[#0A2E6E]">{ev.title}</h3>
-                  <p className="text-sm text-slate-600 leading-relaxed whitespace-pre-line">
-                    {ev.summary}
-                  </p>
+                  {parseChronologicalSlices(ev.summary).some((s) => s.hasExplicitDate) ? (
+                    <ChronologicalTextView text={ev.summary} compact />
+                  ) : (
+                    <p className="text-sm text-slate-600 leading-relaxed whitespace-pre-line">
+                      {ev.summary}
+                    </p>
+                  )}
                 </div>
 
                 {/* Action Buttons */}
@@ -1636,7 +1955,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                     </span>
                   </button>
 
-                  {canModerate && (
+                  {canModerate && ev.visibility !== 'private_mentions' && (
                     <>
                       <button
                         type="button"
@@ -1849,21 +2168,111 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                   <span>Marco do Histórico Familiar</span>
                 </label>
               </div>
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
+              <div className="sm:col-span-2 space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-700">
                   Descrição / Informações *
                 </label>
+                <ChronologicalMarkerBar value={editSummary} onChange={setEditSummary} />
                 <MentionTextarea
                   rows={4}
                   value={editSummary}
                   onValueChange={setEditSummary}
                   members={members}
                   directory={directory}
-                  maxLength={1200}
+                  maxLength={FIELD_LIMITS.eventSummary}
                   placeholder="Descrição do evento (escreva @nome para identificar membros)..."
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   required
                 />
+              </div>
+
+              <div className="sm:col-span-2 p-3 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] space-y-2">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditVisibility('family')}
+                    className={`px-3 py-1.5 rounded-lg text-xs border ${
+                      editVisibility === 'family'
+                        ? 'bg-[#0A2E6E] text-white border-[#0A2E6E] font-bold'
+                        : 'bg-white text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    Toda a Família
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditVisibility('private_mentions')}
+                    className={`px-3 py-1.5 rounded-lg text-xs border ${
+                      editVisibility === 'private_mentions'
+                        ? 'bg-amber-600 text-white border-amber-600 font-bold'
+                        : 'bg-white text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    Privado · Apenas Mencionados (@)
+                  </button>
+                </div>
+                {members.length > 0 && (
+                  <div className="space-y-1.5">
+                    <input
+                      type="text"
+                      value={editTagSearch}
+                      onChange={(e) => setEditTagSearch(e.target.value)}
+                      placeholder="Associar membro participante..."
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                    />
+                    {editRelatedMemberIds.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {editRelatedMemberIds.map((id) => {
+                          const m = members.find((item) => item.id === id);
+                          if (!m) return null;
+                          return (
+                            <span
+                              key={id}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-[#DCE6F5] text-[11px] font-semibold text-[#0A2E6E]"
+                            >
+                              <span>{m.fullName}</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditRelatedMemberIds((prev) => prev.filter((x) => x !== id))
+                                }
+                                className="text-slate-400 hover:text-red-600"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {editTagSearch.trim().length > 0 && (
+                      <div className="bg-white border border-slate-200 rounded-lg max-h-28 overflow-y-auto divide-y divide-slate-100">
+                        {members
+                          .filter((m) =>
+                            normalizeText(m.fullName).includes(normalizeText(editTagSearch))
+                          )
+                          .filter((m) => !editRelatedMemberIds.includes(m.id))
+                          .slice(0, 5)
+                          .map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => {
+                                setEditRelatedMemberIds((prev) =>
+                                  prev.length < 25 ? [...prev, m.id] : prev
+                                );
+                                setEditTagSearch('');
+                              }}
+                              className="w-full text-left px-2.5 py-1.5 text-xs hover:bg-blue-50 flex items-center justify-between"
+                            >
+                              <span className="font-semibold text-[#0A2E6E]">{m.fullName}</span>
+                              <span className="text-[10px] text-slate-500">{m.memberCode}</span>
+                            </button>
+                          ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 

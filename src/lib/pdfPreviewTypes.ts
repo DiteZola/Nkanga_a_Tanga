@@ -15,6 +15,8 @@ import {
   MemberUploadedDocument,
   PostComment,
   SocialPost,
+  TraditionalDisease,
+  TraditionalRemedy,
 } from '../types/family';
 
 export type PreviewablePdfKind =
@@ -24,7 +26,8 @@ export type PreviewablePdfKind =
   | 'history'
   | 'dossier'
   | 'story'
-  | 'event';
+  | 'event'
+  | 'remedies';
 
 export interface EditablePreviewPhoto {
   id: string;
@@ -43,7 +46,7 @@ export interface EditablePreviewComment {
 
 export interface EditablePreviewEntry {
   id: string;
-  kind: 'event' | 'post' | 'story' | 'document' | 'member_doc';
+  kind: 'event' | 'post' | 'story' | 'document' | 'member_doc' | 'remedy';
   title: string;
   date: string;
   subtitle?: string;
@@ -96,4 +99,6 @@ export interface PdfPreviewSourcePayload {
   enterprises?: FamilyEnterprise[];
   eventCommentsByEvent?: Record<string, EventComment[]>;
   postCommentsByPost?: Record<string, PostComment[]>;
+  remedies?: TraditionalRemedy[];
+  diseases?: TraditionalDisease[];
 }

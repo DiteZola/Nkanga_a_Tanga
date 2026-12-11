@@ -1,7 +1,8 @@
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { auth, db } from './firebase';
 import { cacheResolvedMedia } from './mediaResolver';
-import { fastCommit } from './offlineSyncQueue';
+import { readOfflineSession } from './offlineAuth';
+import { enqueueOfflineReplay, fastCommit } from './offlineSyncQueue';
 import { FAMILY_ID, MAX_IMAGE_UPLOAD_BYTES } from '../types/family';
 
 const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
@@ -132,15 +133,16 @@ async function uploadImageToFirestore(
   file: File,
   mimeType: string,
   uid: string,
-  isPublic: boolean
+  isPublic: boolean,
+  queueOfflineOnly = false
 ): Promise<{ url: string; sizeBytes: number }> {
   // Progressive high-clarity compression passes staying safely below the 900,000 char Firestore document budget
   const attempts: Array<{ maxSide: number; quality: number }> = [
-    { maxSide: 1680, quality: 0.9 },
-    { maxSide: 1400, quality: 0.84 },
-    { maxSide: 1150, quality: 0.76 },
-    { maxSide: 900, quality: 0.64 },
-    { maxSide: 680, quality: 0.52 },
+    { maxSide: 1920, quality: 0.92 },
+    { maxSide: 1640, quality: 0.88 },
+    { maxSide: 1360, quality: 0.82 },
+    { maxSide: 1080, quality: 0.74 },
+    { maxSide: 840, quality: 0.62 },
   ];
 
   let finalDataUrl = '';
@@ -153,7 +155,7 @@ async function uploadImageToFirestore(
       finalMime = 'image/gif';
     }
   } else if (
-    file.size <= 560 * 1024 &&
+    file.size <= 580 * 1024 &&
     (mimeType === 'image/jpeg' || mimeType === 'image/webp' || mimeType === 'image/png')
   ) {
     const candidate = await blobToDataUrl(file, mimeType);
@@ -194,20 +196,38 @@ async function uploadImageToFirestore(
   // Cache immediately in memory and IndexedDB so the UI displays the image instantaneously offline or online
   cacheResolvedMedia(url, finalDataUrl);
 
-  await fastCommit(
-    'Envio de fotografia',
-    `mediaAssets/${mediaId}`,
-    setDoc(doc(db, 'mediaAssets', mediaId), {
-      familyId: FAMILY_ID,
-      uploaderUid: uid,
-      mimeType: finalMime,
-      dataUrl: finalDataUrl,
-      sizeBytes: finalDataUrl.length,
-      isPublic,
-      createdAt: serverTimestamp(),
-    }),
-    { timeoutMs: 350, silentToast: true }
-  );
+  const mediaDocPayload = {
+    familyId: FAMILY_ID,
+    uploaderUid: uid,
+    mimeType: finalMime,
+    dataUrl: finalDataUrl,
+    sizeBytes: finalDataUrl.length,
+    isPublic,
+  };
+
+  if (queueOfflineOnly || (typeof navigator !== 'undefined' && !navigator.onLine) || !auth.currentUser) {
+    enqueueOfflineReplay(
+      {
+        label: 'Fotografia guardada offline',
+        collectionName: 'mediaAssets',
+        docId: mediaId,
+        opType: 'set',
+        payload: mediaDocPayload,
+        timestampFields: ['createdAt'],
+      },
+      { silentToast: true }
+    );
+  } else {
+    await fastCommit(
+      'Envio de fotografia',
+      `mediaAssets/${mediaId}`,
+      setDoc(doc(db, 'mediaAssets', mediaId), {
+        ...mediaDocPayload,
+        createdAt: serverTimestamp(),
+      }),
+      { timeoutMs: 350, silentToast: true }
+    );
+  }
 
   return { url, sizeBytes: finalDataUrl.length };
 }
@@ -234,13 +254,20 @@ export async function uploadFamilyImage(
   }
 
   const currentUser = auth.currentUser;
-  if (!currentUser) {
+  const offlineUser = currentUser ? null : readOfflineSession();
+  const effectiveUid = currentUser?.uid || offlineUser?.uid;
+  if (!effectiveUid) {
     throw new Error('Precisa de iniciar sessão para enviar imagens.');
   }
 
-  // Persist directly in Firestore mediaAssets (fsmedia://) so images work permanently across
-  // dev server, Shared App URL, offline cache, PDFs, and GitHub Pages (/docs).
-  return uploadImageToFirestore(file, mimeType, currentUser.uid, Boolean(options?.isPublic));
+  // Persist directly in Firestore mediaAssets (fsmedia://) or queue offline if working in offline session
+  return uploadImageToFirestore(
+    file,
+    mimeType,
+    effectiveUid,
+    Boolean(options?.isPublic),
+    !currentUser
+  );
 }
 
 export async function uploadFamilyImages(

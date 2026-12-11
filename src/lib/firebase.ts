@@ -10,23 +10,61 @@ import {
   persistentMultipleTabManager,
   waitForPendingWrites,
 } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
+export const FIREBASE_WEB_CONFIG = {
+  apiKey: 'AIzaSyAn1gIqLidDNK3GsVUU30KtCGdDoin_USI',
+  authDomain: 'nkanga-a-tanga.firebaseapp.com',
+  projectId: 'nkanga-a-tanga',
+  storageBucket: 'nkanga-a-tanga.firebasestorage.app',
+  messagingSenderId: '134267756245',
+  appId: '1:134267756245:web:3c8e60b621cd2f3a0f4c5c',
+} as const;
 
-const app = initializeApp(firebaseConfig);
+const ACTIVE_FIREBASE_PROJECT_KEY = 'nkanga_active_firebase_project_v1';
+
+function clearStaleCachesOnProjectSwitch(currentProjectId: string) {
+  if (typeof window === 'undefined' || !currentProjectId) return;
+  try {
+    const previousProjectId = localStorage.getItem(ACTIVE_FIREBASE_PROJECT_KEY);
+    if (previousProjectId === currentProjectId) return;
+
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+      if (
+        k.startsWith('nkanga_offline_v1:') ||
+        k.startsWith('nkanga_cached_account_v1:') ||
+        k.startsWith('nkanga_cached_account_email_v1:') ||
+        k === 'nkanga_offline_session_v1' ||
+        k === 'nkanga_offline_replay_v1' ||
+        k === 'nkanga_sync_queue_v1' ||
+        k === 'nkanga_username_email_cache_v1'
+      ) {
+        keysToRemove.push(k);
+      }
+    }
+    for (const k of keysToRemove) {
+      localStorage.removeItem(k);
+    }
+    localStorage.setItem(ACTIVE_FIREBASE_PROJECT_KEY, currentProjectId);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+clearStaleCachesOnProjectSwitch(FIREBASE_WEB_CONFIG.projectId);
+
+const app = initializeApp(FIREBASE_WEB_CONFIG);
 
 function createFirestoreClient(): Firestore {
   try {
-    return initializeFirestore(
-      app,
-      {
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
-        }),
-      },
-      firebaseConfig.firestoreDatabaseId
-    );
+    return initializeFirestore(app, {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    });
   } catch {
-    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    return getFirestore(app);
   }
 }
 
@@ -37,6 +75,14 @@ googleProvider.setCustomParameters({ prompt: 'select_account' });
 export { waitForPendingWrites };
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'ngongamanuel@gmail.com';
+
+export function isPermissionDeniedError(err: unknown): boolean {
+  if (!err) return false;
+  const code = (err as { code?: string })?.code || '';
+  if (code === 'permission-denied' || code === 'PERMISSION_DENIED') return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /permission[-_\s]?denied|missing or insufficient permissions/i.test(msg);
+}
 
 export enum OperationType {
   CREATE = 'create',

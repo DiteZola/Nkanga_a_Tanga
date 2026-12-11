@@ -1,7 +1,21 @@
 import { useCallback, useEffect, useState } from 'react';
-import { onSnapshotsInSync, waitForPendingWrites } from 'firebase/firestore';
-import { db } from './firebase';
-import { readLastSyncedTimestamp, recordLastSyncedNow } from './offlineCache';
+import {
+  deleteDoc,
+  deleteField,
+  doc,
+  onSnapshotsInSync,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  waitForPendingWrites,
+} from 'firebase/firestore';
+import { auth, db } from './firebase';
+import {
+  readLastSyncedTimestamp,
+  readOfflineSnapshot,
+  recordLastSyncedNow,
+  writeOfflineSnapshot,
+} from './offlineCache';
 
 export type SyncItemStatus = 'pending' | 'syncing' | 'synced' | 'error';
 
@@ -13,6 +27,18 @@ export interface SyncQueueItem {
   createdAt: number;
   updatedAt: number;
   error?: string;
+}
+
+export interface OfflineReplayOperation {
+  id: string;
+  label: string;
+  collectionName: string;
+  docId: string;
+  opType: 'set' | 'update' | 'delete';
+  payload?: Record<string, unknown>;
+  timestampFields?: string[];
+  merge?: boolean;
+  createdAt: number;
 }
 
 export interface SyncToastMessage {
@@ -29,12 +55,16 @@ export interface SyncSnapshot {
   syncState: 'idle' | 'syncing' | 'synced';
   lastSyncedAt: number | null;
   toast: SyncToastMessage | null;
+  replayCount: number;
 }
 
 const STORAGE_KEY = 'nkanga_sync_queue_v1';
-const MAX_STORED_ITEMS = 25;
+const REPLAY_STORAGE_KEY = 'nkanga_offline_replay_v1';
+const MAX_STORED_ITEMS = 30;
+const MAX_REPLAY_ITEMS = 80;
 
 let queueItems: SyncQueueItem[] = loadStoredQueue();
+let replayOps: OfflineReplayOperation[] = loadStoredReplayOps();
 let isOnlineState = typeof navigator !== 'undefined' ? navigator.onLine : true;
 let syncStateValue: 'idle' | 'syncing' | 'synced' = 'idle';
 let lastSyncedAtValue: number | null = readLastSyncedTimestamp();
@@ -42,6 +72,7 @@ let activeToast: SyncToastMessage | null = null;
 let toastClearTimer: ReturnType<typeof setTimeout> | null = null;
 let syncResetTimer: ReturnType<typeof setTimeout> | null = null;
 let initializedListeners = false;
+let replayingInFlight = false;
 
 const listeners = new Set<() => void>();
 
@@ -65,10 +96,184 @@ function persistQueue() {
   }
 }
 
+function loadStoredReplayOps(): OfflineReplayOperation[] {
+  try {
+    const raw = localStorage.getItem(REPLAY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.slice(0, MAX_REPLAY_ITEMS);
+  } catch {
+    return [];
+  }
+}
+
+function persistReplayOps() {
+  try {
+    localStorage.setItem(REPLAY_STORAGE_KEY, JSON.stringify(replayOps.slice(0, MAX_REPLAY_ITEMS)));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
 function notify() {
   for (const fn of listeners) {
     fn();
   }
+}
+
+export function applyOptimisticCollectionCache<T>(
+  cacheKey: string,
+  updater: (prev: T[]) => T[]
+): T[] {
+  const current = readOfflineSnapshot<T[]>(cacheKey) ?? [];
+  const next = updater(Array.isArray(current) ? current : []);
+  writeOfflineSnapshot(cacheKey, next);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('nkanga-offline-cache-updated', {
+        detail: { key: cacheKey },
+      })
+    );
+  }
+  return next;
+}
+
+export function enqueueOfflineReplay(
+  op: Omit<OfflineReplayOperation, 'id' | 'createdAt'>,
+  options?: { silentToast?: boolean }
+): string {
+  ensureGlobalSyncListeners();
+  const id = `rep_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const now = Date.now();
+  const fullOp: OfflineReplayOperation = {
+    ...op,
+    id,
+    createdAt: now,
+  };
+  replayOps = [...replayOps, fullOp].slice(-MAX_REPLAY_ITEMS);
+  persistReplayOps();
+
+  const syncItem: SyncQueueItem = {
+    id,
+    label: op.label,
+    target: `${op.collectionName}/${op.docId}`,
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  };
+  queueItems = [syncItem, ...queueItems].slice(0, MAX_STORED_ITEMS);
+  persistQueue();
+  notify();
+
+  if (!options?.silentToast) {
+    emitSyncToast(
+      'Guardado offline no dispositivo',
+      `"${op.label}" será sincronizado automaticamente quando houver sessão online.`,
+      'queued'
+    );
+  }
+  return id;
+}
+
+function materializePayloadForReplay(op: OfflineReplayOperation): Record<string, unknown> {
+  const base: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(op.payload || {})) {
+    base[k] = v === '__deleteField__' ? deleteField() : v;
+  }
+  const tsFields = op.timestampFields || ['updatedAt'];
+  for (const field of tsFields) {
+    base[field] = serverTimestamp();
+  }
+  if (op.opType === 'set' && !('createdAt' in base) && op.collectionName !== 'memberContacts') {
+    if (tsFields.includes('createdAt')) {
+      base.createdAt = serverTimestamp();
+    }
+  }
+  return base;
+}
+
+export async function replayOfflineMutationsNow(): Promise<number> {
+  if (replayingInFlight || replayOps.length === 0) return 0;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return 0;
+  if (!auth.currentUser) return 0;
+
+  replayingInFlight = true;
+  syncStateValue = 'syncing';
+  notify();
+
+  let syncedCount = 0;
+  let errorCount = 0;
+  let lastErrorMsg = '';
+  const remaining: OfflineReplayOperation[] = [];
+  const currentUid = auth.currentUser.uid;
+
+  for (const op of replayOps) {
+    try {
+      const targetRef = doc(db, `${op.collectionName}/${op.docId}`);
+      if (op.opType === 'delete') {
+        await deleteDoc(targetRef);
+      } else {
+        const data = materializePayloadForReplay(op);
+        // Ensure author/uploader UID matches the live Firebase Auth UID on replay if offline placeholder was used
+        if (op.collectionName === 'mediaAssets' && data.uploaderUid !== currentUid) {
+          data.uploaderUid = currentUid;
+        }
+        if (op.opType === 'set') {
+          if (op.merge) {
+            await setDoc(targetRef, data, { merge: true });
+          } else {
+            await setDoc(targetRef, data);
+          }
+        } else {
+          await updateDoc(targetRef, data);
+        }
+      }
+      syncedCount += 1;
+      updateItemStatus(op.id, 'synced');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const lower = msg.toLowerCase();
+      if (
+        lower.includes('offline') ||
+        lower.includes('unavailable') ||
+        lower.includes('network')
+      ) {
+        remaining.push(op);
+      } else {
+        errorCount += 1;
+        lastErrorMsg = msg;
+        updateItemStatus(op.id, 'error', msg.slice(0, 160));
+      }
+    }
+  }
+
+  replayOps = remaining;
+  persistReplayOps();
+  replayingInFlight = false;
+
+  if (errorCount > 0) {
+    emitSyncToast(
+      'Erro ao gravar no Firebase',
+      /permission|insufficient/i.test(lastErrorMsg)
+        ? `${errorCount} registo(s) recusado(s) pelas regras do Firebase (PERMISSION_DENIED). Verifique se o firestore.rules foi publicado no projeto.`
+        : `${errorCount} registo(s) falharam ao sincronizar: ${lastErrorMsg.slice(0, 120)}`,
+      'error',
+      7000
+    );
+  }
+
+  if (syncedCount > 0) {
+    lastSyncedAtValue = recordLastSyncedNow();
+    emitSyncToast(
+      'Alterações offline sincronizadas',
+      `${syncedCount} registo(s) guardado(s) offline foram enviados para o Firebase.`,
+      'synced'
+    );
+  }
+  syncStateValue = remaining.length === 0 ? 'synced' : 'idle';
+  notify();
+  return syncedCount;
 }
 
 export function emitSyncToast(
@@ -102,7 +307,7 @@ function markAllPendingAsSyncedIfOnline() {
   const hasPending = queueItems.some((i) => i.status === 'pending' || i.status === 'syncing');
   const now = Date.now();
   lastSyncedAtValue = recordLastSyncedNow();
-  if (hasPending) {
+  if (hasPending && replayOps.length === 0) {
     queueItems = queueItems.map((item) =>
       item.status === 'pending' || item.status === 'syncing'
         ? { ...item, status: 'synced', updatedAt: now }
@@ -140,6 +345,9 @@ export async function syncPendingWritesNow(): Promise<boolean> {
   notify();
 
   try {
+    if (auth.currentUser && replayOps.length > 0) {
+      await replayOfflineMutationsNow();
+    }
     await Promise.race([
       waitForPendingWrites(db),
       new Promise<void>((resolve) => setTimeout(resolve, 6000)),
@@ -161,7 +369,7 @@ function ensureGlobalSyncListeners() {
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
     lastSyncedAtValue = recordLastSyncedNow();
     const hadPending = queueItems.some((i) => i.status === 'pending');
-    if (hadPending) {
+    if (hadPending && replayOps.length === 0) {
       queueItems = queueItems.map((i) =>
         i.status === 'pending' ? { ...i, status: 'synced', updatedAt: Date.now() } : i
       );
@@ -294,7 +502,6 @@ export async function fastCommit<T>(
       }),
     ]);
 
-    // If timed out waiting on slow network, still watch the background promise for failure
     if (timedOut) {
       void writePromise
         .then(() => {
@@ -337,8 +544,12 @@ export async function fastCommit<T>(
       return;
     }
 
-    updateItemStatus(itemId, 'error', msg.slice(0, 180));
-    emitSyncToast('Erro ao gravar no servidor', `${label}: ${msg.slice(0, 140)}`, 'error', 7000);
+    const friendlyMsg =
+      /permission|insufficient/i.test(msg) && !auth.currentUser
+        ? 'Sessão offline precisa de autenticação online para gravar no servidor.'
+        : msg.slice(0, 140);
+    updateItemStatus(itemId, 'error', friendlyMsg.slice(0, 180));
+    emitSyncToast('Erro ao gravar no servidor', `${label}: ${friendlyMsg}`, 'error', 7000);
     throw err;
   }
 }
@@ -356,6 +567,7 @@ export function getSyncSnapshot(): SyncSnapshot {
     syncState: syncStateValue,
     lastSyncedAt: lastSyncedAtValue,
     toast: activeToast,
+    replayCount: replayOps.length,
   };
 }
 
@@ -376,9 +588,8 @@ export function useSyncQueue() {
     return syncPendingWritesNow();
   }, []);
 
-  const pendingCount = snapshot.items.filter(
-    (i) => i.status === 'pending' || i.status === 'syncing'
-  ).length;
+  const pendingCount =
+    snapshot.items.filter((i) => i.status === 'pending' || i.status === 'syncing').length;
   const errorCount = snapshot.items.filter((i) => i.status === 'error').length;
 
   return {

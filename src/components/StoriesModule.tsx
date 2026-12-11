@@ -26,10 +26,16 @@ import {
 } from 'lucide-react';
 import { normalizeText, sanitizeField } from '../lib/antiDuplication';
 import { recordAuditLog } from '../lib/auditLogger';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { compareChronologicalStrings } from '../lib/chronology';
+import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { cloneFileListToMemory, uploadFamilyImage } from '../lib/mediaUpload';
-import { fastCommit } from '../lib/offlineSyncQueue';
+import {
+  applyOptimisticCollectionCache,
+  enqueueOfflineReplay,
+  fastCommit,
+} from '../lib/offlineSyncQueue';
 import { PdfPreviewSourcePayload } from '../lib/pdfPreviewTypes';
+import { ChronologicalMarkerBar, ChronologicalTextView } from './ChronologicalTextView';
 import { DocumentPreviewModal } from './DocumentPreviewModal';
 import { MentionTextarea, extractMentionedMembersFromText } from './MentionTextarea';
 import { PhotoGalleryGrid } from './PhotoGalleryGrid';
@@ -147,9 +153,7 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
     });
 
     return [...list].sort((a, b) => {
-      const da = a.eraOrDate || '';
-      const dbStr = b.eraOrDate || '';
-      const cmp = da.localeCompare(dbStr);
+      const cmp = compareChronologicalStrings(a.eraOrDate || '', b.eraOrDate || '');
       if (cmp !== 0) return cmp;
       return a.title.localeCompare(b.title);
     });
@@ -234,7 +238,7 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
     setFeedback(null);
 
     const cleanTitle = sanitizeField(title, FIELD_LIMITS.title);
-    const cleanEra = sanitizeField(eraOrDate, 60);
+    const cleanEra = sanitizeField(eraOrDate, FIELD_LIMITS.storyEraOrDate);
     const cleanBody = sanitizeField(body, FIELD_LIMITS.storyBody);
 
     if (cleanTitle.length < 3) {
@@ -249,6 +253,9 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
       setFormError('Escreva o relato da história (mínimo 15 caracteres).');
       return;
     }
+
+    const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
+    const effectiveActorUid = auth.currentUser?.uid || currentUid;
 
     setSaving(true);
     try {
@@ -267,108 +274,162 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
         });
       }
 
-      const cleanLocation = sanitizeField(location, 140);
       const cleanVillage = sanitizeField(village, FIELD_LIMITS.originVillage);
-      const cleanNarrator = sanitizeField(narrator, FIELD_LIMITS.fullName);
+      const rawLocation = sanitizeField(location, 120);
+      const cleanLocation =
+        rawLocation.length >= 2
+          ? rawLocation
+          : cleanVillage.length >= 2
+          ? cleanVillage
+          : 'Aldeia Tanga';
+      const cleanNarrator = sanitizeField(narrator, 120);
+      const rawAuthor = sanitizeField(authorName || 'Membro Familiar', 120);
+      const safeAuthor = rawAuthor.length >= 2 ? rawAuthor : 'Membro Familiar';
       const textMentions = extractMentionedMembersFromText(cleanBody, members);
       const mergedMemberIds = Array.from(
         new Set([...relatedMemberIds, ...textMentions.mentionedMemberIds])
-      ).slice(0, 30);
+      ).slice(0, 25);
       const relatedNames = mergedMemberIds
         .map((id) => membersById.get(id)?.fullName || '')
-        .filter(Boolean);
-
-      const now = serverTimestamp();
+        .filter(Boolean)
+        .map((n) => sanitizeField(n, 140))
+        .slice(0, 25);
 
       if (editingStory) {
-        const updatePayload: Record<string, unknown> = {
+        const updatePlain: Record<string, unknown> = {
           title: cleanTitle,
           category,
           eraOrDate: cleanEra,
-          ...(cleanLocation ? { location: cleanLocation } : { location: '' }),
-          ...(cleanVillage ? { village: cleanVillage } : { village: '' }),
-          ...(cleanNarrator ? { narrator: cleanNarrator } : { narrator: '' }),
-          body: cleanBody,
-          photos: resolvedPhotos,
-          relatedMemberIds: mergedMemberIds,
-          relatedMemberNames: relatedNames.slice(0, 30),
-          approvedForOfficialDoc: isElderOrAdmin
-            ? approvedForOfficialDoc
-            : Boolean(editingStory.approvedForOfficialDoc),
-          updatedAt: now,
-        };
-
-        await fastCommit(
-          `Atualização da história "${cleanTitle}"`,
-          `stories/${editingStory.id}`,
-          updateDoc(doc(db, 'stories', editingStory.id), updatePayload),
-          { toastOnSuccess: true }
-        );
-        void recordAuditLog(
-          { uid: currentUid, displayName: authorName, role: userRole },
-          'EDITAR_HISTORIA',
-          `História atualizada: "${cleanTitle}" (${cleanEra})`,
-          editingStory.id
-        );
-        setFeedback('História familiar atualizada com sucesso!');
-      } else {
-        const storyId = `story_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        const newPayload = {
-          familyId: FAMILY_ID,
-          title: cleanTitle,
-          category,
-          eraOrDate: cleanEra,
-          ...(cleanLocation ? { location: cleanLocation } : {}),
+          location: cleanLocation,
           ...(cleanVillage ? { village: cleanVillage } : {}),
           ...(cleanNarrator ? { narrator: cleanNarrator } : {}),
           body: cleanBody,
           photos: resolvedPhotos,
           relatedMemberIds: mergedMemberIds,
-          relatedMemberNames: relatedNames.slice(0, 30),
-          approvedForOfficialDoc: isElderOrAdmin ? approvedForOfficialDoc : false,
-          authorName: sanitizeField(authorName, 120),
-          createdBy: currentUid,
-          createdAt: now,
-          updatedAt: now,
+          relatedMemberNames: relatedNames,
+          ...(isElderOrAdmin ? { approvedForOfficialDoc } : {}),
         };
 
-        await fastCommit(
-          `Nova história "${cleanTitle}"`,
-          `stories/${storyId}`,
-          setDoc(doc(db, 'stories', storyId), newPayload),
-          { toastOnSuccess: true }
+        if (!isLiveOnline) {
+          enqueueOfflineReplay({
+            label: `Edição da história "${cleanTitle}"`,
+            collectionName: 'stories',
+            docId: editingStory.id,
+            opType: 'update',
+            payload: updatePlain,
+            timestampFields: ['updatedAt'],
+          });
+        } else {
+          await fastCommit(
+            `Atualização da história "${cleanTitle}"`,
+            `stories/${editingStory.id}`,
+            updateDoc(doc(db, 'stories', editingStory.id), {
+              ...updatePlain,
+              updatedAt: serverTimestamp(),
+            }),
+            { toastOnSuccess: true }
+          );
+        }
+
+        applyOptimisticCollectionCache<FamilyStory>('stories', (prev) =>
+          prev.map((s) =>
+            s.id === editingStory.id ? ({ ...s, ...updatePlain } as FamilyStory) : s
+          )
         );
 
         void recordAuditLog(
-          { uid: currentUid, displayName: authorName, role: userRole },
+          { uid: effectiveActorUid, displayName: safeAuthor, role: userRole },
+          'EDITAR_HISTORIA',
+          `História atualizada: "${cleanTitle}" (${cleanEra})`,
+          editingStory.id
+        );
+        setFeedback(
+          isLiveOnline
+            ? 'História familiar atualizada com sucesso!'
+            : 'Alterações à história guardadas offline e colocadas na fila de sincronização!'
+        );
+      } else {
+        const storyId = `story_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const newPlain: Record<string, unknown> = {
+          familyId: FAMILY_ID,
+          title: cleanTitle,
+          category,
+          eraOrDate: cleanEra,
+          location: cleanLocation,
+          ...(cleanVillage ? { village: cleanVillage } : {}),
+          ...(cleanNarrator ? { narrator: cleanNarrator } : {}),
+          body: cleanBody,
+          photos: resolvedPhotos,
+          relatedMemberIds: mergedMemberIds,
+          relatedMemberNames: relatedNames,
+          approvedForOfficialDoc: isElderOrAdmin ? approvedForOfficialDoc : false,
+          authorName: safeAuthor,
+          createdBy: effectiveActorUid,
+        };
+
+        if (!isLiveOnline) {
+          enqueueOfflineReplay({
+            label: `Nova história "${cleanTitle}"`,
+            collectionName: 'stories',
+            docId: storyId,
+            opType: 'set',
+            payload: newPlain,
+            timestampFields: ['createdAt', 'updatedAt'],
+          });
+        } else {
+          const now = serverTimestamp();
+          await fastCommit(
+            `Nova história "${cleanTitle}"`,
+            `stories/${storyId}`,
+            setDoc(doc(db, 'stories', storyId), {
+              ...newPlain,
+              createdAt: now,
+              updatedAt: now,
+            }),
+            { toastOnSuccess: true }
+          );
+        }
+
+        applyOptimisticCollectionCache<FamilyStory>('stories', (prev) => [
+          {
+            id: storyId,
+            ...(newPlain as Omit<FamilyStory, 'id'>),
+            createdAt: { seconds: Math.floor(Date.now() / 1000) },
+          },
+          ...prev.filter((s) => s.id !== storyId),
+        ]);
+
+        void recordAuditLog(
+          { uid: effectiveActorUid, displayName: safeAuthor, role: userRole },
           'CRIAR_HISTORIA',
           `Nova história registada: "${cleanTitle}" (${cleanEra})`,
           storyId
         );
-        // Log audit if approved immediately
         if (isElderOrAdmin && approvedForOfficialDoc) {
           void recordAuditLog(
-            { uid: currentUid, displayName: authorName, role: userRole },
+            { uid: effectiveActorUid, displayName: safeAuthor, role: userRole },
             'APROVAR_HISTORIA_OFICIAL',
             `História "${cleanTitle}" incluída no Dossiê Oficial.`,
             storyId
           );
         }
-        setFeedback('História familiar registada e incluída no arquivo histórico!');
+        setFeedback(
+          isLiveOnline
+            ? 'História familiar registada e incluída no arquivo histórico!'
+            : 'História guardada offline no dispositivo — será sincronizada automaticamente quando houver rede!'
+        );
       }
 
       setShowComposer(false);
       resetComposer();
     } catch (error) {
-      if (error instanceof Error && !error.message.includes('Firestore')) {
-        setFormError(error.message);
-      } else {
-        handleFirestoreError(
-          error,
-          editingStory ? OperationType.UPDATE : OperationType.CREATE,
-          'stories'
-        );
-      }
+      const errMsg = error instanceof Error ? error.message : String(error);
+      setFormError(
+        /permission|insufficient/i.test(errMsg)
+          ? 'Permissão recusada ao gravar a história. Verifique a ligação e tente novamente.'
+          : errMsg
+      );
+      console.error('Erro ao guardar história:', error);
     } finally {
       setSaving(false);
     }
@@ -376,15 +437,30 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
 
   const handleToggleOfficialDoc = async (story: FamilyStory) => {
     if (!isElderOrAdmin) return;
+    const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
     try {
       const next = !story.approvedForOfficialDoc;
-      await fastCommit(
-        'Aprovação de história no Dossiê Oficial',
-        `stories/${story.id}`,
-        updateDoc(doc(db, 'stories', story.id), {
-          approvedForOfficialDoc: next,
-          updatedAt: serverTimestamp(),
-        })
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: 'Aprovação de história no Dossiê Oficial',
+          collectionName: 'stories',
+          docId: story.id,
+          opType: 'update',
+          payload: { approvedForOfficialDoc: next },
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          'Aprovação de história no Dossiê Oficial',
+          `stories/${story.id}`,
+          updateDoc(doc(db, 'stories', story.id), {
+            approvedForOfficialDoc: next,
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+      applyOptimisticCollectionCache<FamilyStory>('stories', (prev) =>
+        prev.map((s) => (s.id === story.id ? { ...s, approvedForOfficialDoc: next } : s))
       );
       void recordAuditLog(
         { uid: currentUid, displayName: authorName, role: userRole },
@@ -399,11 +475,24 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
 
   const handleDeleteStory = async (story: FamilyStory) => {
     if (!isElderOrAdmin && story.createdBy !== currentUid) return;
+    const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
     try {
-      await fastCommit(
-        'Remoção de história',
-        `stories/${story.id}`,
-        deleteDoc(doc(db, 'stories', story.id))
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `Remoção da história "${story.title}"`,
+          collectionName: 'stories',
+          docId: story.id,
+          opType: 'delete',
+        });
+      } else {
+        await fastCommit(
+          'Remoção de história',
+          `stories/${story.id}`,
+          deleteDoc(doc(db, 'stories', story.id))
+        );
+      }
+      applyOptimisticCollectionCache<FamilyStory>('stories', (prev) =>
+        prev.filter((s) => s.id !== story.id)
       );
       void recordAuditLog(
         { uid: currentUid, displayName: authorName, role: userRole },
@@ -571,7 +660,7 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
                 type="text"
                 value={eraOrDate}
                 onChange={(e) => setEraOrDate(e.target.value)}
-                maxLength={60}
+                maxLength={FIELD_LIMITS.storyEraOrDate}
                 placeholder="Ex: 1954 ou 1978-08-15 ou Década de 1960"
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                 required
@@ -634,12 +723,13 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
               )}
             </div>
 
-            <div className="md:col-span-3">
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Narrativa Completa da História *
+            <div className="md:col-span-3 space-y-1.5">
+              <label className="block text-xs font-semibold text-slate-700">
+                Narrativa Completa da História * (Campo único editável · use @1980 ou @12/04/2001 para ordenar por datas e @nome para identificar membros)
               </label>
+              <ChronologicalMarkerBar value={body} onChange={setBody} />
               <MentionTextarea
-                rows={6}
+                rows={7}
                 value={body}
                 onValueChange={setBody}
                 members={members}
@@ -653,13 +743,22 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
                   }
                 }}
                 maxLength={FIELD_LIMITS.storyBody}
-                placeholder="Descreva os acontecimentos, datas marcantes e escreva @nome para identificar membros da família..."
+                placeholder="Ex: @1962 Chegada à aldeia Tanga.&#10;@12/04/1984 Encontro com @NomeDoFamiliar..."
                 className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-lg leading-relaxed"
                 required
               />
-              <p className="text-[11px] text-slate-400 mt-1 text-right">
+              <p className="text-[11px] text-slate-400 text-right tabular-nums">
                 {body.length} / {FIELD_LIMITS.storyBody} caracteres
               </p>
+              {body.trim() && (
+                <div className="p-3 rounded-xl bg-[#F8FAFC] border border-[#DCE6F5]">
+                  <ChronologicalTextView
+                    text={body}
+                    title="Pré-visualização Fatiada Cronológica"
+                    compact
+                  />
+                </div>
+              )}
             </div>
 
             {/* Member tagging */}
@@ -948,9 +1047,7 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
                   />
                 )}
 
-                <div className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">
-                  {story.body}
-                </div>
+                <ChronologicalTextView text={story.body} />
 
                 {story.relatedMemberNames && story.relatedMemberNames.length > 0 && (
                   <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-1.5">

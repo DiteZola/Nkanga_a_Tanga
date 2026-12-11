@@ -19,8 +19,10 @@ import {
   MemberUploadedDocument,
   PostComment,
   SocialPost,
+  TraditionalRemedy,
 } from '../types/family';
 import { normalizeText } from './antiDuplication';
+import { compareChronologicalDatesAsc, formatChronologicalSlicesText } from './chronology';
 import { defaultEmblemImg, resolveBundledAssetPath } from './defaultAssets';
 import { organizeMembersByGeneration } from './familyIntelligence';
 import { db } from './firebase';
@@ -29,6 +31,10 @@ import { calculateLoanMetrics, formatInterestRateLabel } from './loanInterest';
 import { isFsMediaUrl, resolveFamilyMediaUrl } from './mediaResolver';
 import { readOfflineSnapshot, writeOfflineSnapshot } from './offlineCache';
 import { PdfCuratedDraft } from './pdfPreviewTypes';
+import {
+  isEventEligibleForFamilyDossier,
+  isPostEligibleForFamilyDossier,
+} from './privacyFilter';
 
 interface LoadedPdfImage {
   dataUrl: string;
@@ -50,7 +56,8 @@ type PdfThemeVariant =
   | 'history'
   | 'dossier'
   | 'event'
-  | 'story';
+  | 'story'
+  | 'remedies';
 
 interface VariantThemeSpec {
   bannerRgb: [number, number, number];
@@ -101,6 +108,12 @@ const VARIANT_THEMES: Record<PdfThemeVariant, VariantThemeSpec> = {
     accentRgb: [244, 180, 0],
     badgeLabel: 'CRÓNICA & HISTÓRIA ORAL',
     softFillRgb: [250, 245, 255],
+  },
+  remedies: {
+    bannerRgb: [6, 78, 59],
+    accentRgb: [244, 180, 0],
+    badgeLabel: 'MEDICINA TRADICIONAL',
+    softFillRgb: [236, 253, 245],
   },
 };
 
@@ -311,7 +324,7 @@ async function renderOfficialPhotoGallerySection(
 ): Promise<number> {
   if (items.length === 0) return startY;
 
-  // Deduplicate by URL cleanly while preserving captions
+  // Deduplicate by URL cleanly while preserving chronological order & captions
   const uniqueMap = new Map<string, ApprovedPhotoGalleryItem>();
   for (const item of items) {
     if (!item.url) continue;
@@ -319,7 +332,7 @@ async function renderOfficialPhotoGallerySection(
       uniqueMap.set(item.url, item);
     }
   }
-  const uniqueItems = Array.from(uniqueMap.values()).slice(0, 24);
+  const uniqueItems = Array.from(uniqueMap.values());
   if (uniqueItems.length === 0) return startY;
 
   const loadedList = await Promise.all(
@@ -344,16 +357,24 @@ async function renderOfficialPhotoGallerySection(
   const colWidth = 87;
   const colGap = 8;
   const maxImgH = 54;
-  const cardHeight = maxImgH + 17;
 
   for (let i = 0; i < readyPairs.length; i += 2) {
+    const rowPair = readyPairs.slice(i, i + 2);
+    doc.setFontSize(7.2);
+    const wrappedPerCol = rowPair.map(({ item }) => {
+      const captionRaw = item.caption?.trim() || item.sourceLabel;
+      const captionWithMeta = item.date && item.date !== '9999-99-99' ? `${item.date} · ${captionRaw}` : captionRaw;
+      return doc.splitTextToSize(captionWithMeta, colWidth - 6) as string[];
+    });
+    const maxCapLines = Math.max(1, ...wrappedPerCol.map((lines) => lines.length));
+    const cardHeight = maxImgH + 6 + maxCapLines * 3.8 + 2.5;
+
     if (y + cardHeight > pageHeight - 20) {
       doc.addPage();
       y = 20;
     }
 
-    const rowPair = readyPairs.slice(i, i + 2);
-    rowPair.forEach(({ item, photo }, colIdx) => {
+    rowPair.forEach(({ photo }, colIdx) => {
       const x = 14 + colIdx * (colWidth + colGap);
       const ratio = photo.width / Math.max(1, photo.height);
       let drawW = colWidth - 4;
@@ -370,23 +391,15 @@ async function renderOfficialPhotoGallerySection(
       doc.roundedRect(x, y, colWidth, cardHeight, 2, 2, 'FD');
       doc.addImage(photo.dataUrl, 'JPEG', offsetX, offsetY, drawW, drawH, undefined, 'SLOW');
 
-      const captionRaw = item.caption?.trim() || item.sourceLabel;
-      const captionWithMeta = item.date ? `${item.date} · ${captionRaw}` : captionRaw;
-      const captionLines = doc.splitTextToSize(captionWithMeta, colWidth - 6).slice(0, 2);
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(7.2);
-      doc.setTextColor(...DEEP_NAVY);
-      doc.text(captionLines[0] || '', x + colWidth / 2, y + maxImgH + 5.2, {
-        align: 'center',
-      });
-      if (captionLines[1]) {
-        doc.setFont('helvetica', 'normal');
-        doc.setTextColor(...TEXT_MUTED);
-        doc.text(captionLines[1], x + colWidth / 2, y + maxImgH + 9.2, {
+      const captionLines = wrappedPerCol[colIdx] || [];
+      captionLines.forEach((line, lineIdx) => {
+        doc.setFont('helvetica', lineIdx === 0 ? 'bold' : 'normal');
+        doc.setFontSize(7.2);
+        doc.setTextColor(...(lineIdx === 0 ? DEEP_NAVY : TEXT_MUTED));
+        doc.text(line, x + colWidth / 2, y + maxImgH + 5.2 + lineIdx * 3.8, {
           align: 'center',
         });
-      }
+      });
     });
 
     y += cardHeight + 6;
@@ -586,9 +599,7 @@ export function formatCommentDateLabel(ts: unknown): string {
 }
 
 export function compareDateAsc(a?: string, b?: string): number {
-  const da = (a || '9999-99-99').trim();
-  const db = (b || '9999-99-99').trim();
-  return da.localeCompare(db);
+  return compareChronologicalDatesAsc(a, b);
 }
 
 export async function fetchEventCommentsMap(
@@ -731,6 +742,7 @@ export interface MemberLineagePdfOptions {
   stories?: FamilyStory[];
   memberDocuments?: MemberUploadedDocument[];
   kinshipAssertions?: KinshipAssertion[];
+  eventCommentsByEvent?: Record<string, EventComment[]>;
   postCommentsByPost?: Record<string, PostComment[]>;
 }
 
@@ -815,7 +827,15 @@ export async function generateMemberLineagePDF(
       })
       .filter((m): m is FamilyMember => Boolean(m)),
   ];
-  const avatarMap = await preloadMemberAvatarMap(avatarCandidates);
+  const [avatarMap, fatherDirectPhoto, motherDirectPhoto] = await Promise.all([
+    preloadMemberAvatarMap(avatarCandidates),
+    !father?.photoUrl && member.fatherPhotoUrl
+      ? fetchImageAsJpegDataUrl(member.fatherPhotoUrl, 280).catch(() => null)
+      : Promise.resolve(null),
+    !mother?.photoUrl && member.motherPhotoUrl
+      ? fetchImageAsJpegDataUrl(member.motherPhotoUrl, 280).catch(() => null)
+      : Promise.resolve(null),
+  ]);
   const memberPhoto = avatarMap.get(member.id);
 
   // Member Hero Card with Crisp Profile Photo
@@ -845,7 +865,7 @@ export async function generateMemberLineagePDF(
     y + 24.5
   );
   doc.text(
-    `Localização Atual: ${member.provinceOrCity}, ${member.country} (${member.residesInAngola ? 'Angola' : 'Diáspora'})`,
+    `Localização Atual: ${[member.municipality, member.provinceOrCity, member.country].filter(Boolean).join(', ')} (${member.residesInAngola ? 'Angola' : 'Diáspora'})`,
     textX,
     y + 30.5
   );
@@ -885,40 +905,55 @@ export async function generateMemberLineagePDF(
   interface LineageLinkRow {
     role: string;
     targetMember?: FamilyMember;
+    fallbackPhoto?: LoadedPdfImage | null;
     displayName: string;
     location: string;
   }
+
+  const fatherLocationParts = [
+    member.fatherVillage || father?.originVillage ? `Aldeia ${member.fatherVillage || father?.originVillage}` : null,
+    member.fatherMunicipality || father?.municipality || null,
+    member.fatherProvince || father?.provinceOrCity || null,
+    member.fatherCountry || father?.country || null,
+  ].filter(Boolean);
+
+  const motherLocationParts = [
+    member.motherVillage || mother?.originVillage ? `Aldeia ${member.motherVillage || mother?.originVillage}` : null,
+    member.motherMunicipality || mother?.municipality || null,
+    member.motherProvince || mother?.provinceOrCity || null,
+    member.motherCountry || mother?.country || null,
+  ].filter(Boolean);
 
   const parentSpouseRows: LineageLinkRow[] = [
     {
       role: 'Pai',
       targetMember: father,
+      fallbackPhoto: fatherDirectPhoto,
       displayName: [
         father ? `${father.fullName} (${father.memberCode})` : member.fatherName || 'Não associado',
-        member.fatherFamilyName ? `Família ${member.fatherFamilyName}` : null,
+        member.fatherFamilyName || father?.familyName
+          ? `Família ${member.fatherFamilyName || father?.familyName}`
+          : null,
+        father?.birthDate ? `Nasc.: ${father.birthDate}` : null,
       ]
         .filter(Boolean)
         .join(' · '),
-      location: father
-        ? `${father.provinceOrCity}, ${father.country}`
-        : member.fatherVillage
-        ? `Aldeia ${member.fatherVillage}`
-        : '—',
+      location: fatherLocationParts.length > 0 ? fatherLocationParts.join(', ') : '—',
     },
     {
       role: 'Mãe',
       targetMember: mother,
+      fallbackPhoto: motherDirectPhoto,
       displayName: [
         mother ? `${mother.fullName} (${mother.memberCode})` : member.motherName || 'Não associada',
-        member.motherFamilyName ? `Família ${member.motherFamilyName}` : null,
+        member.motherFamilyName || mother?.familyName
+          ? `Família ${member.motherFamilyName || mother?.familyName}`
+          : null,
+        mother?.birthDate ? `Nasc.: ${mother.birthDate}` : null,
       ]
         .filter(Boolean)
         .join(' · '),
-      location: mother
-        ? `${mother.provinceOrCity}, ${mother.country}`
-        : member.motherVillage
-        ? `Aldeia ${member.motherVillage}`
-        : '—',
+      location: motherLocationParts.length > 0 ? motherLocationParts.join(', ') : '—',
     },
   ];
 
@@ -926,8 +961,8 @@ export async function generateMemberLineagePDF(
     parentSpouseRows.push({
       role: 'Cônjuge',
       targetMember: sp,
-      displayName: `${sp.fullName} (${sp.memberCode})`,
-      location: `${sp.originVillage ? `Aldeia ${sp.originVillage} · ` : ''}${sp.provinceOrCity}, ${sp.country}`,
+      displayName: `${sp.fullName} (${sp.memberCode})${sp.familyName ? ` · Família ${sp.familyName}` : ''}`,
+      location: `${sp.originVillage ? `Aldeia ${sp.originVillage} · ` : ''}${[sp.municipality, sp.provinceOrCity, sp.country].filter(Boolean).join(', ')}`,
     });
   }
   for (const extName of externalSpouseNames) {
@@ -947,16 +982,16 @@ export async function generateMemberLineagePDF(
 
   autoTable(doc, {
     startY: y,
-    head: [['Vínculo Genealógico', 'Foto', 'Membro / Família Associada', 'Localização / Aldeia']],
+    head: [['Vínculo Genealógico', 'Foto', 'Membro / Família Associada', 'Aldeia & Naturalidade / Localização']],
     body: parentSpouseRows.map((row) => [
       row.role,
       '',
       row.displayName,
       row.location,
     ]),
-    styles: { fontSize: 8.8, cellPadding: 2.6, valign: 'middle', minCellHeight: 12 },
+    styles: { fontSize: 8.6, cellPadding: 2.6, valign: 'middle', minCellHeight: 12 },
     columnStyles: {
-      0: { cellWidth: 28, fontStyle: 'bold' },
+      0: { cellWidth: 26, fontStyle: 'bold' },
       1: { cellWidth: 14, halign: 'center' },
     },
     headStyles: { fillColor: ROYAL_BLUE, textColor: [255, 255, 255] },
@@ -966,11 +1001,12 @@ export async function generateMemberLineagePDF(
         const row = parentSpouseRows[data.row.index];
         if (
           row?.targetMember ||
+          row?.fallbackPhoto ||
           (row && row.displayName !== 'Não associado' && row.displayName !== 'Não associada')
         ) {
           drawPdfAvatarCell(
             doc,
-            row.targetMember ? avatarMap.get(row.targetMember.id) : null,
+            (row.targetMember ? avatarMap.get(row.targetMember.id) : null) || row.fallbackPhoto,
             row.targetMember?.fullName || row.displayName,
             data.cell.x,
             data.cell.y,
@@ -1084,18 +1120,24 @@ export async function generateMemberLineagePDF(
     y = getLastTableY(doc, y);
   }
 
-  // Biography & Autobiography
+  // Biography & Autobiography (formatted chronologically via @data slices)
   if (member.biography?.trim() || member.autobiography?.trim()) {
     const narrativeRows: Array<[string, string]> = [];
     if (member.biography?.trim()) {
-      narrativeRows.push(['Biografia Familiar', member.biography.trim()]);
+      narrativeRows.push([
+        'Biografia Familiar (Cronológica)',
+        formatChronologicalSlicesText(member.biography.trim(), member.birthDate),
+      ]);
     }
     if (member.autobiography?.trim()) {
-      narrativeRows.push(['Autobiografia Pessoal', member.autobiography.trim()]);
+      narrativeRows.push([
+        'Autobiografia Pessoal (Cronológica)',
+        formatChronologicalSlicesText(member.autobiography.trim(), member.birthDate),
+      ]);
     }
     autoTable(doc, {
       startY: y,
-      head: [['Secção Biográfica', 'Conteúdo Registado']],
+      head: [['Secção Biográfica', 'Conteúdo Completo & Marcos Temporais']],
       body: narrativeRows,
       styles: { fontSize: 8.8, cellPadding: 3 },
       columnStyles: { 0: { cellWidth: 42, fontStyle: 'bold' } },
@@ -1208,9 +1250,14 @@ export async function generateMemberLineagePDF(
   const normMemberName = normalizeText(member.fullName);
   const normCode = normalizeText(member.memberCode);
 
-  // Stories linked to this member (explicitly or via @mention / text match)
+  const curatedEntriesMap = curatedDraft?.entries
+    ? new Map(curatedDraft.entries.map((e) => [e.id, e]))
+    : null;
+
+  // Stories linked to this member (explicitly or via @mention / text match), ordered Oldest -> Newest
   const memberStories = [...(options.stories || [])]
     .filter((s) => {
+      if (curatedEntriesMap && !curatedEntriesMap.has(`story:${s.id}`)) return false;
       const idMatch = (s.relatedMemberIds || []).includes(member.id);
       const nameMatch = (s.relatedMemberNames || []).some(
         (n) => normalizeText(n) === normMemberName
@@ -1221,20 +1268,30 @@ export async function generateMemberLineagePDF(
         (textHay.includes(`@${normMemberName}`) || textHay.includes(normMemberName));
       return idMatch || nameMatch || bodyMatch;
     })
+    .map((s) => {
+      const ed = curatedEntriesMap?.get(`story:${s.id}`);
+      if (!ed) return s;
+      return {
+        ...s,
+        title: ed.title || s.title,
+        eraOrDate: ed.date || s.eraOrDate,
+        body: ed.body,
+      };
+    })
     .sort((a, b) => compareDateAsc(a.eraOrDate, b.eraOrDate));
 
   if (memberStories.length > 0) {
     autoTable(doc, {
       startY: y,
-      head: [['Época / Data', 'História / Crónica Associada', 'Narrador / Local', 'Narrativa']],
+      head: [['Época / Data', 'História / Crónica Associada', 'Narrador / Local', 'Narrativa Completa']],
       body: memberStories.map((s) => [
         s.eraOrDate,
         `${s.title} (${s.category})`,
         [s.narrator, s.location || s.village].filter(Boolean).join(' · ') || '—',
-        s.body,
+        formatChronologicalSlicesText(s.body, s.eraOrDate),
       ]),
       styles: { fontSize: 8.2, cellPadding: 2.5 },
-      columnStyles: { 0: { cellWidth: 22 }, 3: { cellWidth: 74 } },
+      columnStyles: { 0: { cellWidth: 22 }, 3: { cellWidth: 78 } },
       headStyles: { fillColor: [88, 28, 135], textColor: [255, 255, 255] },
       margin: { left: 14, right: 14, bottom: 20 },
     });
@@ -1255,7 +1312,7 @@ export async function generateMemberLineagePDF(
   if (personalDocs.length > 0) {
     autoTable(doc, {
       startY: y,
-      head: [['Data', 'Documento Anexo', 'Categoria', 'Formato', 'Resumo']],
+      head: [['Data', 'Documento Anexo', 'Categoria', 'Formato', 'Resumo Completo']],
       body: personalDocs.map((d) => [
         d.docDate,
         d.title,
@@ -1300,28 +1357,53 @@ export async function generateMemberLineagePDF(
 
   const matchedEvents: FamilyEvent[] = [];
   for (const ev of options.events || []) {
+    if (curatedEntriesMap && !curatedEntriesMap.has(`event:${ev.id}`)) continue;
     const textHay = normalizeText(`${ev.title} ${ev.summary}`);
     const isPresent = matchedEventIds.has(ev.id);
     const isMentioned =
+      (ev.relatedMemberIds || []).includes(member.id) ||
+      (ev.mentionedMemberIds || []).includes(member.id) ||
+      (ev.visibleToMemberIds || []).includes(member.id) ||
+      (member.linkedUid &&
+        (ev.createdBy === member.linkedUid ||
+          (ev.mentionedUids || []).includes(member.linkedUid) ||
+          (ev.visibleToUids || []).includes(member.linkedUid))) ||
+      (ev.mentionedNames || []).some((n) => normalizeText(n) === normMemberName) ||
+      (ev.relatedMemberNames || []).some((n) => normalizeText(n) === normMemberName) ||
       (normMemberName.length >= 4 && textHay.includes(normMemberName)) ||
       (normCode.length >= 4 && textHay.includes(normCode));
     if (isPresent || isMentioned) {
-      matchedEvents.push(ev);
+      const ed = curatedEntriesMap?.get(`event:${ev.id}`);
+      const effectiveEv = ed
+        ? {
+            ...ev,
+            title: ed.title || ev.title,
+            date: ed.date || ev.date,
+            summary: ed.body,
+          }
+        : ev;
+      matchedEvents.push(effectiveEv);
       timeline.push({
-        date: ev.date,
-        category: ev.isHistorical ? `História (${ev.eventType})` : `Evento (${ev.eventType})`,
-        title: ev.title,
-        detail: `${isPresent ? '[Presença marcada] ' : '[Mencionado] '}${ev.location} — ${ev.summary.slice(0, 140)}`,
+        date: effectiveEv.date,
+        category: effectiveEv.isHistorical
+          ? `História (${effectiveEv.eventType})`
+          : `Evento (${effectiveEv.eventType})${effectiveEv.visibility === 'private_mentions' ? ' · Privado' : ''}`,
+        title: effectiveEv.title,
+        detail: `${isPresent ? '[Presença marcada] ' : '[Mencionado] '}${effectiveEv.location} — ${formatChronologicalSlicesText(effectiveEv.summary, effectiveEv.date)}`,
       });
     }
   }
+
+  const orderedMatchedEvents = [...matchedEvents].sort((a, b) =>
+    compareDateAsc(a.date, b.date)
+  );
 
   for (const st of memberStories) {
     timeline.push({
       date: st.eraOrDate,
       category: `História (${st.category})`,
       title: st.title,
-      detail: st.body.slice(0, 145),
+      detail: formatChronologicalSlicesText(st.body, st.eraOrDate),
     });
   }
 
@@ -1339,19 +1421,33 @@ export async function generateMemberLineagePDF(
     const tagged =
       (p.relatedMemberIds || []).includes(member.id) ||
       (p.mentionedMemberIds || []).includes(member.id) ||
+      (p.visibleToMemberIds || []).includes(member.id) ||
       (member.linkedUid &&
-        (p.authorUid === member.linkedUid || (p.mentionedUids || []).includes(member.linkedUid))) ||
-      (p.mentionedNames || []).some((n) => normalizeText(n) === normMemberName);
+        (p.authorUid === member.linkedUid ||
+          (p.mentionedUids || []).includes(member.linkedUid) ||
+          (p.visibleToUids || []).includes(member.linkedUid))) ||
+      (p.mentionedNames || []).some((n) => normalizeText(n) === normMemberName) ||
+      (p.relatedMemberNames || []).some((n) => normalizeText(n) === normMemberName) ||
+      (normMemberName.length >= 4 &&
+        normalizeText(`${p.title || ''} ${p.content}`).includes(`@${normMemberName}`));
     if (tagged) {
       taggedPosts.push(p);
-      const sortDate = getPostSortDate(p);
-      const postDate = sortDate !== '9999-99-99' ? sortDate : 'Sem data';
-      timeline.push({
-        date: postDate,
-        category: p.approvedForOfficialDoc ? 'Publicação Oficial' : 'Rede Familiar',
-        title: p.title?.trim() || `Publicação de ${p.authorName}`,
-        detail: p.content.slice(0, 150),
-      });
+      if (!curatedEntriesMap || curatedEntriesMap.has(`post:${p.id}`)) {
+        const ed = curatedEntriesMap?.get(`post:${p.id}`);
+        const sortDate = ed?.date || getPostSortDate(p);
+        const postDate = sortDate !== '9999-99-99' ? sortDate : 'Sem data';
+        const bodyText = ed ? ed.body : p.content;
+        timeline.push({
+          date: postDate,
+          category: p.visibility === 'private_mentions'
+            ? 'Publicação Privada (Mencionados)'
+            : p.approvedForOfficialDoc
+            ? 'Publicação Oficial'
+            : 'Rede Familiar',
+          title: ed?.title || p.title?.trim() || `Publicação de ${p.authorName}`,
+          detail: formatChronologicalSlicesText(bodyText, postDate !== 'Sem data' ? postDate : undefined),
+        });
+      }
     }
   }
 
@@ -1381,19 +1477,104 @@ export async function generateMemberLineagePDF(
     y += 4;
     autoTable(doc, {
       startY: y,
-      head: [['Data', 'Tipo', 'Acontecimento / Registo', 'Detalhes']],
+      head: [['Data', 'Tipo', 'Acontecimento / Registo', 'Detalhes Completos']],
       body: orderedTimeline.map((item) => [item.date, item.category, item.title, item.detail]),
       styles: { fontSize: 8.2, cellPadding: 2.5 },
-      columnStyles: { 0: { cellWidth: 23 }, 3: { cellWidth: 68 } },
+      columnStyles: { 0: { cellWidth: 23 }, 3: { cellWidth: 74 } },
       headStyles: { fillColor: GOLD_ACCENT, textColor: [15, 23, 42] },
       margin: { left: 14, right: 14, bottom: 20 },
     });
     y = getLastTableY(doc, y);
   }
 
-  const curatedEntriesMap = curatedDraft?.entries
-    ? new Map(curatedDraft.entries.map((e) => [e.id, e]))
-    : null;
+  // Full Event Participation & Mention Cards (Unabbreviated, Oldest -> Newest)
+  if (orderedMatchedEvents.length > 0) {
+    const memberEventCommentsMap = await fetchEventCommentsMap(
+      orderedMatchedEvents,
+      options.eventCommentsByEvent
+    );
+
+    y = ensurePageSpace(doc, y, 26);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.5);
+    doc.setTextColor(...DEEP_NAVY);
+    doc.text(
+      `Eventos Realizados & Mencionados — Detalhes Completos (${orderedMatchedEvents.length})`,
+      14,
+      y
+    );
+    y += 6;
+
+    for (let idx = 0; idx < orderedMatchedEvents.length; idx++) {
+      const ev = orderedMatchedEvents[idx];
+      const edEntry = curatedEntriesMap?.get(`event:${ev.id}`);
+      const evComments = edEntry
+        ? edEntry.comments.map((c) => ({
+            authorName: c.authorName,
+            dateLabel: c.dateLabel || '',
+            text: c.text,
+          }))
+        : (memberEventCommentsMap[ev.id] || []).map((c) => ({
+            authorName: c.authorName,
+            dateLabel: formatCommentDateLabel(c.createdAt),
+            text: c.text,
+          }));
+
+      const bannerText = `Evento #${idx + 1} · ${ev.date} · ${ev.eventType} · ${ev.location}${ev.visibility === 'private_mentions' ? ' · Privado (Mencionados)' : ''}`;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8);
+      const bannerLines = doc.splitTextToSize(bannerText, 174) as string[];
+      const bannerH = Math.max(7.8, bannerLines.length * 4.2 + 3.4);
+
+      y = ensurePageSpace(doc, y, bannerH + 22);
+      doc.setFillColor(...(ev.isHistorical ? DEEP_NAVY : ROYAL_BLUE));
+      doc.roundedRect(14, y, 182, bannerH, 1.5, 1.5, 'F');
+      doc.setTextColor(255, 255, 255);
+      bannerLines.forEach((line, lIdx) => {
+        doc.text(line, 17, y + 5 + lIdx * 4.2);
+      });
+      y += bannerH + 4;
+
+      const titleLines = doc.splitTextToSize(ev.title, 180) as string[];
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10.5);
+      doc.setTextColor(...TEXT_DARK);
+      y = writeWrappedParagraphLines(doc, titleLines, 14, y, 4.8);
+      y += 1;
+
+      const formattedSummary = formatChronologicalSlicesText(ev.summary, ev.date) || 'Sem descrição registada.';
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(9);
+      doc.setTextColor(...TEXT_DARK);
+      const summaryLines = doc.splitTextToSize(formattedSummary, 178) as string[];
+      y = writeWrappedParagraphLines(doc, summaryLines, 14, y, 4.4);
+      y += 2;
+
+      if (evComments.length > 0) {
+        y = ensurePageSpace(doc, y, 12);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8);
+        doc.setTextColor(...DEEP_NAVY);
+        doc.text(`Comentários do Evento (${evComments.length}):`, 14, y);
+        y += 4.5;
+        for (let cIdx = 0; cIdx < evComments.length; cIdx++) {
+          const c = evComments[cIdx];
+          const prefix = `${cIdx + 1}. ${c.authorName}${c.dateLabel ? ` (${c.dateLabel})` : ''}: `;
+          const commentLines = doc.splitTextToSize(`${prefix}${c.text}`, 174) as string[];
+          y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.1 + 3));
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(8.2);
+          doc.setTextColor(...TEXT_DARK);
+          y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4);
+          y += 1;
+        }
+      }
+
+      doc.setDrawColor(226, 232, 240);
+      doc.line(14, y, 196, y);
+      y += 5;
+    }
+  }
 
   const effectivePosts = curatedEntriesMap
     ? orderedTaggedPosts
@@ -1446,15 +1627,20 @@ export async function generateMemberLineagePDF(
       const sortDate = getPostSortDate(p);
       const dateLabel = edEntry?.date || (sortDate !== '9999-99-99' ? sortDate : 'Sem data');
 
-      y = ensurePageSpace(doc, y, 32);
-      doc.setFillColor(...(p.approvedForOfficialDoc ? DEEP_NAVY : ROYAL_BLUE));
-      doc.roundedRect(14, y, 182, 7.8, 1.5, 1.5, 'F');
+      const bannerText = `Publicação #${idx + 1} · ${dateLabel} · ${p.authorName}${p.visibility === 'private_mentions' ? ' · Privada (Mencionados)' : p.approvedForOfficialDoc ? ' · Aprovada Dossier Oficial' : ''}`;
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(8);
+      const bannerLines = doc.splitTextToSize(bannerText, 174) as string[];
+      const bannerH = Math.max(7.8, bannerLines.length * 4.2 + 3.4);
+
+      y = ensurePageSpace(doc, y, bannerH + 22);
+      doc.setFillColor(...(p.approvedForOfficialDoc ? DEEP_NAVY : ROYAL_BLUE));
+      doc.roundedRect(14, y, 182, bannerH, 1.5, 1.5, 'F');
       doc.setTextColor(255, 255, 255);
-      const bannerText = `Publicação #${idx + 1}  ·  ${dateLabel}  ·  ${p.authorName}${p.approvedForOfficialDoc ? '  ·  Aprovada Dossier Oficial' : ''}`;
-      doc.text(bannerText.slice(0, 108), 17, y + 5.2);
-      y += 11.5;
+      bannerLines.forEach((line, lIdx) => {
+        doc.text(line, 17, y + 5 + lIdx * 4.2);
+      });
+      y += bannerH + 4;
 
       const postTitle = p.title?.trim() || `Publicação de ${p.authorName}`;
       const titleLines = doc.splitTextToSize(postTitle, 180);
@@ -1464,10 +1650,14 @@ export async function generateMemberLineagePDF(
       y = writeWrappedParagraphLines(doc, titleLines, 14, y, 4.8);
       y += 1;
 
+      const formattedPostBody = formatChronologicalSlicesText(
+        p.content?.trim() || 'Sem descrição.',
+        dateLabel !== 'Sem data' ? dateLabel : undefined
+      );
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(9);
       doc.setTextColor(...TEXT_DARK);
-      const contentLines = doc.splitTextToSize(p.content?.trim() || 'Sem descrição.', 178);
+      const contentLines = doc.splitTextToSize(formattedPostBody, 178);
       y = writeWrappedParagraphLines(doc, contentLines, 14, y, 4.4);
       y += 2;
 
@@ -1508,7 +1698,7 @@ export async function generateMemberLineagePDF(
     }
   }
 
-  // Approved Official Photographs with Captions for this Member
+  // Approved Official Photographs (plus member's private-mention photographs) ordered Oldest -> Newest
   const approvedPhotos: ApprovedPhotoGalleryItem[] = [];
   if (curatedDraft?.photos) {
     curatedDraft.photos.forEach((ph) => {
@@ -1533,25 +1723,28 @@ export async function generateMemberLineagePDF(
       }
     }
     for (const p of effectivePosts) {
-      if (p.approvedForOfficialDoc) {
+      if (p.approvedForOfficialDoc || p.visibility === 'private_mentions') {
         const urls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
         urls.forEach((url, idx) => {
           approvedPhotos.push({
             url,
             caption:
-              p.photoCaptions?.[idx] || p.title || p.content.slice(0, 72) || `Publicação de ${p.authorName}`,
+              p.photoCaptions?.[idx]?.trim() ||
+              p.title?.trim() ||
+              formatChronologicalSlicesText(p.content) ||
+              `Publicação de ${p.authorName}`,
             sourceLabel: p.title ? `${p.title} (${p.authorName})` : `Publicação de ${p.authorName}`,
             date: getPostSortDate(p),
           });
         });
       }
     }
-    for (const ev of matchedEvents) {
-      if (ev.approvedForOfficialDoc !== false && ev.imageUrls?.length) {
+    for (const ev of orderedMatchedEvents) {
+      if ((ev.approvedForOfficialDoc !== false || ev.visibility === 'private_mentions') && ev.imageUrls?.length) {
         ev.imageUrls.forEach((url, idx) => {
           approvedPhotos.push({
             url,
-            caption: ev.photoCaptions?.[idx] || ev.title,
+            caption: ev.photoCaptions?.[idx]?.trim() || ev.title,
             sourceLabel: ev.title,
             date: ev.date,
           });
@@ -1559,7 +1752,7 @@ export async function generateMemberLineagePDF(
       }
     }
     for (const d of personalDocs) {
-      if (d.fileType === 'image' && d.approvedForOfficialDoc) {
+      if (d.fileType === 'image' && (d.approvedForOfficialDoc !== false || d.scope === 'self')) {
         approvedPhotos.push({
           url: d.fileUrl,
           caption: d.summary || d.title,
@@ -1577,7 +1770,7 @@ export async function generateMemberLineagePDF(
   if (orderedApprovedPhotos.length > 0) {
     await renderOfficialPhotoGallerySection(
       doc,
-      'Fotografias Aprovadas para o Documento Oficial & Descrições (Mais Antigo -> Mais Novo)',
+      'Fotografias Oficiais & Registos Visuais do Membro (Mais Antigo -> Mais Novo)',
       orderedApprovedPhotos,
       y
     );
@@ -1826,16 +2019,22 @@ async function renderPhotoGridPairs(
   const colWidth = 87;
   const colGap = 8;
   const maxImgH = 48;
-  const cardHeight = maxImgH + 15;
 
   for (let i = 0; i < items.length; i += 2) {
+    const rowPair = items.slice(i, i + 2);
+    doc.setFontSize(7.2);
+    const wrappedPerCol = rowPair.map(
+      ({ caption }) => doc.splitTextToSize(caption, colWidth - 6) as string[]
+    );
+    const maxCapLines = Math.max(1, ...wrappedPerCol.map((lines) => lines.length));
+    const cardHeight = maxImgH + 6 + maxCapLines * 3.8 + 2.5;
+
     if (y + cardHeight > pageHeight - 20) {
       doc.addPage();
       y = 20;
     }
 
-    const rowPair = items.slice(i, i + 2);
-    rowPair.forEach(({ photo, caption }, colIdx) => {
+    rowPair.forEach(({ photo }, colIdx) => {
       const x = 14 + colIdx * (colWidth + colGap);
       const ratio = photo.width / Math.max(1, photo.height);
       let drawW = colWidth - 4;
@@ -1852,16 +2051,15 @@ async function renderPhotoGridPairs(
       doc.roundedRect(x, y, colWidth, cardHeight, 2, 2, 'FD');
       doc.addImage(photo.dataUrl, 'JPEG', offsetX, offsetY, drawW, drawH, undefined, 'SLOW');
 
-      const capLines = doc.splitTextToSize(caption, colWidth - 6).slice(0, 2);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(7.2);
-      doc.setTextColor(...DEEP_NAVY);
-      doc.text(capLines[0] || '', x + colWidth / 2, y + maxImgH + 5.2, { align: 'center' });
-      if (capLines[1]) {
-        doc.setFont('helvetica', 'normal');
-        doc.setTextColor(...TEXT_MUTED);
-        doc.text(capLines[1], x + colWidth / 2, y + maxImgH + 9.2, { align: 'center' });
-      }
+      const capLines = wrappedPerCol[colIdx] || [];
+      capLines.forEach((line, lineIdx) => {
+        doc.setFont('helvetica', lineIdx === 0 ? 'bold' : 'normal');
+        doc.setFontSize(7.2);
+        doc.setTextColor(...(lineIdx === 0 ? DEEP_NAVY : TEXT_MUTED));
+        doc.text(line, x + colWidth / 2, y + maxImgH + 5.2 + lineIdx * 3.8, {
+          align: 'center',
+        });
+      });
     });
 
     y += cardHeight + 5;
@@ -1919,7 +2117,11 @@ async function buildUnifiedHistoricalOfficialPDF(
     : null;
 
   const sortedEvents = [...events]
-    .filter((ev) => !curatedEntriesMap || curatedEntriesMap.has(`event:${ev.id}`))
+    .filter(
+      (ev) =>
+        isEventEligibleForFamilyDossier(ev) &&
+        (!curatedEntriesMap || curatedEntriesMap.has(`event:${ev.id}`))
+    )
     .map((ev) => {
       const ed = curatedEntriesMap?.get(`event:${ev.id}`);
       if (!ed) return ev;
@@ -1978,7 +2180,7 @@ async function buildUnifiedHistoricalOfficialPDF(
   const approvedPosts = [...(options.posts || [])]
     .filter(
       (p) =>
-        p.approvedForOfficialDoc &&
+        isPostEligibleForFamilyDossier(p) &&
         (!curatedEntriesMap || curatedEntriesMap.has(`post:${p.id}`))
     )
     .map((p) => {
@@ -2074,18 +2276,22 @@ async function buildUnifiedHistoricalOfficialPDF(
         ? 'Planeado'
         : 'Realizado';
 
-      y = ensurePageSpace(doc, y, 36);
-
-      // Event Banner Header Bar
+      // Event Banner Header Bar (multi-line safe, no truncation)
       const bannerColor: [number, number, number] = ev.isHistorical ? DEEP_NAVY : ROYAL_BLUE;
-      doc.setFillColor(...bannerColor);
-      doc.roundedRect(14, y, 182, 8.2, 1.5, 1.5, 'F');
+      const metaBanner = `Evento #${idx + 1} · ${ev.date} · ${evStatusLabel} · ${ev.eventType} · ${ev.location}`;
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(8.2);
+      const metaBannerLines = doc.splitTextToSize(metaBanner, 174) as string[];
+      const metaBannerH = Math.max(8.2, metaBannerLines.length * 4.3 + 3.6);
+
+      y = ensurePageSpace(doc, y, metaBannerH + 26);
+      doc.setFillColor(...bannerColor);
+      doc.roundedRect(14, y, 182, metaBannerH, 1.5, 1.5, 'F');
       doc.setTextColor(255, 255, 255);
-      const metaBanner = `Evento #${idx + 1}  ·  ${ev.date}  ·  ${evStatusLabel} · ${ev.eventType}  ·  ${ev.location}`;
-      doc.text(metaBanner.slice(0, 108), 17, y + 5.5);
-      y += 12.5;
+      metaBannerLines.forEach((line, lIdx) => {
+        doc.text(line, 17, y + 5.2 + lIdx * 4.3);
+      });
+      y += metaBannerH + 4.3;
 
       // Event Title
       const titleLines = doc.splitTextToSize(ev.title, 180);
@@ -2095,14 +2301,14 @@ async function buildUnifiedHistoricalOfficialPDF(
       y = writeWrappedParagraphLines(doc, titleLines, 14, y, 5);
       y += 1;
 
-      // Full Event Description
+      // Full Event Description (formatted chronologically via @data slices, zero abbreviation)
+      const formattedEventSummary =
+        formatChronologicalSlicesText(ev.summary?.trim(), ev.date) ||
+        'Sem descrição adicional registada.';
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(9.2);
       doc.setTextColor(...TEXT_DARK);
-      const summaryLines = doc.splitTextToSize(
-        ev.summary?.trim() || 'Sem descrição adicional registada.',
-        178
-      );
+      const summaryLines = doc.splitTextToSize(formattedEventSummary, 178);
       y = writeWrappedParagraphLines(doc, summaryLines, 14, y, 4.5);
       y += 2.5;
 
@@ -2189,13 +2395,6 @@ async function buildUnifiedHistoricalOfficialPDF(
 
     for (let sIdx = 0; sIdx < sortedStories.length; sIdx++) {
       const s = sortedStories[sIdx];
-      y = ensurePageSpace(doc, y, 30);
-
-      doc.setFillColor(88, 28, 135);
-      doc.roundedRect(14, y, 182, 8, 1.5, 1.5, 'F');
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.2);
-      doc.setTextColor(255, 255, 255);
       const storyMeta = [
         `História #${sIdx + 1}`,
         s.eraOrDate,
@@ -2205,8 +2404,19 @@ async function buildUnifiedHistoricalOfficialPDF(
       ]
         .filter(Boolean)
         .join(' · ');
-      doc.text(storyMeta.slice(0, 108), 17, y + 5.3);
-      y += 12;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.2);
+      const storyMetaLines = doc.splitTextToSize(storyMeta, 174) as string[];
+      const storyBannerH = Math.max(8, storyMetaLines.length * 4.3 + 3.5);
+
+      y = ensurePageSpace(doc, y, storyBannerH + 22);
+      doc.setFillColor(88, 28, 135);
+      doc.roundedRect(14, y, 182, storyBannerH, 1.5, 1.5, 'F');
+      doc.setTextColor(255, 255, 255);
+      storyMetaLines.forEach((line, lIdx) => {
+        doc.text(line, 17, y + 5.2 + lIdx * 4.3);
+      });
+      y += storyBannerH + 4;
 
       const sTitleLines = doc.splitTextToSize(s.title, 180);
       doc.setFont('helvetica', 'bold');
@@ -2225,10 +2435,11 @@ async function buildUnifiedHistoricalOfficialPDF(
         y = writeWrappedParagraphLines(doc, relLines, 14, y, 4.1);
       }
 
+      const formattedStoryBody = formatChronologicalSlicesText(s.body || '', s.eraOrDate);
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(9.2);
       doc.setTextColor(...TEXT_DARK);
-      const bodyLines = doc.splitTextToSize(s.body || '', 178);
+      const bodyLines = doc.splitTextToSize(formattedStoryBody, 178);
       y = writeWrappedParagraphLines(doc, bodyLines, 14, y + 1, 4.5);
       y += 3;
 
@@ -2336,17 +2547,21 @@ async function buildUnifiedHistoricalOfficialPDF(
       const sortDate = getPostSortDate(p);
       const dateLabel = edEntry?.date || (sortDate !== '9999-99-99' ? sortDate : 'Sem data');
 
-      y = ensurePageSpace(doc, y, 36);
-
-      // Post Banner Header Bar
-      doc.setFillColor(15, 58, 128);
-      doc.roundedRect(14, y, 182, 8.2, 1.5, 1.5, 'F');
+      // Post Banner Header Bar (multi-line safe, no truncation)
+      const metaBanner = `Publicação #${idx + 1} · ${dateLabel} · ${p.authorName}${p.authorLocation ? ` · ${p.authorLocation}` : ''}`;
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(8.2);
+      const postBannerLines = doc.splitTextToSize(metaBanner, 174) as string[];
+      const postBannerH = Math.max(8.2, postBannerLines.length * 4.3 + 3.6);
+
+      y = ensurePageSpace(doc, y, postBannerH + 26);
+      doc.setFillColor(15, 58, 128);
+      doc.roundedRect(14, y, 182, postBannerH, 1.5, 1.5, 'F');
       doc.setTextColor(255, 255, 255);
-      const metaBanner = `Publicação #${idx + 1}  ·  ${dateLabel}  ·  ${p.authorName}${p.authorLocation ? `  ·  ${p.authorLocation}` : ''}`;
-      doc.text(metaBanner.slice(0, 108), 17, y + 5.5);
-      y += 12.5;
+      postBannerLines.forEach((line, lIdx) => {
+        doc.text(line, 17, y + 5.2 + lIdx * 4.3);
+      });
+      y += postBannerH + 4.3;
 
       // Post Title
       const postTitle = p.title?.trim() || `Publicação de ${p.authorName}`;
@@ -2357,14 +2572,16 @@ async function buildUnifiedHistoricalOfficialPDF(
       y = writeWrappedParagraphLines(doc, titleLines, 14, y, 5);
       y += 1;
 
-      // Full Post Description
+      // Full Post Description (formatted chronologically via @data slices, zero abbreviation)
+      const formattedPostBody =
+        formatChronologicalSlicesText(
+          p.content?.trim(),
+          dateLabel !== 'Sem data' ? dateLabel : undefined
+        ) || 'Sem descrição adicional registada.';
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(9.2);
       doc.setTextColor(...TEXT_DARK);
-      const contentLines = doc.splitTextToSize(
-        p.content?.trim() || 'Sem descrição adicional registada.',
-        178
-      );
+      const contentLines = doc.splitTextToSize(formattedPostBody, 178);
       y = writeWrappedParagraphLines(doc, contentLines, 14, y, 4.5);
       y += 2.5;
 
@@ -2465,7 +2682,11 @@ async function buildUnifiedHistoricalOfficialPDF(
       urls.forEach((url, idx) => {
         officialGallery.push({
           url,
-          caption: p.photoCaptions?.[idx] || p.title || p.content.slice(0, 72) || p.authorName,
+          caption:
+            p.photoCaptions?.[idx]?.trim() ||
+            p.title?.trim() ||
+            formatChronologicalSlicesText(p.content) ||
+            p.authorName,
           sourceLabel: p.title ? `${p.title} (${p.authorName})` : `Publicação de ${p.authorName}`,
           date: getPostSortDate(p),
         });
@@ -2593,9 +2814,20 @@ export async function generateSingleStoryPDF(
     'story'
   );
 
+  const relatedNamesText =
+    story.relatedMemberNames && story.relatedMemberNames.length > 0
+      ? `Membros citados: ${story.relatedMemberNames.join(', ')}`
+      : '';
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.2);
+  const relatedNamesLines = relatedNamesText
+    ? (doc.splitTextToSize(relatedNamesText, 174) as string[])
+    : [];
+  const storyMetaBoxH = 20 + relatedNamesLines.length * 4.5;
+
   doc.setFillColor(250, 245, 255);
   doc.setDrawColor(216, 180, 254);
-  doc.roundedRect(14, y, 182, 24, 2.5, 2.5, 'FD');
+  doc.roundedRect(14, y, 182, storyMetaBoxH, 2.5, 2.5, 'FD');
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(9.2);
@@ -2608,19 +2840,20 @@ export async function generateSingleStoryPDF(
     18,
     y + 14
   );
-  if (story.relatedMemberNames && story.relatedMemberNames.length > 0) {
-    doc.text(`Membros citados: ${story.relatedMemberNames.join(', ')}`.slice(0, 105), 18, y + 20);
-  }
-  y += 30;
+  relatedNamesLines.forEach((line, lIdx) => {
+    doc.text(line, 18, y + 20 + lIdx * 4.5);
+  });
+  y += storyMetaBoxH + 6;
 
-  // Story full narrative paragraphs
+  // Story full chronological narrative paragraphs
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
   doc.setTextColor(...DEEP_NAVY);
-  doc.text('Narrativa & Testemunho', 14, y);
+  doc.text('Narrativa & Testemunho Cronológico', 14, y);
   y += 5;
 
-  const lines = doc.splitTextToSize(effectiveBody, 180);
+  const formattedEffectiveBody = formatChronologicalSlicesText(effectiveBody, story.eraOrDate);
+  const lines = doc.splitTextToSize(formattedEffectiveBody, 180);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9.8);
   doc.setTextColor(...TEXT_DARK);
@@ -2736,15 +2969,15 @@ async function fetchImageAsJpegDataUrl(
         const sy = Math.max(0, ((img.naturalHeight || img.height) - minSide) / 2);
         ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, squareSize, squareSize);
         return {
-          dataUrl: canvas.toDataURL('image/jpeg', 0.92),
+          dataUrl: canvas.toDataURL('image/jpeg', 0.94),
           width: squareSize,
           height: squareSize,
         };
       }
 
-      const maxDim = 1400;
-      const origW = img.naturalWidth || img.width || 1000;
-      const origH = img.naturalHeight || img.height || 750;
+      const maxDim = 1800;
+      const origW = img.naturalWidth || img.width || 1200;
+      const origH = img.naturalHeight || img.height || 900;
       const scale = Math.min(1, maxDim / Math.max(origW, origH));
       const targetW = Math.max(1, Math.round(origW * scale));
       const targetH = Math.max(1, Math.round(origH * scale));
@@ -2754,7 +2987,7 @@ async function fetchImageAsJpegDataUrl(
       ctx.fillRect(0, 0, targetW, targetH);
       ctx.drawImage(img, 0, 0, targetW, targetH);
       return {
-        dataUrl: canvas.toDataURL('image/jpeg', 0.92),
+        dataUrl: canvas.toDataURL('image/jpeg', 0.94),
         width: targetW,
         height: targetH,
       };
@@ -2841,7 +3074,9 @@ export async function generateEventReportPDF(
         text: c.text,
       }));
 
-  const summaryLines = doc.splitTextToSize(event.summary || 'Sem descrição adicional.', 170);
+  const formattedEventSummary =
+    formatChronologicalSlicesText(event.summary, event.date) || 'Sem descrição adicional.';
+  const summaryLines = doc.splitTextToSize(formattedEventSummary, 170);
   const infoBoxHeight = Math.max(36, 26 + summaryLines.length * 4.4);
 
   doc.setFillColor(...LIGHT_SLATE);
@@ -3031,65 +3266,168 @@ export async function generateEventReportPDF(
     .filter((entry): entry is { photo: LoadedPdfImage; caption: string } => entry !== null);
 
   if (validPhotos.length > 0) {
-    const pageHeight = doc.internal.pageSize.getHeight();
-    if (y > pageHeight - 75) {
-      doc.addPage();
-      y = 20;
-    }
-
+    y = ensurePageSpace(doc, y, 72);
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(11);
     doc.setTextColor(...DEEP_NAVY);
     doc.text(`Fotografias do Evento (${validPhotos.length})`, 14, y);
     y += 6;
 
-    const colWidth = 87;
-    const colGap = 8;
-    const maxBoxH = 56;
-
-    for (let i = 0; i < validPhotos.length; i += 2) {
-      if (y + maxBoxH + 14 > pageHeight - 20) {
-        doc.addPage();
-        y = 20;
-      }
-
-      const rowPair = validPhotos.slice(i, i + 2);
-      rowPair.forEach(({ photo, caption }, colIdx) => {
-        const x = 14 + colIdx * (colWidth + colGap);
-        const ratio = photo.width / photo.height;
-        let drawW = colWidth - 4;
-        let drawH = drawW / ratio;
-        if (drawH > maxBoxH - 2) {
-          drawH = maxBoxH - 2;
-          drawW = drawH * ratio;
-        }
-        const offsetX = x + (colWidth - drawW) / 2;
-        const offsetY = y + 1 + (maxBoxH - drawH) / 2;
-
-        doc.setFillColor(248, 250, 252);
-        doc.setDrawColor(203, 213, 225);
-        doc.roundedRect(x, y, colWidth, maxBoxH + 10, 2, 2, 'FD');
-        doc.addImage(photo.dataUrl, 'JPEG', offsetX, offsetY, drawW, drawH, undefined, 'SLOW');
-
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(7.4);
-        doc.setTextColor(...TEXT_MUTED);
-        const capLines = doc.splitTextToSize(caption, colWidth - 6).slice(0, 2);
-        doc.text(capLines[0] || '', x + colWidth / 2, y + maxBoxH + 4.5, {
-          align: 'center',
-        });
-        if (capLines[1]) {
-          doc.text(capLines[1], x + colWidth / 2, y + maxBoxH + 8.2, {
-            align: 'center',
-          });
-        }
-      });
-
-      y += maxBoxH + 14;
-    }
+    y = await renderPhotoGridPairs(doc, validPhotos, y);
   }
 
   addFooters(doc, settings);
   const safeSlug = event.title.replace(/[^a-zA-Z0-9]+/g, '_').slice(0, 40) || 'Evento';
   doc.save(`Relatorio_Evento_${safeSlug}_${event.date}.pdf`);
+}
+
+export async function generateTraditionalRemediesPDF(
+  remediesInput: TraditionalRemedy[],
+  settings: FamilySettings,
+  curatedDraft?: PdfCuratedDraft
+) {
+  const curatedEntriesMap = curatedDraft?.entries
+    ? new Map(curatedDraft.entries.map((e) => [e.id, e]))
+    : null;
+
+  const remedies = [...remediesInput]
+    .filter((r) => !curatedEntriesMap || curatedEntriesMap.has(`remedy:${r.id}`))
+    .map((r) => {
+      const ed = curatedEntriesMap?.get(`remedy:${r.id}`);
+      if (!ed) return r;
+      return {
+        ...r,
+        title: ed.title || r.title,
+        diseaseName: ed.date || r.diseaseName,
+        originOrSource: ed.subtitle || r.originOrSource,
+        photoUrl: ed.photos[0]?.url,
+        _curatedFullBody: ed.body,
+      };
+    })
+    .sort((a, b) => {
+      const byDisease = (a.diseaseName || '').localeCompare(b.diseaseName || '', 'pt');
+      if (byDisease !== 0) return byDisease;
+      return (a.title || '').localeCompare(b.title || '', 'pt');
+    });
+
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  let y = await addDocumentHeader(
+    doc,
+    curatedDraft?.documentTitle || 'Caderno Oficial de Receitas & Medicina Tradicional',
+    curatedDraft?.documentSubtitle ||
+      `Saberes Ancestrais da Família ${settings.familyName} — Aldeia ${settings.village}`,
+    settings,
+    'remedies'
+  );
+
+  const distinctDiseases = new Set(remedies.map((r) => r.diseaseName.trim()).filter(Boolean));
+  const distinctAuthors = new Set(remedies.map((r) => r.authorName.trim()).filter(Boolean));
+
+  const summaryCards = [
+    { label: 'Total de Receitas', val: String(remedies.length) },
+    { label: 'Doenças / Condições', val: String(distinctDiseases.size) },
+    { label: 'Sabedores / Autores', val: String(distinctAuthors.size) },
+  ];
+  const cardW = 58.5;
+  summaryCards.forEach((c, idx) => {
+    const cx = 14 + idx * (cardW + 3.2);
+    doc.setFillColor(236, 253, 245);
+    doc.setDrawColor(16, 185, 129);
+    doc.roundedRect(cx, y, cardW, 15, 2, 2, 'FD');
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.6);
+    doc.setTextColor(...TEXT_MUTED);
+    doc.text(c.label, cx + 3.5, y + 5.5);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    doc.setTextColor(6, 78, 59);
+    doc.text(c.val, cx + 3.5, y + 12);
+  });
+  y += 22;
+
+  if (remedies.length === 0) {
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(9.5);
+    doc.setTextColor(...TEXT_MUTED);
+    doc.text('Nenhuma receita tradicional selecionada para este documento.', 14, y);
+  } else {
+    for (let idx = 0; idx < remedies.length; idx++) {
+      const rem = remedies[idx] as TraditionalRemedy & { _curatedFullBody?: string };
+      const bannerText = `Receita #${idx + 1} · Doença / Condição: ${rem.diseaseName} · Autor: ${rem.authorName}${rem.originOrSource ? ` · Origem: ${rem.originOrSource}` : ''}`;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.2);
+      const bannerLines = doc.splitTextToSize(bannerText, 174) as string[];
+      const bannerH = Math.max(8, bannerLines.length * 4.2 + 3.6);
+
+      y = ensurePageSpace(doc, y, bannerH + 24);
+      doc.setFillColor(6, 78, 59);
+      doc.roundedRect(14, y, 182, bannerH, 1.5, 1.5, 'F');
+      doc.setTextColor(255, 255, 255);
+      bannerLines.forEach((line, lIdx) => {
+        doc.text(line, 17, y + 5.2 + lIdx * 4.2);
+      });
+      y += bannerH + 4.5;
+
+      const titleLines = doc.splitTextToSize(rem.title, 180) as string[];
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(11.2);
+      doc.setTextColor(...TEXT_DARK);
+      y = writeWrappedParagraphLines(doc, titleLines, 14, y, 5);
+      y += 1.5;
+
+      if (rem._curatedFullBody !== undefined) {
+        const bodyLines = doc.splitTextToSize(rem._curatedFullBody, 178) as string[];
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9.2);
+        doc.setTextColor(...TEXT_DARK);
+        y = writeWrappedParagraphLines(doc, bodyLines, 14, y, 4.5);
+        y += 2;
+      } else {
+        const blocks: Array<{ heading: string; value?: string }> = [
+          { heading: 'Ingredientes, Plantas & Ervas:', value: rem.ingredients },
+          { heading: 'Modo de Preparação:', value: rem.preparation },
+          { heading: 'Dosagem & Administração:', value: rem.dosage },
+          { heading: 'Notas & Cuidados:', value: rem.notes },
+        ];
+        for (const blk of blocks) {
+          if (!blk.value?.trim()) continue;
+          y = ensurePageSpace(doc, y, 14);
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(8.8);
+          doc.setTextColor(6, 78, 59);
+          doc.text(blk.heading, 14, y);
+          y += 4.5;
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(9);
+          doc.setTextColor(...TEXT_DARK);
+          const lines = doc.splitTextToSize(blk.value.trim(), 176) as string[];
+          y = writeWrappedParagraphLines(doc, lines, 16, y, 4.4);
+          y += 1.5;
+        }
+      }
+
+      if (rem.photoUrl) {
+        const loadedPhoto = await fetchImageAsJpegDataUrl(rem.photoUrl).catch(() => null);
+        if (loadedPhoto) {
+          y = await renderPhotoGridPairs(
+            doc,
+            [
+              {
+                photo: loadedPhoto,
+                caption: `${rem.title} — ${rem.diseaseName}`,
+              },
+            ],
+            y
+          );
+        }
+      }
+
+      doc.setDrawColor(209, 250, 229);
+      doc.line(14, y, 196, y);
+      y += 6;
+    }
+  }
+
+  addFooters(doc, settings);
+  doc.save(`Receitas_Tradicionais_Ne_Nkanga_${new Date().toISOString().slice(0, 10)}.pdf`);
 }

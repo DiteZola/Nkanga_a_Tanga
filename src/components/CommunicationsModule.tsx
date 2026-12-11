@@ -30,6 +30,7 @@ export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
   const [priority, setPriority] = useState<'normal' | 'important'>('normal');
   const [location, setLocation] = useState('');
   const [sending, setSending] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const isSecretaryOrAdmin =
     userRole === 'super_admin' || userRole === 'elder' || userRole === 'secretary';
@@ -41,19 +42,27 @@ export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim() || !body.trim()) return;
+    setFormError(null);
+    const cleanTitle = sanitizeField(title, 160);
+    const cleanBody = sanitizeField(body, 1500);
+    if (cleanTitle.length < 2 || cleanBody.length < 2) {
+      setFormError('Indique um assunto e mensagem com pelo menos 2 caracteres.');
+      return;
+    }
+    const rawAuthor = sanitizeField(authorName, 120);
+    const safeAuthor = rawAuthor.length >= 2 ? rawAuthor : 'Membro Familiar';
     setSending(true);
     try {
       const safeChannel =
         channel === 'Comunicado Oficial' && !isSecretaryOrAdmin ? 'Geral' : channel;
       await addDoc(collection(db, 'communications'), {
         familyId: FAMILY_ID,
-        title: sanitizeField(title, 160),
-        body: sanitizeField(body, 1500),
+        title: cleanTitle,
+        body: cleanBody,
         channel: safeChannel,
         priority,
         authorUid: currentUid,
-        authorName: sanitizeField(authorName, 120),
+        authorName: safeAuthor,
         ...(location.trim() ? { authorLocation: sanitizeField(location, 100) } : {}),
         createdAt: serverTimestamp(),
       });
@@ -61,6 +70,11 @@ export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
       setBody('');
       setPriority('normal');
     } catch (error) {
+      setFormError(
+        error instanceof Error && !error.message.includes('Firestore')
+          ? error.message
+          : 'Não foi possível enviar o comunicado neste momento.'
+      );
       handleFirestoreError(error, OperationType.CREATE, 'communications');
     } finally {
       setSending(false);
@@ -96,6 +110,13 @@ export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
             <MessageSquare className="w-5 h-5" />
             <h2 className="text-base font-bold">Nova Mensagem ou Comunicado</h2>
           </div>
+
+          {formError && (
+            <div className="p-2.5 rounded-lg border border-red-200 bg-red-50 text-xs text-red-700 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{formError}</span>
+            </div>
+          )}
 
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1">

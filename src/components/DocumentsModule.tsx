@@ -235,25 +235,29 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
 
   const handleCreateDocument = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canManageDocs || !title.trim() || !summary.trim()) return;
+    const cleanTitle = sanitizeField(title, 160);
+    const cleanSummary = sanitizeField(summary, 1500);
+    const rawAuthor = sanitizeField(currentUser.displayName || 'Membro Familiar', 120);
+    const safeAuthor = rawAuthor.length >= 2 ? rawAuthor : 'Membro Familiar';
+    if (!canManageDocs || cleanTitle.length < 3 || cleanSummary.length < 5) return;
     setSaving(true);
     try {
       const docRef = await addDoc(collection(db, 'documents'), {
         familyId: FAMILY_ID,
-        title: sanitizeField(title, 160),
+        title: cleanTitle,
         category,
         ...(referenceCode.trim() ? { referenceCode: sanitizeField(referenceCode, 40) } : {}),
-        issueDate,
-        summary: sanitizeField(summary, 1500),
+        issueDate: issueDate.trim().slice(0, 20) || new Date().toISOString().slice(0, 10),
+        summary: cleanSummary,
         approvedByElders: isElderOrAdmin,
-        authorName: sanitizeField(currentUser.displayName, 120),
+        authorName: safeAuthor,
         createdBy: currentUser.uid,
         createdAt: serverTimestamp(),
       });
       void recordAuditLog(
-        { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+        { uid: currentUser.uid, displayName: safeAuthor, role: currentUser.role },
         'CRIAR_DOCUMENTO_OFICIAL',
-        `Ata/Documento registado: "${sanitizeField(title, 120)}" (${category})`,
+        `Ata/Documento registado: "${cleanTitle.slice(0, 120)}" (${category})`,
         docRef.id
       );
       setShowForm(false);

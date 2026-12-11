@@ -5,10 +5,12 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   query,
   serverTimestamp,
+  setDoc,
   updateDoc,
   where,
   writeBatch,
@@ -54,7 +56,7 @@ import {
   normalizeText,
   sanitizeField,
 } from '../lib/antiDuplication';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { auth, BOOTSTRAPPED_ADMIN_EMAIL, db, FirestoreErrorInfo, handleFirestoreError, OperationType } from '../lib/firebase';
 import { MentionTextarea } from './MentionTextarea';
 import {
   getInverseKinshipLabel,
@@ -73,7 +75,13 @@ import { SmartSuggestInput, SmartSuggestOption } from './SmartSuggestInput';
 import { LocationCascadeSelect } from './LocationCascadeSelect';
 import { openOrDownloadFamilyMedia } from '../lib/mediaResolver';
 import { cloneFileToMemory, uploadFamilyImage } from '../lib/mediaUpload';
-import { fastCommit } from '../lib/offlineSyncQueue';
+import {
+  buildPrivacyViewer,
+  isEventVisibleToViewer,
+  isPostVisibleToViewer,
+} from '../lib/privacyFilter';
+import { ChronologicalMarkerBar, ChronologicalTextView } from './ChronologicalTextView';
+import { applyOptimisticCollectionCache, enqueueOfflineReplay, fastCommit } from '../lib/offlineSyncQueue';
 import { recordAuditLog } from '../lib/auditLogger';
 import { isValidUsername, normalizeUsernameInput } from '../lib/usernameIndex';
 import {
@@ -663,6 +671,15 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     return getKinshipRelationsForMember(identifiedMember.id, members, 4);
   }, [identifiedMember, members]);
 
+  const privacyViewer = useMemo(
+    () =>
+      buildPrivacyViewer(
+        currentUser || { uid: currentUid, role: userRole },
+        members
+      ),
+    [currentUser, currentUid, userRole, members]
+  );
+
   const matchedPostsForMember = useMemo(() => {
     if (!identifiedMember) return [];
     const normName = normalizeText(identifiedMember.fullName);
@@ -672,6 +689,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     const targetUid = identifiedMember.linkedUid || linkedDir?.uid;
 
     return posts.filter((p) => {
+      if (!isPostVisibleToViewer(p, privacyViewer)) return false;
       if (targetUid && p.authorUid === targetUid) return true;
       if (p.mentionedMemberIds?.includes(identifiedMember.id)) return true;
       if (p.relatedMemberIds?.includes(identifiedMember.id)) return true;
@@ -683,7 +701,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         normalizeText(p.title || '').includes(normName)
       );
     });
-  }, [identifiedMember, posts, directory]);
+  }, [identifiedMember, posts, directory, privacyViewer]);
 
   const matchedHistoricalEventsForMember = useMemo(() => {
     if (!identifiedMember) return [];
@@ -691,14 +709,20 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     const attendedEventIds = new Set(matchedEventAttendances.map((item) => item.event.id));
     return events
       .filter((ev) => {
+        if (!isEventVisibleToViewer(ev, privacyViewer)) return false;
         if (attendedEventIds.has(ev.id)) return true;
+        if (ev.mentionedMemberIds?.includes(identifiedMember.id)) return true;
+        if (ev.relatedMemberIds?.includes(identifiedMember.id)) return true;
+        if (identifiedMember.linkedUid && ev.mentionedUids?.includes(identifiedMember.linkedUid)) {
+          return true;
+        }
         return (
           normalizeText(ev.title).includes(normName) ||
           normalizeText(ev.summary).includes(normName)
         );
       })
       .sort((a, b) => a.date.localeCompare(b.date));
-  }, [identifiedMember, events, matchedEventAttendances]);
+  }, [identifiedMember, events, matchedEventAttendances, privacyViewer]);
 
   const docsForIdentifiedMember = useMemo(() => {
     if (!identifiedMember) return [];
@@ -742,10 +766,13 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     async function scanIdentifications() {
       setLoadingMentionsAndEvents(true);
       try {
-        // Scan comments on recent posts
+        // Scan comments on visible recent posts
         const commentHits: { post: SocialPost; comment: PostComment }[] = [];
         await Promise.all(
-          posts.slice(0, 35).map(async (post) => {
+          posts
+            .filter((p) => isPostVisibleToViewer(p, privacyViewer))
+            .slice(0, 40)
+            .map(async (post) => {
             try {
               const snap = await getDocs(
                 query(
@@ -772,10 +799,13 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
           })
         );
 
-        // Scan event attendances across events
+        // Scan event attendances across visible events
         const eventHits: { event: FamilyEvent; attendance: EventAttendance }[] = [];
         await Promise.all(
-          events.slice(0, 50).map(async (ev) => {
+          events
+            .filter((ev) => isEventVisibleToViewer(ev, privacyViewer))
+            .slice(0, 60)
+            .map(async (ev) => {
             try {
               const snap = await getDocs(
                 query(
@@ -859,6 +889,11 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
 
     setSavingKinship(true);
     try {
+      const effectiveActorUid = auth.currentUser?.uid || currentUid;
+      const safeLabel = (val: string | undefined, fallback: string) => {
+        const s = sanitizeField(val || '', FIELD_LIMITS.fullName);
+        return s.length >= 2 ? s : fallback;
+      };
       const reverseLabel = sanitizeField(
         getInverseKinshipLabel(cleanLabel),
         FIELD_LIMITS.relationLabel
@@ -867,14 +902,14 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       const docRef = await addDoc(collection(db, 'kinshipAssertions'), {
         familyId: FAMILY_ID,
         fromMemberId: sourceMember.id,
-        fromMemberName: sanitizeField(sourceMember.fullName, FIELD_LIMITS.fullName),
+        fromMemberName: safeLabel(sourceMember.fullName, 'Membro Familiar'),
         toMemberId: target.id,
-        toMemberName: sanitizeField(target.fullName, FIELD_LIMITS.fullName),
+        toMemberName: safeLabel(target.fullName, 'Membro Familiar'),
         relationLabel: cleanLabel,
         ...(reverseLabel ? { reverseRelationLabel: reverseLabel } : {}),
         ...(cleanNotes ? { notes: cleanNotes } : {}),
-        createdByUid: currentUid,
-        createdByName: sanitizeField(currentUser?.displayName || 'Membro Familiar', 120) || 'Membro Familiar',
+        createdByUid: effectiveActorUid,
+        createdByName: safeLabel(currentUser?.displayName, 'Membro Familiar').slice(0, 120),
         createdAt: serverTimestamp(),
       });
       void recordAuditLog(
@@ -1005,11 +1040,12 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       ).slice(0, 10);
       const cleanCustom = sanitizeCustomFields(editCustomFields);
 
-      const canFullMemberEdit = canManageAll || selectedMember.createdBy === currentUid;
-      const isOwnLinkedEdit =
-        !canFullMemberEdit && selectedMember.linkedUid === currentUid;
-      const isCollaborativeDeceasedEdit =
-        !canFullMemberEdit && !isOwnLinkedEdit && selectedMember.vitalStatus === 'deceased';
+      const canFullMemberEdit =
+        canManageAll ||
+        selectedMember.createdBy === currentUid ||
+        selectedMember.linkedUid === currentUid ||
+        currentUser?.linkedMemberId === selectedMember.id;
+      const isCollaborativeDeceasedEdit = false;
 
       const editMatchedFather =
         (editFatherId ? membersById.get(editFatherId) : undefined) ||
@@ -1019,7 +1055,6 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         findExactMemberMatchByName(editMotherName, members, 'F', selectedMember.id);
 
       const recalculatedLineage =
-        !isCollaborativeDeceasedEdit &&
         canFullMemberEdit &&
         (editMatchedFather ||
           editMatchedMother ||
@@ -1042,120 +1077,154 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
             }).lineageType
           : selectedMember.lineageType;
 
-      const patch: Record<string, unknown> = isCollaborativeDeceasedEdit
-        ? {
-            vitalStatus: 'deceased',
-            customFields: cleanCustom,
-            ...(editOccupation.trim()
-              ? { occupation: sanitizeField(editOccupation, FIELD_LIMITS.occupation) }
-              : {}),
-            ...(editBiography.trim()
-              ? { biography: sanitizeField(editBiography, FIELD_LIMITS.biography) }
-              : {}),
-            ...(editDeathDate.trim() ? { deathDate: editDeathDate.trim().slice(0, 16) } : {}),
-            ...(editDeathPlace.trim()
-              ? { deathPlace: sanitizeField(editDeathPlace, 120) }
-              : {}),
-            updatedAt: serverTimestamp(),
-          }
-        : {
-            familyName:
-              sanitizeField(editFamilyName, FIELD_LIMITS.familyName) || settings.familyName,
-            residesInAngola: editResidesInAngola,
-            country: cleanCountry,
-            provinceOrCity: cleanCity,
-            ...(cleanMunicipality ? { municipality: cleanMunicipality } : {}),
-            ...(canFullMemberEdit
-              ? {
-                  vitalStatus: editVitalStatus,
-                  platformAccessStatus:
-                    editVitalStatus === 'deceased' ? 'offline_no_phone' : editAccessStatus,
-                  ...(recalculatedLineage ? { lineageType: recalculatedLineage } : {}),
-                  ...(editMatchedFather ? { fatherId: editMatchedFather.id } : {}),
-                  ...(editMatchedMother ? { motherId: editMatchedMother.id } : {}),
-                  ...(editVitalStatus === 'deceased' && editDeathDate.trim()
-                    ? { deathDate: editDeathDate.trim().slice(0, 16) }
-                    : {}),
-                  ...(editVitalStatus === 'deceased' && editDeathPlace.trim()
-                    ? { deathPlace: sanitizeField(editDeathPlace, 120) }
-                    : {}),
-                }
-              : isOwnLinkedEdit
-              ? {
-                  ...(editMatchedFather ? { fatherId: editMatchedFather.id } : {}),
-                  ...(editMatchedMother ? { motherId: editMatchedMother.id } : {}),
-                }
-              : {}),
-            spouseIds: cleanSpouseIds,
-            spouseNames: cleanSpouseNames,
-            ...(cleanSpouseIds[0] ? { spouseId: cleanSpouseIds[0] } : {}),
-            customFields: cleanCustom,
-            updatedAt: serverTimestamp(),
-          };
-      if (!isCollaborativeDeceasedEdit) {
-        if (cleanEditUser) patch.username = cleanEditUser;
-        if (editFatherFamilyName.trim()) {
-          patch.fatherFamilyName = sanitizeField(editFatherFamilyName, FIELD_LIMITS.familyName);
-        }
-        if (editMotherFamilyName.trim()) {
-          patch.motherFamilyName = sanitizeField(editMotherFamilyName, FIELD_LIMITS.familyName);
-        }
-        if (editFatherName.trim()) {
-          patch.fatherName = sanitizeField(editFatherName, FIELD_LIMITS.fullName);
-        }
-        if (editFatherVillage.trim()) {
-          patch.fatherVillage = sanitizeField(editFatherVillage, FIELD_LIMITS.originVillage);
-        }
-        if (editFatherCountry.trim()) {
-          patch.fatherCountry = sanitizeField(editFatherCountry, FIELD_LIMITS.country);
-        }
-        if (editFatherProvince.trim()) {
-          patch.fatherProvince = sanitizeField(editFatherProvince, FIELD_LIMITS.provinceOrCity);
-        }
-        if (editFatherMunicipality.trim()) {
-          patch.fatherMunicipality = sanitizeField(
-            editFatherMunicipality,
-            FIELD_LIMITS.municipality
-          );
-        }
-        if (nextFatherPhotoUrl) patch.fatherPhotoUrl = nextFatherPhotoUrl;
-        if (editMotherName.trim()) {
-          patch.motherName = sanitizeField(editMotherName, FIELD_LIMITS.fullName);
-        }
-        if (editMotherVillage.trim()) {
-          patch.motherVillage = sanitizeField(editMotherVillage, FIELD_LIMITS.originVillage);
-        }
-        if (editMotherCountry.trim()) {
-          patch.motherCountry = sanitizeField(editMotherCountry, FIELD_LIMITS.country);
-        }
-        if (editMotherProvince.trim()) {
-          patch.motherProvince = sanitizeField(editMotherProvince, FIELD_LIMITS.provinceOrCity);
-        }
-        if (editMotherMunicipality.trim()) {
-          patch.motherMunicipality = sanitizeField(
-            editMotherMunicipality,
-            FIELD_LIMITS.municipality
-          );
-        }
-        if (nextMotherPhotoUrl) patch.motherPhotoUrl = nextMotherPhotoUrl;
-        if (editOccupation.trim()) {
-          patch.occupation = sanitizeField(editOccupation, FIELD_LIMITS.occupation);
-        }
-        if (editBiography.trim()) {
-          patch.biography = sanitizeField(editBiography, FIELD_LIMITS.biography);
-        }
-        if (editAutobiography.trim()) {
-          patch.autobiography = sanitizeField(editAutobiography, FIELD_LIMITS.autobiography);
-        }
-        if (nextPhotoUrl) patch.photoUrl = nextPhotoUrl;
+      const patchData: Record<string, unknown> = {
+        familyName: sanitizeField(editFamilyName, FIELD_LIMITS.familyName) || settings.familyName,
+        residesInAngola: editResidesInAngola,
+        country: cleanCountry,
+        provinceOrCity: cleanCity,
+        ...(cleanMunicipality ? { municipality: cleanMunicipality } : {}),
+        ...(canManageAll || selectedMember.createdBy === currentUid
+          ? {
+              vitalStatus: editVitalStatus,
+              platformAccessStatus:
+                editVitalStatus === 'deceased' ? 'offline_no_phone' : editAccessStatus,
+              ...(recalculatedLineage ? { lineageType: recalculatedLineage } : {}),
+            }
+          : {}),
+        ...(editMatchedFather ? { fatherId: editMatchedFather.id } : {}),
+        ...(editMatchedMother ? { motherId: editMatchedMother.id } : {}),
+        ...(editDeathDate.trim() ? { deathDate: editDeathDate.trim().slice(0, 16) } : {}),
+        ...(editDeathPlace.trim() ? { deathPlace: sanitizeField(editDeathPlace, 120) } : {}),
+        spouseIds: cleanSpouseIds,
+        spouseNames: cleanSpouseNames,
+        ...(cleanSpouseIds[0] ? { spouseId: cleanSpouseIds[0] } : {}),
+        customFields: cleanCustom,
+      };
+      if (cleanEditUser && canFullMemberEdit) patchData.username = cleanEditUser;
+      if (editFatherFamilyName.trim()) {
+        patchData.fatherFamilyName = sanitizeField(editFatherFamilyName, FIELD_LIMITS.familyName);
       }
+      if (editMotherFamilyName.trim()) {
+        patchData.motherFamilyName = sanitizeField(editMotherFamilyName, FIELD_LIMITS.familyName);
+      }
+      if (editFatherName.trim()) {
+        patchData.fatherName = sanitizeField(editFatherName, FIELD_LIMITS.fullName);
+      }
+      if (editFatherVillage.trim()) {
+        patchData.fatherVillage = sanitizeField(editFatherVillage, FIELD_LIMITS.originVillage);
+      }
+      if (editFatherCountry.trim()) {
+        patchData.fatherCountry = sanitizeField(editFatherCountry, FIELD_LIMITS.country);
+      }
+      if (editFatherProvince.trim()) {
+        patchData.fatherProvince = sanitizeField(editFatherProvince, FIELD_LIMITS.provinceOrCity);
+      }
+      if (editFatherMunicipality.trim()) {
+        patchData.fatherMunicipality = sanitizeField(
+          editFatherMunicipality,
+          FIELD_LIMITS.municipality
+        );
+      }
+      if (nextFatherPhotoUrl) patchData.fatherPhotoUrl = nextFatherPhotoUrl.slice(0, 400);
+      if (editMotherName.trim()) {
+        patchData.motherName = sanitizeField(editMotherName, FIELD_LIMITS.fullName);
+      }
+      if (editMotherVillage.trim()) {
+        patchData.motherVillage = sanitizeField(editMotherVillage, FIELD_LIMITS.originVillage);
+      }
+      if (editMotherCountry.trim()) {
+        patchData.motherCountry = sanitizeField(editMotherCountry, FIELD_LIMITS.country);
+      }
+      if (editMotherProvince.trim()) {
+        patchData.motherProvince = sanitizeField(editMotherProvince, FIELD_LIMITS.provinceOrCity);
+      }
+      if (editMotherMunicipality.trim()) {
+        patchData.motherMunicipality = sanitizeField(
+          editMotherMunicipality,
+          FIELD_LIMITS.municipality
+        );
+      }
+      if (nextMotherPhotoUrl) patchData.motherPhotoUrl = nextMotherPhotoUrl.slice(0, 400);
+      if (editOccupation.trim()) {
+        patchData.occupation = sanitizeField(editOccupation, FIELD_LIMITS.occupation);
+      }
+      if (editBiography.trim()) {
+        patchData.biography = sanitizeField(editBiography, FIELD_LIMITS.biography);
+      }
+      if (editAutobiography.trim()) {
+        patchData.autobiography = sanitizeField(editAutobiography, FIELD_LIMITS.autobiography);
+      }
+      if (nextPhotoUrl) patchData.photoUrl = nextPhotoUrl.slice(0, 400);
 
-      await fastCommit(
-        `Edição de ${selectedMember.fullName}`,
-        `members/${selectedMember.id}`,
-        updateDoc(doc(db, 'members', selectedMember.id), patch),
-        { toastOnSuccess: true }
+      const optimisticUpdatedMember: FamilyMember = {
+        ...selectedMember,
+        username: cleanEditUser || selectedMember.username,
+        familyName: patchData.familyName as string,
+        fatherId: (patchData.fatherId as string) || selectedMember.fatherId,
+        motherId: (patchData.motherId as string) || selectedMember.motherId,
+        fatherFamilyName:
+          (patchData.fatherFamilyName as string) || selectedMember.fatherFamilyName,
+        motherFamilyName:
+          (patchData.motherFamilyName as string) || selectedMember.motherFamilyName,
+        fatherName: (patchData.fatherName as string) || selectedMember.fatherName,
+        fatherVillage: (patchData.fatherVillage as string) || selectedMember.fatherVillage,
+        fatherCountry: (patchData.fatherCountry as string) || selectedMember.fatherCountry,
+        fatherProvince: (patchData.fatherProvince as string) || selectedMember.fatherProvince,
+        fatherMunicipality:
+          (patchData.fatherMunicipality as string) || selectedMember.fatherMunicipality,
+        fatherPhotoUrl: nextFatherPhotoUrl,
+        motherName: (patchData.motherName as string) || selectedMember.motherName,
+        motherVillage: (patchData.motherVillage as string) || selectedMember.motherVillage,
+        motherCountry: (patchData.motherCountry as string) || selectedMember.motherCountry,
+        motherProvince: (patchData.motherProvince as string) || selectedMember.motherProvince,
+        motherMunicipality:
+          (patchData.motherMunicipality as string) || selectedMember.motherMunicipality,
+        motherPhotoUrl: nextMotherPhotoUrl,
+        spouseId: cleanSpouseIds[0] || undefined,
+        spouseIds: cleanSpouseIds,
+        spouseNames: cleanSpouseNames,
+        residesInAngola: editResidesInAngola,
+        country: cleanCountry,
+        provinceOrCity: cleanCity,
+        municipality: cleanMunicipality || selectedMember.municipality,
+        occupation: (patchData.occupation as string) || selectedMember.occupation,
+        biography: (patchData.biography as string) || selectedMember.biography,
+        autobiography: (patchData.autobiography as string) || selectedMember.autobiography,
+        customFields: cleanCustom,
+        vitalStatus: (patchData.vitalStatus as VitalStatus) || selectedMember.vitalStatus,
+        lineageType: recalculatedLineage,
+        deathDate: (patchData.deathDate as string) || selectedMember.deathDate,
+        deathPlace: (patchData.deathPlace as string) || selectedMember.deathPlace,
+        platformAccessStatus:
+          (patchData.platformAccessStatus as PlatformAccessStatus) ||
+          selectedMember.platformAccessStatus,
+        photoUrl: nextPhotoUrl,
+      };
+
+      applyOptimisticCollectionCache<FamilyMember>('members', (prev) =>
+        prev.map((m) => (m.id === selectedMember.id ? optimisticUpdatedMember : m))
       );
+
+      if (!navigator.onLine || !auth.currentUser) {
+        enqueueOfflineReplay({
+          label: `Edição de ${selectedMember.fullName}`,
+          collectionName: 'members',
+          docId: selectedMember.id,
+          opType: 'update',
+          payload: patchData,
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          `Edição de ${selectedMember.fullName}`,
+          `members/${selectedMember.id}`,
+          updateDoc(doc(db, 'members', selectedMember.id), {
+            ...patchData,
+            updatedAt: serverTimestamp(),
+          }),
+          { toastOnSuccess: true }
+        );
+      }
 
       void recordAuditLog(
         auditActor,
@@ -1165,59 +1234,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       );
 
       setSelectedMember(
-        isCollaborativeDeceasedEdit
-          ? {
-              ...selectedMember,
-              occupation: (patch.occupation as string) || selectedMember.occupation,
-              biography: (patch.biography as string) || selectedMember.biography,
-              customFields: cleanCustom,
-              deathDate: (patch.deathDate as string) || selectedMember.deathDate,
-              deathPlace: (patch.deathPlace as string) || selectedMember.deathPlace,
-            }
-          : {
-              ...selectedMember,
-              username: cleanEditUser || selectedMember.username,
-              familyName: patch.familyName as string,
-              fatherId: (patch.fatherId as string) || selectedMember.fatherId,
-              motherId: (patch.motherId as string) || selectedMember.motherId,
-              fatherFamilyName:
-                (patch.fatherFamilyName as string) || selectedMember.fatherFamilyName,
-              motherFamilyName:
-                (patch.motherFamilyName as string) || selectedMember.motherFamilyName,
-              fatherName: (patch.fatherName as string) || selectedMember.fatherName,
-              fatherVillage: (patch.fatherVillage as string) || selectedMember.fatherVillage,
-              fatherCountry: (patch.fatherCountry as string) || selectedMember.fatherCountry,
-              fatherProvince: (patch.fatherProvince as string) || selectedMember.fatherProvince,
-              fatherMunicipality:
-                (patch.fatherMunicipality as string) || selectedMember.fatherMunicipality,
-              fatherPhotoUrl: nextFatherPhotoUrl,
-              motherName: (patch.motherName as string) || selectedMember.motherName,
-              motherVillage: (patch.motherVillage as string) || selectedMember.motherVillage,
-              motherCountry: (patch.motherCountry as string) || selectedMember.motherCountry,
-              motherProvince: (patch.motherProvince as string) || selectedMember.motherProvince,
-              motherMunicipality:
-                (patch.motherMunicipality as string) || selectedMember.motherMunicipality,
-              motherPhotoUrl: nextMotherPhotoUrl,
-              spouseId: cleanSpouseIds[0] || undefined,
-              spouseIds: cleanSpouseIds,
-              spouseNames: cleanSpouseNames,
-              residesInAngola: editResidesInAngola,
-              country: cleanCountry,
-              provinceOrCity: cleanCity,
-              municipality: cleanMunicipality || selectedMember.municipality,
-              occupation: (patch.occupation as string) || selectedMember.occupation,
-              biography: (patch.biography as string) || selectedMember.biography,
-              autobiography: (patch.autobiography as string) || selectedMember.autobiography,
-              customFields: cleanCustom,
-              vitalStatus: canFullMemberEdit ? editVitalStatus : selectedMember.vitalStatus,
-              lineageType: canFullMemberEdit ? recalculatedLineage : selectedMember.lineageType,
-              deathDate: (patch.deathDate as string) || selectedMember.deathDate,
-              deathPlace: (patch.deathPlace as string) || selectedMember.deathPlace,
-              platformAccessStatus: canFullMemberEdit
-                ? (patch.platformAccessStatus as PlatformAccessStatus)
-                : selectedMember.platformAccessStatus,
-              photoUrl: nextPhotoUrl,
-            }
+        isCollaborativeDeceasedEdit ? optimisticUpdatedMember : optimisticUpdatedMember
       );
       setEditingMember(false);
     } catch (error) {
@@ -1245,18 +1262,23 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     try {
       const cleanPlace = sanitizeField(reportDeathPlace, 120);
       const cleanNotes = sanitizeField(reportDeathNotes, 400);
+      const effectiveReporterUid = auth.currentUser?.uid || currentUid;
+      const rawReporterName = sanitizeField(currentUser?.displayName || '', 120);
+      const safeReporterName = rawReporterName.length >= 2 ? rawReporterName : 'Membro Familiar';
+      const rawDeceasedName = sanitizeField(reportingDeathMember.fullName || '', 140);
+      const safeDeceasedName = rawDeceasedName.length >= 2 ? rawDeceasedName : 'Membro Familiar';
       await addDoc(collection(db, 'deathReports'), {
         familyId: FAMILY_ID,
         memberId: reportingDeathMember.id,
-        memberName: reportingDeathMember.fullName,
+        memberName: safeDeceasedName,
         ...(reportingDeathMember.linkedUid
           ? { linkedUid: reportingDeathMember.linkedUid }
           : {}),
         deathDate: cleanDate,
         ...(cleanPlace ? { deathPlace: cleanPlace } : {}),
         ...(cleanNotes ? { causeOrNotes: cleanNotes } : {}),
-        reportedByUid: currentUid,
-        reportedByName: currentUser?.displayName || 'Membro Familiar',
+        reportedByUid: effectiveReporterUid,
+        reportedByName: safeReporterName,
         status: 'pending',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1535,32 +1557,111 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       return;
     }
 
+    const effectiveActorUid = auth.currentUser?.uid || currentUid;
+    const isOnlineWithAuth = Boolean(
+      (typeof navigator === 'undefined' || navigator.onLine) && auth.currentUser
+    );
+    const cleanBirthDate = birthDate.trim().slice(0, 16);
+
     setSubmitting(true);
+    let attemptedMemberId = '';
+    let failingStep = 'memberIdentityIndex_lookup';
+    const createdIndexLockIds: string[] = [];
+    let memberCoreKeysForDiag: Record<string, string> = {};
     try {
-      const identitySignature = await buildIdentitySignature(cleanName, birthDate.trim().slice(0, 16));
+      if (isOnlineWithAuth && auth.currentUser) {
+        try {
+          const tokenResult = await auth.currentUser.getIdTokenResult();
+          if (!tokenResult.claims.email_verified) {
+            await auth.currentUser.getIdToken(true);
+          }
+        } catch {
+          // Proceed and let Firestore handle connectivity/offline fallback
+        }
+      }
+
+      const identitySignature = await buildIdentitySignature(cleanName, cleanBirthDate);
       const docHash = await buildDocumentHash(documentNumber);
 
-      // Server-side atomic index verification (safe when offline, surfaces permission errors cleanly)
-      if (navigator.onLine) {
+      // Server-side atomic index verification & automatic orphan cleanup so stale locks never cause PERMISSION_DENIED
+      if (isOnlineWithAuth) {
+        const readIndexServerFirst = async (key: string) => {
+          const ref = doc(db, 'memberIdentityIndex', key);
+          try {
+            return await getDocFromServer(ref);
+          } catch {
+            return await getDoc(ref);
+          }
+        };
+        const memberActuallyExists = async (mId?: string): Promise<boolean> => {
+          if (!mId) return false;
+          if (membersById.has(mId)) return true;
+          try {
+            const mSnap = await getDocFromServer(doc(db, 'members', mId));
+            return mSnap.exists();
+          } catch (err: unknown) {
+            const code = (err as { code?: string })?.code || '';
+            if (code === 'unavailable' || code === 'failed-precondition') {
+              try {
+                const cachedSnap = await getDoc(doc(db, 'members', mId));
+                return cachedSnap.exists();
+              } catch {
+                return false;
+              }
+            }
+            return true;
+          }
+        };
+
         try {
-          const sigSnap = await getDoc(doc(db, 'memberIdentityIndex', identitySignature));
+          const sigSnap = await readIndexServerFirst(identitySignature);
           if (sigSnap.exists()) {
             const existingInfo = sigSnap.data();
-            setFormError(
-              `Anti-duplicidade ativa: "${existingInfo.fullName}" (${existingInfo.provinceOrCity}, ${existingInfo.country}) já possui registo único idêntico na plataforma.`
-            );
-            setSubmitting(false);
-            return;
-          }
-          if (docHash) {
-            const docSnap = await getDoc(doc(db, 'memberIdentityIndex', docHash));
-            if (docSnap.exists()) {
-              const existingInfo = docSnap.data();
+            if (await memberActuallyExists(existingInfo.memberId as string | undefined)) {
               setFormError(
-                `Anti-duplicidade ativa: Este número de documento já pertence a "${existingInfo.fullName}" (${existingInfo.country}).`
+                `Anti-duplicidade ativa: "${existingInfo.fullName}" (${existingInfo.provinceOrCity}, ${existingInfo.country}) já possui registo único idêntico na plataforma.`
               );
               setSubmitting(false);
               return;
+            }
+            try {
+              await deleteDoc(doc(db, 'memberIdentityIndex', identitySignature));
+            } catch (delErr: unknown) {
+              const delMsg = delErr instanceof Error ? delErr.message : String(delErr);
+              if (/permission|insufficient/i.test(delMsg)) {
+                setFormError(
+                  `Conflito de registo único para "${cleanName}": já existe uma chave de identidade reservada no servidor.`
+                );
+                setSubmitting(false);
+                return;
+              }
+              throw delErr;
+            }
+          }
+          if (docHash) {
+            const docSnap = await readIndexServerFirst(docHash);
+            if (docSnap.exists()) {
+              const existingInfo = docSnap.data();
+              if (await memberActuallyExists(existingInfo.memberId as string | undefined)) {
+                setFormError(
+                  `Anti-duplicidade ativa: Este número de documento já pertence a "${existingInfo.fullName}" (${existingInfo.country}).`
+                );
+                setSubmitting(false);
+                return;
+              }
+              try {
+                await deleteDoc(doc(db, 'memberIdentityIndex', docHash));
+              } catch (delErr: unknown) {
+                const delMsg = delErr instanceof Error ? delErr.message : String(delErr);
+                if (/permission|insufficient/i.test(delMsg)) {
+                  setFormError(
+                    'Conflito de registo único: este número de documento já está reservado no servidor.'
+                  );
+                  setSubmitting(false);
+                  return;
+                }
+                throw delErr;
+              }
             }
           }
         } catch (idxErr: unknown) {
@@ -1572,6 +1673,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       }
 
       const memberId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      attemptedMemberId = memberId;
       const nextIndex = members.length + 1;
       const memberCode = `NNK-${String(nextIndex).padStart(3, '0')}`;
       const resolvedFather =
@@ -1642,7 +1744,10 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       const rawVillage = sanitizeField(originVillage, FIELD_LIMITS.originVillage);
       const cleanVillage = rawVillage.length >= 2 ? rawVillage : 'Tanga';
       const rawFamilyName = sanitizeField(memberFamilyName, FIELD_LIMITS.familyName);
-      const cleanFamilyName = rawFamilyName.length >= 2 ? rawFamilyName : settings.familyName;
+      const defaultFamilyFallback =
+        sanitizeField(settings.familyName || 'Ne Nkanga', FIELD_LIMITS.familyName) || 'Ne Nkanga';
+      const cleanFamilyName = rawFamilyName.length >= 2 ? rawFamilyName : defaultFamilyFallback;
+      const safeGeneration = Math.min(12, Math.max(1, Math.round(Number(generation) || 2)));
 
       const resolvedAccessStatus: PlatformAccessStatus =
         vitalStatus === 'deceased' ? 'offline_no_phone' : platformAccessStatus;
@@ -1650,21 +1755,22 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       let uploadedPhotoUrl: string | undefined;
       if (photoFile) {
         const uploaded = await uploadFamilyImage(photoFile);
-        uploadedPhotoUrl = uploaded.url;
+        uploadedPhotoUrl = uploaded.url.slice(0, 400);
       }
-      let uploadedFatherPhotoUrl: string | undefined = resolvedFather?.photoUrl;
+      let uploadedFatherPhotoUrl: string | undefined = resolvedFather?.photoUrl
+        ? resolvedFather.photoUrl.slice(0, 400)
+        : undefined;
       if (fatherPhotoFile) {
         const uploadedF = await uploadFamilyImage(fatherPhotoFile);
-        uploadedFatherPhotoUrl = uploadedF.url;
+        uploadedFatherPhotoUrl = uploadedF.url.slice(0, 400);
       }
-      let uploadedMotherPhotoUrl: string | undefined = resolvedMother?.photoUrl;
+      let uploadedMotherPhotoUrl: string | undefined = resolvedMother?.photoUrl
+        ? resolvedMother.photoUrl.slice(0, 400)
+        : undefined;
       if (motherPhotoFile) {
         const uploadedM = await uploadFamilyImage(motherPhotoFile);
-        uploadedMotherPhotoUrl = uploadedM.url;
+        uploadedMotherPhotoUrl = uploadedM.url.slice(0, 400);
       }
-
-      const batch = writeBatch(db);
-      const now = serverTimestamp();
 
       const cleanCustom = sanitizeCustomFields(customFields);
       const rawSpouseTexts = [
@@ -1691,7 +1797,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         new Set([...linkedSpNames, ...externalSpouseList])
       ).slice(0, 10);
 
-      batch.set(doc(db, 'members', memberId), {
+      const memberCorePayload: Omit<FamilyMember, 'id' | 'createdAt' | 'updatedAt'> = {
         familyId: FAMILY_ID,
         memberCode,
         fullName: cleanName,
@@ -1702,16 +1808,16 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         ...(effectiveMotherFamily ? { motherFamilyName: effectiveMotherFamily } : {}),
         lineageType: recognizedLineage.lineageType,
         gender,
-        birthDate: birthDate.trim(),
+        birthDate: cleanBirthDate,
         vitalStatus,
-        ...(vitalStatus === 'deceased' && deathDate.trim()
+        ...(vitalStatus === 'deceased' && deathDate.trim().length >= 1
           ? { deathDate: deathDate.trim().slice(0, 16) }
           : {}),
         ...(vitalStatus === 'deceased' && deathPlace.trim()
           ? { deathPlace: sanitizeField(deathPlace, 120) }
           : {}),
         platformAccessStatus: resolvedAccessStatus,
-        generation: Number(generation),
+        generation: safeGeneration,
         branchName: cleanBranch,
         ...(effectiveFatherId ? { fatherId: effectiveFatherId } : {}),
         ...(effectiveMotherId ? { motherId: effectiveMotherId } : {}),
@@ -1749,79 +1855,108 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         ...(docHash ? { documentHash: docHash } : {}),
         identitySignature,
         ...(vitalStatus === 'deceased' ? { approvedForOfficialDoc: true } : {}),
-        createdBy: currentUid,
-        createdAt: now,
-        updatedAt: now,
-      });
+        createdBy: effectiveActorUid,
+      };
 
+      const sigIndexPayload = {
+        familyId: FAMILY_ID,
+        indexType: 'signature' as const,
+        memberId,
+        fullName: cleanName,
+        country: cleanCountry,
+        provinceOrCity: cleanCity,
+        createdBy: effectiveActorUid,
+      };
+      const docHashIndexPayload = docHash
+        ? {
+            familyId: FAMILY_ID,
+            indexType: 'document' as const,
+            memberId,
+            fullName: cleanName,
+            country: cleanCountry,
+            provinceOrCity: cleanCity,
+            createdBy: effectiveActorUid,
+          }
+        : null;
+      const contactPayload = {
+        familyId: FAMILY_ID,
+        memberId,
+        ownerUid: effectiveActorUid,
+        documentType,
+        ...(documentNumber.trim()
+          ? { documentNumber: sanitizeField(documentNumber, FIELD_LIMITS.documentNumber) }
+          : {}),
+        ...(sanitizePhoneDigits(phone) ? { phone: sanitizePhoneDigits(phone) } : {}),
+        ...(email.trim() ? { email: sanitizeField(email, FIELD_LIMITS.email) } : {}),
+        ...(address.trim() ? { address: sanitizeField(address, FIELD_LIMITS.address) } : {}),
+      };
+
+      const rawAuthorDisplay = sanitizeField(currentUser?.displayName || 'Membro Familiar', 120);
       const createdByNameClean =
-        sanitizeField(currentUser?.displayName || 'Membro Familiar', 120) || 'Membro Familiar';
+        rawAuthorDisplay.length >= 2 ? rawAuthorDisplay : 'Membro Familiar';
+      const safeMemberLabel = (raw?: string) => {
+        const s = sanitizeField(raw || '', FIELD_LIMITS.fullName);
+        return s.length >= 2 ? s : 'Membro Familiar';
+      };
 
+      const secondaryKinships: Array<{ id: string; data: Omit<KinshipAssertion, 'id' | 'createdAt'> }> = [];
       if (resolvedFather) {
-        batch.set(doc(collection(db, 'kinshipAssertions')), {
-          familyId: FAMILY_ID,
-          fromMemberId: memberId,
-          fromMemberName: cleanName,
-          toMemberId: resolvedFather.id,
-          toMemberName: sanitizeField(resolvedFather.fullName, FIELD_LIMITS.fullName),
-          relationLabel: 'Pai',
-          reverseRelationLabel: 'Filho(a)',
-          notes: 'Ligação automática detetada no cadastro.',
-          createdByUid: currentUid,
-          createdByName: createdByNameClean,
-          createdAt: now,
+        secondaryKinships.push({
+          id: `kin_${Date.now()}_f_${Math.random().toString(36).slice(2, 6)}`,
+          data: {
+            familyId: FAMILY_ID,
+            fromMemberId: memberId,
+            fromMemberName: cleanName,
+            toMemberId: resolvedFather.id,
+            toMemberName: safeMemberLabel(resolvedFather.fullName),
+            relationLabel: 'Pai',
+            reverseRelationLabel: 'Filho(a)',
+            notes: 'Ligação automática detetada no cadastro.',
+            createdByUid: effectiveActorUid,
+            createdByName: createdByNameClean,
+          },
         });
       }
-
       if (resolvedMother) {
-        batch.set(doc(collection(db, 'kinshipAssertions')), {
-          familyId: FAMILY_ID,
-          fromMemberId: memberId,
-          fromMemberName: cleanName,
-          toMemberId: resolvedMother.id,
-          toMemberName: sanitizeField(resolvedMother.fullName, FIELD_LIMITS.fullName),
-          relationLabel: 'Mãe',
-          reverseRelationLabel: 'Filho(a)',
-          notes: 'Ligação automática detetada no cadastro.',
-          createdByUid: currentUid,
-          createdByName: createdByNameClean,
-          createdAt: now,
+        secondaryKinships.push({
+          id: `kin_${Date.now()}_m_${Math.random().toString(36).slice(2, 6)}`,
+          data: {
+            familyId: FAMILY_ID,
+            fromMemberId: memberId,
+            fromMemberName: cleanName,
+            toMemberId: resolvedMother.id,
+            toMemberName: safeMemberLabel(resolvedMother.fullName),
+            relationLabel: 'Mãe',
+            reverseRelationLabel: 'Filho(a)',
+            notes: 'Ligação automática detetada no cadastro.',
+            createdByUid: effectiveActorUid,
+            createdByName: createdByNameClean,
+          },
         });
       }
 
+      const spouseBacklinksToSync: FamilyMember[] = [];
       for (const spId of cleanSpouseIds) {
         const spMember = membersById.get(spId);
         if (!spMember) continue;
-        batch.set(doc(collection(db, 'kinshipAssertions')), {
-          familyId: FAMILY_ID,
-          fromMemberId: memberId,
-          fromMemberName: cleanName,
-          toMemberId: spMember.id,
-          toMemberName: sanitizeField(spMember.fullName, FIELD_LIMITS.fullName),
-          relationLabel: 'Cônjuge (Esposo/Esposa)',
-          reverseRelationLabel: 'Cônjuge (Esposo/Esposa)',
-          notes: 'Ligação conjugal automática detetada no cadastro.',
-          createdByUid: currentUid,
-          createdByName: createdByNameClean,
-          createdAt: now,
+        secondaryKinships.push({
+          id: `kin_${Date.now()}_sp_${Math.random().toString(36).slice(2, 6)}`,
+          data: {
+            familyId: FAMILY_ID,
+            fromMemberId: memberId,
+            fromMemberName: cleanName,
+            toMemberId: spMember.id,
+            toMemberName: safeMemberLabel(spMember.fullName),
+            relationLabel: 'Cônjuge (Esposo/Esposa)',
+            reverseRelationLabel: 'Cônjuge (Esposo/Esposa)',
+            notes: 'Ligação conjugal automática detetada no cadastro.',
+            createdByUid: effectiveActorUid,
+            createdByName: createdByNameClean,
+          },
         });
-        if (canManageAll || spMember.createdBy === currentUid || spMember.linkedUid === currentUid) {
-          const partnerSpouseIds = Array.from(
-            new Set([...getMemberSpouseIds(spMember), memberId])
-          ).slice(0, 10);
-          const partnerSpouseNames = Array.from(
-            new Set([...(spMember.spouseNames || []), cleanName])
-          ).slice(0, 10);
-          batch.update(doc(db, 'members', spMember.id), {
-            spouseIds: partnerSpouseIds,
-            spouseNames: partnerSpouseNames,
-            ...(partnerSpouseIds[0] ? { spouseId: partnerSpouseIds[0] } : {}),
-            updatedAt: now,
-          });
-        }
+        spouseBacklinksToSync.push(spMember);
       }
 
-      // Automatically identify siblings sharing the same father or mother
       if (effectiveFatherId || effectiveMotherId) {
         const existingSiblings = members
           .filter(
@@ -1831,93 +1966,265 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
           )
           .slice(0, 10);
         for (const sib of existingSiblings) {
-          batch.set(doc(collection(db, 'kinshipAssertions')), {
-            familyId: FAMILY_ID,
-            fromMemberId: memberId,
-            fromMemberName: cleanName,
-            toMemberId: sib.id,
-            toMemberName: sanitizeField(sib.fullName, FIELD_LIMITS.fullName),
-            relationLabel: 'Irmão / Irmã',
-            reverseRelationLabel: 'Irmão / Irmã',
-            notes: 'Irmandade detetada automaticamente pelos pais em comum.',
-            createdByUid: currentUid,
-            createdByName: createdByNameClean,
-            createdAt: now,
+          secondaryKinships.push({
+            id: `kin_${Date.now()}_sib_${Math.random().toString(36).slice(2, 6)}`,
+            data: {
+              familyId: FAMILY_ID,
+              fromMemberId: memberId,
+              fromMemberName: cleanName,
+              toMemberId: sib.id,
+              toMemberName: safeMemberLabel(sib.fullName),
+              relationLabel: 'Irmão / Irmã',
+              reverseRelationLabel: 'Irmão / Irmã',
+              notes: 'Irmandade detetada automaticamente pelos pais em comum.',
+              createdByUid: effectiveActorUid,
+              createdByName: createdByNameClean,
+            },
           });
         }
       }
 
-      if (vitalStatus === 'deceased') {
-        const memEventId = `evt_mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        const rawDeceasedLoc = sanitizeField(deathPlace.trim(), 120);
-        const safeDeceasedLoc =
-          rawDeceasedLoc.length >= 2 ? rawDeceasedLoc : cleanCity || cleanVillage;
-        batch.set(doc(db, 'events', memEventId), {
-          familyId: FAMILY_ID,
-          title: sanitizeField(`Em Memória de ${cleanName}`, 160),
-          eventType: 'Homenagem',
-          date:
-            deathDate.trim().length >= 4
-              ? deathDate.trim().slice(0, 16)
-              : birthDate.trim().slice(0, 16),
-          location: safeDeceasedLoc,
-          isHistorical: true,
-          approvedForPublic: false,
-          approvedForOfficialDoc: true,
-          summary: sanitizeField(
-            `Registo em memória de ${cleanName} (${memberCode}), da Família ${cleanFamilyName}, Aldeia ${cleanVillage}.` +
-              (deathDate.trim() ? ` Falecimento: ${deathDate.trim()}.` : ''),
-            1200
-          ),
-          ...(uploadedPhotoUrl ? { imageUrls: [uploadedPhotoUrl] } : {}),
-          attendeesCount: 0,
-          createdBy: currentUid,
-          createdAt: now,
-          updatedAt: now,
+      const memEventEntry =
+        vitalStatus === 'deceased'
+          ? {
+              id: `evt_mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              data: (() => {
+                const rawDeceasedLoc = sanitizeField(deathPlace.trim(), 120);
+                const safeDeceasedLoc =
+                  rawDeceasedLoc.length >= 2 ? rawDeceasedLoc : cleanCity || cleanVillage;
+                const deceasedEventDate =
+                  deathDate.trim().length >= 4 ? deathDate.trim().slice(0, 16) : cleanBirthDate;
+                return {
+                  familyId: FAMILY_ID,
+                  title: sanitizeField(`Em Memória de ${cleanName}`, 160),
+                  eventType: 'Homenagem' as const,
+                  date: deceasedEventDate,
+                  location: safeDeceasedLoc,
+                  isHistorical: true,
+                  approvedForPublic: false,
+                  approvedForOfficialDoc: true,
+                  summary: sanitizeField(
+                    `Registo em memória de ${cleanName} (${memberCode}), da Família ${cleanFamilyName}, Aldeia ${cleanVillage}.` +
+                      (deathDate.trim() ? ` Falecimento: ${deathDate.trim()}.` : ''),
+                    FIELD_LIMITS.summary
+                  ),
+                  ...(uploadedPhotoUrl ? { imageUrls: [uploadedPhotoUrl] } : {}),
+                  attendeesCount: 0,
+                  createdBy: effectiveActorUid,
+                };
+              })(),
+            }
+          : null;
+
+      // Update local offline snapshot immediately so UI refreshes cleanly even offline
+      applyOptimisticCollectionCache<FamilyMember>('members', (prev) => [
+        { id: memberId, ...memberCorePayload },
+        ...prev.filter((m) => m.id !== memberId),
+      ]);
+
+      if (!isOnlineWithAuth) {
+        enqueueOfflineReplay(
+          {
+            label: `Índice ${cleanName}`,
+            collectionName: 'memberIdentityIndex',
+            docId: identitySignature,
+            opType: 'set',
+            payload: sigIndexPayload,
+            timestampFields: ['createdAt'],
+          },
+          { silentToast: true }
+        );
+        if (docHash && docHashIndexPayload) {
+          enqueueOfflineReplay(
+            {
+              label: `Documento índice ${cleanName}`,
+              collectionName: 'memberIdentityIndex',
+              docId: docHash,
+              opType: 'set',
+              payload: docHashIndexPayload,
+              timestampFields: ['createdAt'],
+            },
+            { silentToast: true }
+          );
+        }
+        enqueueOfflineReplay({
+          label: `Registo de ${cleanName}`,
+          collectionName: 'members',
+          docId: memberId,
+          opType: 'set',
+          payload: memberCorePayload,
+          timestampFields: ['createdAt', 'updatedAt'],
         });
+        enqueueOfflineReplay(
+          {
+            label: `Contactos de ${cleanName}`,
+            collectionName: 'memberContacts',
+            docId: memberId,
+            opType: 'set',
+            payload: contactPayload,
+            timestampFields: ['updatedAt'],
+          },
+          { silentToast: true }
+        );
+        for (const k of secondaryKinships) {
+          applyOptimisticCollectionCache<KinshipAssertion>('kinshipAssertions', (prev) => [
+            { id: k.id, ...k.data },
+            ...prev,
+          ]);
+          enqueueOfflineReplay(
+            {
+              label: `Parentesco ${k.data.toMemberName}`,
+              collectionName: 'kinshipAssertions',
+              docId: k.id,
+              opType: 'set',
+              payload: k.data,
+              timestampFields: ['createdAt'],
+            },
+            { silentToast: true }
+          );
+        }
+        if (memEventEntry) {
+          applyOptimisticCollectionCache<FamilyEvent>('events', (prev) => [
+            { id: memEventEntry.id, ...memEventEntry.data },
+            ...prev,
+          ]);
+          enqueueOfflineReplay(
+            {
+              label: `Homenagem a ${cleanName}`,
+              collectionName: 'events',
+              docId: memEventEntry.id,
+              opType: 'set',
+              payload: memEventEntry.data,
+              timestampFields: ['createdAt', 'updatedAt'],
+            },
+            { silentToast: true }
+          );
+        }
+      } else {
+        // Step 1: Reserve anti-duplication lock(s) first so Firestore rules check `exists(...)` deterministically without relying on batch `existsAfter`
+        const writeWithTokenRetry = async (fn: () => Promise<unknown>) => {
+          try {
+            return await fn();
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/permission|insufficient/i.test(msg) && auth.currentUser) {
+              await auth.currentUser.getIdToken(true).catch(() => undefined);
+              return await fn();
+            }
+            throw err;
+          }
+        };
+
+        memberCoreKeysForDiag = Object.fromEntries(
+          Object.entries(memberCorePayload).map(([k, v]) => [
+            k,
+            Array.isArray(v)
+              ? `array(${v.length})`
+              : typeof v === 'string'
+                ? `string(${v.length})`
+                : typeof v,
+          ])
+        );
+
+        failingStep = 'memberIdentityIndex';
+        await writeWithTokenRetry(() =>
+          setDoc(doc(db, 'memberIdentityIndex', identitySignature), {
+            ...sigIndexPayload,
+            createdAt: serverTimestamp(),
+          })
+        );
+        createdIndexLockIds.push(identitySignature);
+
+        if (docHash && docHashIndexPayload) {
+          await writeWithTokenRetry(() =>
+            setDoc(doc(db, 'memberIdentityIndex', docHash), {
+              ...docHashIndexPayload,
+              createdAt: serverTimestamp(),
+            })
+          );
+          createdIndexLockIds.push(docHash);
+        }
+
+        // Step 2: Create member record + isolated contact record inside fastCommit
+        const commitMemberAndContact = async () => {
+          const now = serverTimestamp();
+          failingStep = 'members';
+          await setDoc(doc(db, 'members', memberId), {
+            ...memberCorePayload,
+            createdAt: now,
+            updatedAt: now,
+          });
+          failingStep = 'memberContacts';
+          await setDoc(doc(db, 'memberContacts', memberId), {
+            ...contactPayload,
+            updatedAt: serverTimestamp(),
+          });
+        };
+
+        try {
+          await fastCommit(`Registo de ${cleanName}`, `members/${memberId}`, commitMemberAndContact(), {
+            toastOnSuccess: true,
+          });
+        } catch (commitErr: unknown) {
+          const commitMsg = commitErr instanceof Error ? commitErr.message : String(commitErr);
+          if (/permission|insufficient/i.test(commitMsg) && auth.currentUser && failingStep === 'members') {
+            await auth.currentUser.getIdToken(true).catch(() => undefined);
+            await fastCommit(
+              `Registo de ${cleanName}`,
+              `members/${memberId}`,
+              commitMemberAndContact(),
+              { toastOnSuccess: true }
+            );
+          } else {
+            throw commitErr;
+          }
+        }
+
+        // Secondary kinships, memorial homage, and reciprocal spouse updates run cleanly after atomic core creation
+        const secondaryTasks: Promise<unknown>[] = [];
+        for (const k of secondaryKinships) {
+          secondaryTasks.push(
+            addDoc(collection(db, 'kinshipAssertions'), {
+              ...k.data,
+              createdAt: serverTimestamp(),
+            })
+          );
+        }
+        if (memEventEntry) {
+          secondaryTasks.push(
+            setDoc(doc(db, 'events', memEventEntry.id), {
+              ...memEventEntry.data,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
+        }
+        for (const spMember of spouseBacklinksToSync) {
+          const partnerSpouseIds = Array.from(
+            new Set([...getMemberSpouseIds(spMember), memberId])
+          ).slice(0, 10);
+          const partnerSpouseNames = Array.from(
+            new Set([...(spMember.spouseNames || []), cleanName])
+          ).slice(0, 10);
+          secondaryTasks.push(
+            updateDoc(doc(db, 'members', spMember.id), {
+              spouseIds: partnerSpouseIds,
+              spouseNames: partnerSpouseNames,
+              ...(partnerSpouseIds[0] ? { spouseId: partnerSpouseIds[0] } : {}),
+              updatedAt: serverTimestamp(),
+            })
+          );
+        }
+        if (secondaryTasks.length > 0) {
+          void Promise.allSettled(secondaryTasks).then((results) => {
+            results.forEach((res) => {
+              if (res.status === 'rejected') {
+                console.warn('Aviso em atualização secundária de parentesco/evento:', res.reason);
+              }
+            });
+          });
+        }
       }
-
-      batch.set(doc(db, 'memberIdentityIndex', identitySignature), {
-        familyId: FAMILY_ID,
-        indexType: 'signature',
-        memberId,
-        fullName: cleanName,
-        country: cleanCountry,
-        provinceOrCity: cleanCity,
-        createdBy: currentUid,
-        createdAt: now,
-      });
-
-      if (docHash) {
-        batch.set(doc(db, 'memberIdentityIndex', docHash), {
-          familyId: FAMILY_ID,
-          indexType: 'document',
-          memberId,
-          fullName: cleanName,
-          country: cleanCountry,
-          provinceOrCity: cleanCity,
-          createdBy: currentUid,
-          createdAt: now,
-        });
-      }
-
-      batch.set(doc(db, 'memberContacts', memberId), {
-        familyId: FAMILY_ID,
-        memberId,
-        ownerUid: currentUid,
-        documentType,
-        ...(documentNumber.trim()
-          ? { documentNumber: sanitizeField(documentNumber, FIELD_LIMITS.documentNumber) }
-          : {}),
-        ...(sanitizePhoneDigits(phone) ? { phone: sanitizePhoneDigits(phone) } : {}),
-        ...(email.trim() ? { email: sanitizeField(email, FIELD_LIMITS.email) } : {}),
-        ...(address.trim() ? { address: sanitizeField(address, FIELD_LIMITS.address) } : {}),
-        updatedAt: now,
-      });
-
-      await fastCommit(`Registo de ${cleanName}`, `members/${memberId}`, batch.commit(), {
-        toastOnSuccess: true,
-      });
 
       void recordAuditLog(
         auditActor,
@@ -1966,11 +2273,74 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       setPhotoPreview(null);
       setOverrideSimilar(false);
     } catch (error) {
-      if (error instanceof Error && !error.message.includes('Firestore')) {
-        setFormError(error.message);
-      } else {
-        handleFirestoreError(error, OperationType.WRITE, 'members/createBatch');
+      if (failingStep !== 'memberContacts' && createdIndexLockIds.length > 0 && auth.currentUser) {
+        await Promise.allSettled(
+          createdIndexLockIds.map((lockId) => deleteDoc(doc(db, 'memberIdentityIndex', lockId)))
+        );
       }
+      const errMsg = error instanceof Error ? error.message : String(error);
+      if (/permission|insufficient/i.test(errMsg)) {
+        const errInfo: FirestoreErrorInfo = {
+          error: `${errMsg} [etapa: ${failingStep}]`,
+          operationType: OperationType.WRITE,
+          path: attemptedMemberId ? `${failingStep}/${attemptedMemberId}` : failingStep,
+          authInfo: {
+            userId: auth.currentUser?.uid,
+            email: auth.currentUser?.email,
+            emailVerified: auth.currentUser?.emailVerified,
+            isAnonymous: auth.currentUser?.isAnonymous,
+            tenantId: auth.currentUser?.tenantId,
+            providerInfo:
+              auth.currentUser?.providerData?.map((provider) => ({
+                providerId: provider.providerId,
+                email: provider.email,
+              })) || [],
+          },
+        };
+        console.error('Firestore Error: ', JSON.stringify(errInfo), memberCoreKeysForDiag);
+
+        let diagnosticMessage =
+          `Permissão recusada ao gravar no servidor (etapa: ${failingStep}). Verifique se a sua sessão está ativa e se os dados obrigatórios e regras do Firebase estão atualizados.`;
+        try {
+          if (!auth.currentUser) {
+            diagnosticMessage =
+              'A sua sessão Firebase não está autenticada online. Termine a sessão e volte a entrar com internet ativa para registar novos membros.';
+          } else if (!auth.currentUser.emailVerified) {
+            diagnosticMessage =
+              'O seu endereço de e-mail ainda não está verificado na sessão atual. Verifique o e-mail e volte a iniciar sessão.';
+          } else {
+            const uSnap = await getDocFromServer(doc(db, 'users', auth.currentUser.uid)).catch(() => null);
+            const isBoot =
+              auth.currentUser.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+            if (!uSnap?.exists() && !isBoot) {
+              diagnosticMessage =
+                'O seu perfil de utilizador ainda não foi sincronizado no servidor. Saia e volte a entrar para concluir o registo da conta.';
+            } else if (uSnap?.exists()) {
+              const uData = uSnap.data() as Partial<UserAccount>;
+              if (uData.status && uData.status !== 'active' && !isBoot) {
+                diagnosticMessage = `A sua conta está com estado "${uData.status}" no servidor e aguarda aprovação do Administrador ou dos Mais Velhos.`;
+              } else if (
+                (uData.profileCategory === 'amigo' ||
+                  uData.profileCategory === 'convidado' ||
+                  uData.lineageType === 'amigo' ||
+                  uData.lineageType === 'convidado') &&
+                uData.role !== 'super_admin' &&
+                uData.role !== 'elder' &&
+                !isBoot
+              ) {
+                diagnosticMessage =
+                  'Contas de Amigo ou Convidado não têm permissão para cadastrar membros familiares.';
+              }
+            }
+          }
+        } catch {
+          // Keep fallback diagnostic message
+        }
+        setFormError(diagnosticMessage);
+      } else {
+        setFormError(errMsg);
+      }
+      console.error('Erro no registo de membro:', error);
     } finally {
       setSubmitting(false);
     }
@@ -3038,14 +3408,22 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   </div>
                   {identifiedMember.biography ? (
                     <div className="text-xs text-slate-700 space-y-1">
-                      <p className="font-bold text-[#0A2E6E]">Biografia</p>
-                      <p className="leading-relaxed whitespace-pre-line">{identifiedMember.biography}</p>
+                      <p className="font-bold text-[#0A2E6E]">Biografia (Cronológica)</p>
+                      <ChronologicalTextView
+                        text={identifiedMember.biography}
+                        fallbackDateLabel={identifiedMember.birthDate}
+                        compact
+                      />
                     </div>
                   ) : null}
                   {identifiedMember.autobiography ? (
                     <div className="text-xs text-slate-700 space-y-1 pt-2 border-t border-slate-100">
-                      <p className="font-bold text-[#0A2E6E]">Autobiografia</p>
-                      <p className="leading-relaxed whitespace-pre-line">{identifiedMember.autobiography}</p>
+                      <p className="font-bold text-[#0A2E6E]">Autobiografia (Cronológica)</p>
+                      <ChronologicalTextView
+                        text={identifiedMember.autobiography}
+                        fallbackDateLabel={identifiedMember.birthDate}
+                        compact
+                      />
                     </div>
                   ) : null}
                   {identifiedMember.customFields && identifiedMember.customFields.length > 0 && (
@@ -4009,32 +4387,42 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                 </div>
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Biografia / Memória Familiar
+                    Biografia / Memória Familiar (Campo Único · Fatiamento @data)
                   </label>
                   <MentionTextarea
-                    rows={2}
+                    rows={3}
                     value={biography}
                     onValueChange={setBiography}
                     members={members}
                     directory={directory}
                     maxLength={FIELD_LIMITS.biography}
-                    placeholder="História de vida ou memórias (escreva @nome para identificar familiares)..."
+                    placeholder="Escreva a biografia completa. Use @1980 ou @12/04/2001 para fatiar cronologicamente e @nome para identificar familiares..."
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                  <ChronologicalMarkerBar
+                    onInsertMarker={(marker) =>
+                      setBiography((prev) => `${prev ? `${prev.trimEnd()}\n\n` : ''}${marker}`)
+                    }
                   />
                 </div>
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Autobiografia (Opcional)
+                    Autobiografia (Opcional · Fatiamento @data)
                   </label>
                   <MentionTextarea
-                    rows={2}
+                    rows={3}
                     value={autobiography}
                     onValueChange={setAutobiography}
                     members={members}
                     directory={directory}
                     maxLength={FIELD_LIMITS.autobiography}
-                    placeholder="Relato na primeira pessoa (escreva @nome para identificar familiares)..."
+                    placeholder="Relato na primeira pessoa. Use @1995 ou @12/04/2001 para organizar por datas..."
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                  <ChronologicalMarkerBar
+                    onInsertMarker={(marker) =>
+                      setAutobiography((prev) => `${prev ? `${prev.trimEnd()}\n\n` : ''}${marker}`)
+                    }
                   />
                 </div>
                 <div className="sm:col-span-2 p-3.5 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] space-y-2.5">
@@ -5051,31 +5439,43 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       />
                     </div>
                     <div className="col-span-2">
-                      <label className="block font-semibold text-slate-700 mb-1">Biografia</label>
+                      <label className="block font-semibold text-slate-700 mb-1">
+                        Biografia (Campo Único · Fatiamento @data)
+                      </label>
                       <MentionTextarea
-                        rows={2}
+                        rows={4}
                         value={editBiography}
                         onValueChange={setEditBiography}
                         members={members}
                         directory={directory}
                         maxLength={FIELD_LIMITS.biography}
-                        placeholder="Biografia (use @nome para identificar familiares)..."
+                        placeholder="Biografia completa (use @1980 ou @12/04/2001 para fatiar cronologicamente e @nome para identificar familiares)..."
                         className="w-full px-2.5 py-2 border border-slate-300 rounded-lg"
+                      />
+                      <ChronologicalMarkerBar
+                        onInsertMarker={(marker) =>
+                          setEditBiography((prev) => `${prev ? `${prev.trimEnd()}\n\n` : ''}${marker}`)
+                        }
                       />
                     </div>
                     <div className="col-span-2">
                       <label className="block font-semibold text-slate-700 mb-1">
-                        Autobiografia
+                        Autobiografia (Campo Único · Fatiamento @data)
                       </label>
                       <MentionTextarea
-                        rows={2}
+                        rows={4}
                         value={editAutobiography}
                         onValueChange={setEditAutobiography}
                         members={members}
                         directory={directory}
                         maxLength={FIELD_LIMITS.autobiography}
-                        placeholder="Autobiografia (use @nome para identificar familiares)..."
+                        placeholder="Autobiografia completa (use @1995 ou @12/04/2001 para ordenar datas e @nome para identificar familiares)..."
                         className="w-full px-2.5 py-2 border border-slate-300 rounded-lg"
+                      />
+                      <ChronologicalMarkerBar
+                        onInsertMarker={(marker) =>
+                          setEditAutobiography((prev) => `${prev ? `${prev.trimEnd()}\n\n` : ''}${marker}`)
+                        }
                       />
                     </div>
                     <div className="col-span-2 space-y-2 p-2.5 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5]">
@@ -5331,19 +5731,22 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
 
                   {selectedMember.biography && (
                     <div>
-                      <h3 className="text-xs font-bold text-slate-700 mb-1">Biografia</h3>
-                      <p className="text-sm text-slate-600 leading-relaxed whitespace-pre-line">
-                        {selectedMember.biography}
-                      </p>
+                      <h3 className="text-xs font-bold text-slate-700 mb-1.5">Biografia</h3>
+                      <ChronologicalTextView
+                        text={selectedMember.biography}
+                        fallbackDateLabel={selectedMember.birthDate}
+                      />
                     </div>
                   )}
 
                   {selectedMember.autobiography && (
                     <div className="p-3 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5]">
-                      <h3 className="text-xs font-bold text-[#0A2E6E] mb-1">Autobiografia</h3>
-                      <p className="text-xs text-slate-700 leading-relaxed whitespace-pre-line">
-                        {selectedMember.autobiography}
-                      </p>
+                      <h3 className="text-xs font-bold text-[#0A2E6E] mb-1.5">Autobiografia</h3>
+                      <ChronologicalTextView
+                        text={selectedMember.autobiography}
+                        fallbackDateLabel={selectedMember.birthDate}
+                        compact
+                      />
                     </div>
                   )}
 

@@ -12,7 +12,6 @@ import {
   signInWithRedirect,
   updateProfile,
 } from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
 import {
   AlertCircle,
   ArrowLeft,
@@ -33,7 +32,7 @@ import {
   Users,
 } from 'lucide-react';
 import { defaultEmblemImg, defaultTangaVistaImg } from '../lib/defaultAssets';
-import { auth, googleProvider } from '../lib/firebase';
+import { auth, FIREBASE_WEB_CONFIG, googleProvider } from '../lib/firebase';
 import {
   CachedPersonEntry,
   readCachedFamilyNames,
@@ -269,7 +268,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       typeof window !== 'undefined'
         ? window.location.hostname || window.location.host
         : '';
-    const projectId = firebaseConfig.projectId || 'desconhecido';
+    const projectId = FIREBASE_WEB_CONFIG.projectId || 'desconhecido';
     setUnauthorizedHost(null);
 
     if (code === 'auth/popup-closed-by-user') {
@@ -761,7 +760,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
           <div className="relative z-10 pt-4 text-center text-xs text-slate-600 space-y-1">
             <p className="font-semibold text-[#0A2E6E]">Proteção & Linhagem Familiar</p>
-            <p>1º Registo = Administrador · Seguintes aprovados pelos Mais Velhos</p>
+            <p>4 Primeiros Registos = Administradores Gerais · Seguintes aprovados pelos Mais Velhos</p>
           </div>
         </div>
 
@@ -946,7 +945,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         </button>
                       </div>
                       <p className="text-[11px] text-slate-600">
-                        No Firebase Console (projeto <strong>{firebaseConfig.projectId}</strong>):{' '}
+                        No Firebase Console (projeto <strong>{FIREBASE_WEB_CONFIG.projectId}</strong>):{' '}
                         <strong>Authentication → Settings → Authorized domains → Add domain</strong>.
                         Enquanto isso, pode entrar com o seu nome de utilizador/e-mail e senha acima.
                       </p>

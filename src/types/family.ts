@@ -39,6 +39,8 @@ export type MemberDocumentCategory =
   | 'Outro';
 export type LoanInterestPeriod = 'monthly' | 'annual';
 
+export type ContentVisibility = 'family' | 'private_mentions';
+
 export const FIELD_LIMITS = {
   username: 40,
   fullName: 140,
@@ -49,23 +51,30 @@ export const FIELD_LIMITS = {
   municipality: 100,
   originVillage: 80,
   occupation: 120,
-  biography: 3000,
-  autobiography: 3000,
+  biography: 8000,
+  autobiography: 8000,
   documentNumber: 40,
   phone: 15,
   email: 160,
   address: 240,
   title: 160,
-  summary: 1500,
+  summary: 4000,
+  eventSummary: 4000,
   notes: 400,
-  postContent: 2000,
+  postContent: 4000,
   commentText: 800,
   fundOrigin: 120,
   customFieldLabel: 80,
   customFieldValue: 400,
   relationLabel: 80,
-  storyBody: 6000,
+  storyBody: 12000,
+  storyEraOrDate: 80,
   photoCaption: 220,
+  diseaseName: 120,
+  remedyIngredients: 4000,
+  remedyPreparation: 6000,
+  remedyDosage: 1500,
+  remedyNotes: 2000,
 } as const;
 
 export function sanitizePhoneDigits(raw: string): string {
@@ -215,6 +224,9 @@ export interface SocialPost {
   mentionedNames?: string[];
   mentionedMemberIds?: string[];
   mentionedUids?: string[];
+  visibility?: ContentVisibility;
+  visibleToUids?: string[];
+  visibleToMemberIds?: string[];
   relatedToSelf?: boolean;
   relatedMemberIds?: string[];
   relatedMemberNames?: string[];
@@ -245,6 +257,9 @@ export interface PendingPost {
   mentionedNames?: string[];
   mentionedMemberIds?: string[];
   mentionedUids?: string[];
+  visibility?: ContentVisibility;
+  visibleToUids?: string[];
+  visibleToMemberIds?: string[];
   relatedToSelf?: boolean;
   relatedMemberIds?: string[];
   relatedMemberNames?: string[];
@@ -531,6 +546,14 @@ export interface FamilyEvent {
   summary: string;
   imageUrls?: string[];
   photoCaptions?: string[];
+  mentionedNames?: string[];
+  mentionedMemberIds?: string[];
+  mentionedUids?: string[];
+  relatedMemberIds?: string[];
+  relatedMemberNames?: string[];
+  visibility?: ContentVisibility;
+  visibleToUids?: string[];
+  visibleToMemberIds?: string[];
   attendeesCount?: number;
   commentsCount?: number;
   createdBy: string;
@@ -735,6 +758,36 @@ export interface PasswordSupportRequest {
   updatedAt?: unknown;
 }
 
+export interface TraditionalDisease {
+  id: string;
+  familyId: typeof FAMILY_ID;
+  name: string;
+  normalizedName: string;
+  description?: string;
+  createdBy: string;
+  createdByName: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface TraditionalRemedy {
+  id: string;
+  familyId: typeof FAMILY_ID;
+  title: string;
+  diseaseId?: string;
+  diseaseName: string;
+  ingredients: string;
+  preparation: string;
+  dosage: string;
+  notes?: string;
+  originOrSource?: string;
+  photoUrl?: string;
+  createdBy: string;
+  authorName: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
 export type NavSection =
   | 'inicio'
   | 'perfil'
@@ -744,6 +797,7 @@ export type NavSection =
   | 'caixa'
   | 'eventos'
   | 'historias'
+  | 'receitas'
   | 'documentos'
   | 'comunicacoes'
   | 'definicoes';

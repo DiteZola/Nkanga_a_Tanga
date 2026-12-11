@@ -1,12 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import {
-  addDoc,
   collection,
+  deleteDoc,
+  deleteField,
   doc,
   getDocs,
   limit,
   query,
   serverTimestamp,
+  setDoc,
   updateDoc,
   where,
   writeBatch,
@@ -19,12 +21,14 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
+  Edit3,
   HandCoins,
   History,
   Landmark,
   Lock,
   Percent,
   Plus,
+  Trash2,
   TrendingDown,
   TrendingUp,
   Wallet,
@@ -32,12 +36,17 @@ import {
 } from 'lucide-react';
 import { sanitizeField } from '../lib/antiDuplication';
 import { recordAuditLog } from '../lib/auditLogger';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   CalculatedLoanMetrics,
   calculateLoanMetrics,
   formatInterestRateLabel,
 } from '../lib/loanInterest';
+import {
+  applyOptimisticCollectionCache,
+  enqueueOfflineReplay,
+  fastCommit,
+} from '../lib/offlineSyncQueue';
 import { formatAOA } from '../lib/pdfGenerator';
 import { PdfPreviewSourcePayload } from '../lib/pdfPreviewTypes';
 import { DocumentPreviewModal } from './DocumentPreviewModal';
@@ -127,6 +136,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   const [tab, setTab] = useState<
     'contributions' | 'expenses' | 'loans' | 'enterprises' | 'stats'
   >('contributions');
+  const isSuperAdmin = userRole === 'super_admin';
   const isTreasurer = userRole === 'super_admin' || userRole === 'treasurer';
   const defaultInterestRate = settings.defaultLoanInterestRate ?? 0;
   const defaultInterestPeriod: LoanInterestPeriod =
@@ -208,6 +218,72 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   const [expandedLoanId, setExpandedLoanId] = useState<string | null>(null);
   const [settlementsByLoan, setSettlementsByLoan] = useState<Record<string, LoanSettlement[]>>({});
   const [loadingSettlementsFor, setLoadingSettlementsFor] = useState<string | null>(null);
+
+  // Super Admin Edit & Delete Modals
+  const [editingContrib, setEditingContrib] = useState<Contribution | null>(null);
+  const [ecMemberName, setEcMemberName] = useState('');
+  const [ecRegion, setEcRegion] = useState<'Angola' | 'Diaspora'>('Angola');
+  const [ecCountry, setEcCountry] = useState('Angola');
+  const [ecCategory, setEcCategory] = useState<ContributionCategory>('Quota Mensal');
+  const [ecAmount, setEcAmount] = useState('');
+  const [ecCurrency, setEcCurrency] = useState<CurrencyCode>('AOA');
+  const [ecDate, setEcDate] = useState('');
+  const [ecFundOrigin, setEcFundOrigin] = useState('');
+  const [ecRef, setEcRef] = useState('');
+  const [ecNotes, setEcNotes] = useState('');
+  const [ecEventId, setEcEventId] = useState('');
+  const [ecStatus, setEcStatus] = useState<'confirmed' | 'pending'>('confirmed');
+
+  const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
+  const [eeTitle, setEeTitle] = useState('');
+  const [eeCategory, setEeCategory] = useState<ExpenseCategory>('Apoio Social');
+  const [eeAmount, setEeAmount] = useState('');
+  const [eeBeneficiary, setEeBeneficiary] = useState('');
+  const [eeDate, setEeDate] = useState('');
+  const [eeNotes, setEeNotes] = useState('');
+  const [eeEventId, setEeEventId] = useState('');
+  const [eeStatus, setEeStatus] = useState<'approved' | 'paid' | 'pending'>('approved');
+
+  const [editingLoan, setEditingLoan] = useState<FamilyLoan | null>(null);
+  const [elType, setElType] = useState<LoanType>('emprestimo_concedido');
+  const [elPartyName, setElPartyName] = useState('');
+  const [elPrincipal, setElPrincipal] = useState('');
+  const [elPaidAmount, setElPaidAmount] = useState('');
+  const [elRate, setElRate] = useState('0');
+  const [elPeriod, setElPeriod] = useState<LoanInterestPeriod>('monthly');
+  const [elDate, setElDate] = useState('');
+  const [elDueDate, setElDueDate] = useState('');
+  const [elFundOrigin, setElFundOrigin] = useState('');
+  const [elPurpose, setElPurpose] = useState('');
+  const [elNotes, setElNotes] = useState('');
+  const [elStatus, setElStatus] = useState<LoanStatus>('active');
+
+  const [editingSettlement, setEditingSettlement] = useState<{
+    loan: FamilyLoan;
+    settlement: LoanSettlement;
+  } | null>(null);
+  const [esAmount, setEsAmount] = useState('');
+  const [esDate, setEsDate] = useState('');
+  const [esMethod, setEsMethod] = useState<LoanPaymentMethod>('Dinheiro');
+  const [esFundOrigin, setEsFundOrigin] = useState('');
+  const [esNotes, setEsNotes] = useState('');
+
+  const [editingEnterprise, setEditingEnterprise] = useState<FamilyEnterprise | null>(null);
+  const [eentName, setEentName] = useState('');
+  const [eentSector, setEentSector] = useState('');
+  const [eentLocation, setEentLocation] = useState('');
+  const [eentInAngola, setEentInAngola] = useState(true);
+  const [eentManager, setEentManager] = useState('');
+  const [eentAnnual, setEentAnnual] = useState('');
+  const [eentStatus, setEentStatus] = useState<'active' | 'planning' | 'paused'>('active');
+  const [eentDesc, setEentDesc] = useState('');
+
+  const [pendingDelete, setPendingDelete] = useState<{
+    kind: 'contribution' | 'expense' | 'loan' | 'settlement' | 'enterprise';
+    id: string;
+    label: string;
+    parentLoan?: FamilyLoan;
+  } | null>(null);
 
   const loanMetricsById = useMemo(() => {
     const map = new Map<string, CalculatedLoanMetrics>();
@@ -466,8 +542,9 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     try {
       const amountAOA = Math.round(numeric * RATES_TO_AOA[cCurrency]);
       const linkedEvent = cEventId ? events.find((ev) => ev.id === cEventId) : undefined;
-      const now = serverTimestamp();
-      const contribRef = await addDoc(collection(db, 'contributions'), {
+      const contribId = makeSafeId('cnt');
+      const statusVal = isTreasurer ? 'confirmed' : 'pending';
+      const plainPayload: Record<string, unknown> = {
         familyId: FAMILY_ID,
         ...(cMemberId ? { memberId: cMemberId } : {}),
         memberName: cleanName,
@@ -486,16 +563,46 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               eventTitle: sanitizeField(linkedEvent.title, 160),
             }
           : {}),
-        status: isTreasurer ? 'confirmed' : 'pending',
+        status: statusVal,
         recordedBy: currentUid,
-        createdAt: now,
-        updatedAt: now,
-      });
+      };
+      const isLiveOnline =
+        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `Contribuição de ${cleanName}`,
+          collectionName: 'contributions',
+          docId: contribId,
+          opType: 'set',
+          payload: plainPayload,
+          timestampFields: ['createdAt', 'updatedAt'],
+        });
+      } else {
+        const now = serverTimestamp();
+        await fastCommit(
+          `Contribuição de ${cleanName}`,
+          `contributions/${contribId}`,
+          setDoc(doc(db, 'contributions', contribId), {
+            ...plainPayload,
+            createdAt: now,
+            updatedAt: now,
+          })
+        );
+      }
+      applyOptimisticCollectionCache<Contribution>('contributions', (prev) => [
+        {
+          id: contribId,
+          ...(plainPayload as Omit<Contribution, 'id'>),
+          createdAt: { seconds: Math.floor(Date.now() / 1000) },
+          updatedAt: { seconds: Math.floor(Date.now() / 1000) },
+        },
+        ...prev.filter((item) => item.id !== contribId),
+      ]);
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'REGISTAR_CONTRIBUICAO',
         `Contribuição de ${cleanName}: ${formatAOA(amountAOA)} (${cCategory})`,
-        contribRef.id
+        contribId
       );
       setShowContribForm(false);
       setCMemberId('');
@@ -517,10 +624,30 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     if (!isTreasurer) return;
     setActionError(null);
     try {
-      await updateDoc(doc(db, 'contributions', contrib.id), {
-        status: 'confirmed',
-        updatedAt: serverTimestamp(),
-      });
+      const isLiveOnline =
+        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `Confirmar contribuição de ${contrib.memberName}`,
+          collectionName: 'contributions',
+          docId: contrib.id,
+          opType: 'update',
+          payload: { status: 'confirmed' },
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          `Confirmar contribuição de ${contrib.memberName}`,
+          `contributions/${contrib.id}`,
+          updateDoc(doc(db, 'contributions', contrib.id), {
+            status: 'confirmed',
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+      applyOptimisticCollectionCache<Contribution>('contributions', (prev) =>
+        prev.map((c) => (c.id === contrib.id ? { ...c, status: 'confirmed' } : c))
+      );
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'CONFIRMAR_CONTRIBUICAO',
@@ -548,8 +675,8 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     setSaving(true);
     try {
       const linkedEvent = eEventId ? events.find((ev) => ev.id === eEventId) : undefined;
-      const now = serverTimestamp();
-      const expRef = await addDoc(collection(db, 'expenses'), {
+      const expId = makeSafeId('exp');
+      const plainPayload: Record<string, unknown> = {
         familyId: FAMILY_ID,
         title: cleanTitle,
         category: eCategory,
@@ -565,14 +692,44 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             }
           : {}),
         recordedBy: currentUid,
-        createdAt: now,
-        updatedAt: now,
-      });
+      };
+      const isLiveOnline =
+        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `Despesa "${cleanTitle}"`,
+          collectionName: 'expenses',
+          docId: expId,
+          opType: 'set',
+          payload: plainPayload,
+          timestampFields: ['createdAt', 'updatedAt'],
+        });
+      } else {
+        const now = serverTimestamp();
+        await fastCommit(
+          `Despesa "${cleanTitle}"`,
+          `expenses/${expId}`,
+          setDoc(doc(db, 'expenses', expId), {
+            ...plainPayload,
+            createdAt: now,
+            updatedAt: now,
+          })
+        );
+      }
+      applyOptimisticCollectionCache<Expense>('expenses', (prev) => [
+        {
+          id: expId,
+          ...(plainPayload as Omit<Expense, 'id'>),
+          createdAt: { seconds: Math.floor(Date.now() / 1000) },
+          updatedAt: { seconds: Math.floor(Date.now() / 1000) },
+        },
+        ...prev.filter((item) => item.id !== expId),
+      ]);
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'REGISTAR_DESPESA',
         `Despesa registada: "${cleanTitle}" (${formatAOA(numeric)}) · Beneficiário: ${cleanBen}`,
-        expRef.id
+        expId
       );
       setShowExpenseForm(false);
       setETitle('');
@@ -593,10 +750,30 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     if (!isTreasurer || expense.status === 'paid') return;
     setActionError(null);
     try {
-      await updateDoc(doc(db, 'expenses', expense.id), {
-        status: 'paid',
-        updatedAt: serverTimestamp(),
-      });
+      const isLiveOnline =
+        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `Pagar despesa "${expense.title}"`,
+          collectionName: 'expenses',
+          docId: expense.id,
+          opType: 'update',
+          payload: { status: 'paid' },
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          `Pagar despesa "${expense.title}"`,
+          `expenses/${expense.id}`,
+          updateDoc(doc(db, 'expenses', expense.id), {
+            status: 'paid',
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+      applyOptimisticCollectionCache<Expense>('expenses', (prev) =>
+        prev.map((item) => (item.id === expense.id ? { ...item, status: 'paid' } : item))
+      );
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'PAGAR_DESPESA',
@@ -618,8 +795,8 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     if (!entName.trim() || !entManager.trim() || Number.isNaN(numeric) || numeric < 0) return;
     setSaving(true);
     try {
-      const now = serverTimestamp();
-      await addDoc(collection(db, 'enterprises'), {
+      const entId = makeSafeId('ent');
+      const plainPayload: Record<string, unknown> = {
         familyId: FAMILY_ID,
         name: sanitizeField(entName, 140),
         sector: sanitizeField(entSector || 'Comércio & Serviços', 80),
@@ -630,9 +807,45 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         status: 'active',
         ...(entDesc.trim() ? { description: sanitizeField(entDesc, 500) } : {}),
         createdBy: currentUid,
-        createdAt: now,
-        updatedAt: now,
-      });
+      };
+      const isLiveOnline =
+        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `Nova empresa "${plainPayload.name}"`,
+          collectionName: 'enterprises',
+          docId: entId,
+          opType: 'set',
+          payload: plainPayload,
+          timestampFields: ['createdAt', 'updatedAt'],
+        });
+      } else {
+        const now = serverTimestamp();
+        await fastCommit(
+          `Nova empresa "${plainPayload.name}"`,
+          `enterprises/${entId}`,
+          setDoc(doc(db, 'enterprises', entId), {
+            ...plainPayload,
+            createdAt: now,
+            updatedAt: now,
+          })
+        );
+      }
+      applyOptimisticCollectionCache<FamilyEnterprise>('enterprises', (prev) => [
+        {
+          id: entId,
+          ...(plainPayload as Omit<FamilyEnterprise, 'id'>),
+          createdAt: { seconds: Math.floor(Date.now() / 1000) },
+          updatedAt: { seconds: Math.floor(Date.now() / 1000) },
+        },
+        ...prev.filter((item) => item.id !== entId),
+      ]);
+      void recordAuditLog(
+        { uid: currentUid, displayName: currentUserName, role: userRole },
+        'CRIAR_EMPRESA',
+        `Empresa familiar registada: "${plainPayload.name}"`,
+        entId
+      );
       setShowEntForm(false);
       setEntName('');
       setEntSector('');
@@ -1038,6 +1251,784 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         OperationType.WRITE,
         `loans/${settlingLoan.id}/settlements`
       );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // =========================================================================
+  // SUPER ADMIN: Edit & Delete Handlers across Treasury Records
+  // =========================================================================
+  const openEditContribModal = (c: Contribution) => {
+    if (!isSuperAdmin) return;
+    setEditingContrib(c);
+    setEcMemberName(c.memberName);
+    setEcRegion(c.originRegion);
+    setEcCountry(c.country);
+    setEcCategory(c.category);
+    setEcAmount(String(c.amount));
+    setEcCurrency(c.currency);
+    setEcDate(c.date);
+    setEcFundOrigin(c.fundOrigin || '');
+    setEcRef(c.reference || '');
+    setEcNotes(c.notes || '');
+    setEcEventId(c.eventId || '');
+    setEcStatus(c.status);
+    setActionError(null);
+  };
+
+  const handleSaveEditContrib = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || !editingContrib) return;
+    const numeric = Number(ecAmount);
+    const cleanName = sanitizeField(ecMemberName, FIELD_LIMITS.fullName);
+    const cleanOrigin = sanitizeField(ecFundOrigin, FIELD_LIMITS.fundOrigin);
+    if (cleanName.length < 2 || Number.isNaN(numeric) || numeric <= 0) {
+      setActionError('Indique um nome de contribuinte válido e valor positivo.');
+      return;
+    }
+    setSaving(true);
+    try {
+      const amountAOA = Math.round(numeric * RATES_TO_AOA[ecCurrency]);
+      const linkedEvent = ecEventId ? events.find((ev) => ev.id === ecEventId) : undefined;
+      const cleanRef = sanitizeField(ecRef, 80);
+      const cleanNotes = sanitizeField(ecNotes, 300);
+      const cleanCountry = sanitizeField(ecCountry, FIELD_LIMITS.country) || 'Angola';
+
+      const isLiveOnline =
+        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `Edição da contribuição de ${cleanName}`,
+          collectionName: 'contributions',
+          docId: editingContrib.id,
+          opType: 'update',
+          payload: {
+            memberName: cleanName,
+            originRegion: ecRegion,
+            country: cleanCountry,
+            category: ecCategory,
+            amount: numeric,
+            currency: ecCurrency,
+            amountAOA,
+            date: ecDate,
+            status: ecStatus,
+            fundOrigin: cleanOrigin || '__deleteField__',
+            reference: cleanRef || '__deleteField__',
+            notes: cleanNotes || '__deleteField__',
+            eventId: linkedEvent ? linkedEvent.id : '__deleteField__',
+            eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : '__deleteField__',
+          },
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          `Edição da contribuição de ${cleanName}`,
+          `contributions/${editingContrib.id}`,
+          updateDoc(doc(db, 'contributions', editingContrib.id), {
+            memberName: cleanName,
+            originRegion: ecRegion,
+            country: cleanCountry,
+            category: ecCategory,
+            amount: numeric,
+            currency: ecCurrency,
+            amountAOA,
+            date: ecDate,
+            status: ecStatus,
+            fundOrigin: cleanOrigin ? cleanOrigin : deleteField(),
+            reference: cleanRef ? cleanRef : deleteField(),
+            notes: cleanNotes ? cleanNotes : deleteField(),
+            eventId: linkedEvent ? linkedEvent.id : deleteField(),
+            eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : deleteField(),
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+
+      applyOptimisticCollectionCache<Contribution>('contributions', (prev) =>
+        prev.map((item) =>
+          item.id === editingContrib.id
+            ? {
+                ...item,
+                memberName: cleanName,
+                originRegion: ecRegion,
+                country: cleanCountry,
+                category: ecCategory,
+                amount: numeric,
+                currency: ecCurrency,
+                amountAOA,
+                date: ecDate,
+                status: ecStatus,
+                fundOrigin: cleanOrigin || undefined,
+                reference: cleanRef || undefined,
+                notes: cleanNotes || undefined,
+                eventId: linkedEvent?.id,
+                eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : undefined,
+              }
+            : item
+        )
+      );
+
+      void recordAuditLog(
+        { uid: currentUid, displayName: currentUserName, role: userRole },
+        'EDITAR_CONTRIBUICAO',
+        `Admin editou contribuição de ${cleanName}: ${formatAOA(amountAOA)} (${ecStatus})`,
+        editingContrib.id
+      );
+      setEditingContrib(null);
+      setActionSuccess('Contribuição atualizada com sucesso.');
+    } catch (error) {
+      setActionError('Não foi possível atualizar esta contribuição.');
+      handleFirestoreError(error, OperationType.UPDATE, `contributions/${editingContrib.id}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openEditExpenseModal = (ex: Expense) => {
+    if (!isSuperAdmin) return;
+    setEditingExpense(ex);
+    setEeTitle(ex.title);
+    setEeCategory(ex.category);
+    setEeAmount(String(ex.amountAOA));
+    setEeBeneficiary(ex.beneficiary);
+    setEeDate(ex.date);
+    setEeNotes(ex.notes || '');
+    setEeEventId(ex.eventId || '');
+    setEeStatus(ex.status);
+    setActionError(null);
+  };
+
+  const handleSaveEditExpense = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || !editingExpense) return;
+    const numeric = Number(eeAmount);
+    const cleanTitle = sanitizeField(eeTitle, 140);
+    const cleanBen = sanitizeField(eeBeneficiary, 140);
+    if (cleanTitle.length < 3 || cleanBen.length < 2 || Number.isNaN(numeric) || numeric <= 0) {
+      setActionError('Indique título, beneficiário válidos e valor positivo.');
+      return;
+    }
+    setSaving(true);
+    try {
+      const linkedEvent = eeEventId ? events.find((ev) => ev.id === eeEventId) : undefined;
+      const cleanNotes = sanitizeField(eeNotes, FIELD_LIMITS.notes);
+      const isLiveOnline =
+        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `Edição do gasto "${cleanTitle}"`,
+          collectionName: 'expenses',
+          docId: editingExpense.id,
+          opType: 'update',
+          payload: {
+            title: cleanTitle,
+            category: eeCategory,
+            amountAOA: numeric,
+            date: eeDate,
+            beneficiary: cleanBen,
+            status: eeStatus,
+            notes: cleanNotes || '__deleteField__',
+            eventId: linkedEvent ? linkedEvent.id : '__deleteField__',
+            eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : '__deleteField__',
+          },
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          `Edição do gasto "${cleanTitle}"`,
+          `expenses/${editingExpense.id}`,
+          updateDoc(doc(db, 'expenses', editingExpense.id), {
+            title: cleanTitle,
+            category: eeCategory,
+            amountAOA: numeric,
+            date: eeDate,
+            beneficiary: cleanBen,
+            status: eeStatus,
+            notes: cleanNotes ? cleanNotes : deleteField(),
+            eventId: linkedEvent ? linkedEvent.id : deleteField(),
+            eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : deleteField(),
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+      applyOptimisticCollectionCache<Expense>('expenses', (prev) =>
+        prev.map((item) =>
+          item.id === editingExpense.id
+            ? {
+                ...item,
+                title: cleanTitle,
+                category: eeCategory,
+                amountAOA: numeric,
+                date: eeDate,
+                beneficiary: cleanBen,
+                status: eeStatus,
+                notes: cleanNotes || undefined,
+                eventId: linkedEvent?.id,
+                eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : undefined,
+              }
+            : item
+        )
+      );
+      void recordAuditLog(
+        { uid: currentUid, displayName: currentUserName, role: userRole },
+        'EDITAR_DESPESA',
+        `Admin editou gasto "${cleanTitle}": ${formatAOA(numeric)} (${eeStatus})`,
+        editingExpense.id
+      );
+      setEditingExpense(null);
+      setActionSuccess('Gasto atualizado com sucesso.');
+    } catch (error) {
+      setActionError('Não foi possível atualizar o gasto.');
+      handleFirestoreError(error, OperationType.UPDATE, `expenses/${editingExpense.id}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openEditLoanModal = (loan: FamilyLoan) => {
+    if (!isSuperAdmin) return;
+    setEditingLoan(loan);
+    setElType(loan.loanType);
+    setElPartyName(loan.partyName);
+    setElPrincipal(String(loan.principalAOA));
+    setElPaidAmount(String(loan.paidAmountAOA || 0));
+    setElRate(String(loan.interestRatePercent ?? defaultInterestRate));
+    setElPeriod(loan.interestPeriod || defaultInterestPeriod);
+    setElDate(loan.date);
+    setElDueDate(loan.dueDate || '');
+    setElFundOrigin(loan.fundOrigin || '');
+    setElPurpose(loan.purpose);
+    setElNotes(loan.notes || '');
+    setElStatus(loan.status);
+    setActionError(null);
+  };
+
+  const handleSaveEditLoan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || !editingLoan) return;
+    const cleanParty = sanitizeField(elPartyName, 140);
+    const cleanPurpose = sanitizeField(elPurpose, 200);
+    const cleanOrigin = sanitizeField(elFundOrigin, FIELD_LIMITS.fundOrigin);
+    const cleanNotes = sanitizeField(elNotes, FIELD_LIMITS.notes);
+    const principal = Number(elPrincipal);
+    const paid = Math.max(0, Number(elPaidAmount) || 0);
+    const safeRate = Math.round(Math.min(100, Math.max(0, Number(elRate) || 0)) * 100) / 100;
+    if (cleanParty.length < 2 || cleanPurpose.length < 2 || Number.isNaN(principal) || principal <= 0) {
+      setActionError('Indique mutuário/credor, finalidade e valor principal positivos.');
+      return;
+    }
+    const nextRemaining =
+      elStatus === 'settled' ? 0 : Math.max(0, Math.round((principal - paid) * 100) / 100);
+    setSaving(true);
+    try {
+      const isLiveOnline =
+        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `Edição de empréstimo (${cleanParty})`,
+          collectionName: 'loans',
+          docId: editingLoan.id,
+          opType: 'update',
+          payload: {
+            loanType: elType,
+            partyName: cleanParty,
+            principalAOA: principal,
+            paidAmountAOA: paid,
+            remainingAmountAOA: nextRemaining,
+            interestRatePercent: safeRate,
+            interestPeriod: elPeriod,
+            date: elDate,
+            dueDate: elDueDate || '__deleteField__',
+            fundOrigin: cleanOrigin || '__deleteField__',
+            purpose: cleanPurpose,
+            notes: cleanNotes || '__deleteField__',
+            status: elStatus,
+            ...(elStatus === 'settled'
+              ? { settledDate: editingLoan.settledDate || new Date().toISOString().slice(0, 10) }
+              : { settledDate: '__deleteField__' }),
+          },
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          `Edição de empréstimo (${cleanParty})`,
+          `loans/${editingLoan.id}`,
+          updateDoc(doc(db, 'loans', editingLoan.id), {
+            loanType: elType,
+            partyName: cleanParty,
+            principalAOA: principal,
+            paidAmountAOA: paid,
+            remainingAmountAOA: nextRemaining,
+            interestRatePercent: safeRate,
+            interestPeriod: elPeriod,
+            date: elDate,
+            dueDate: elDueDate ? elDueDate : deleteField(),
+            fundOrigin: cleanOrigin ? cleanOrigin : deleteField(),
+            purpose: cleanPurpose,
+            notes: cleanNotes ? cleanNotes : deleteField(),
+            status: elStatus,
+            settledDate:
+              elStatus === 'settled'
+                ? editingLoan.settledDate || new Date().toISOString().slice(0, 10)
+                : deleteField(),
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+      applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
+        prev.map((item) =>
+          item.id === editingLoan.id
+            ? {
+                ...item,
+                loanType: elType,
+                partyName: cleanParty,
+                principalAOA: principal,
+                paidAmountAOA: paid,
+                remainingAmountAOA: nextRemaining,
+                interestRatePercent: safeRate,
+                interestPeriod: elPeriod,
+                date: elDate,
+                dueDate: elDueDate || undefined,
+                fundOrigin: cleanOrigin || undefined,
+                purpose: cleanPurpose,
+                notes: cleanNotes || undefined,
+                status: elStatus,
+              }
+            : item
+        )
+      );
+      void recordAuditLog(
+        { uid: currentUid, displayName: currentUserName, role: userRole },
+        'EDITAR_EMPRESTIMO',
+        `Admin editou empréstimo/dívida de ${cleanParty}: ${formatAOA(principal)}`,
+        editingLoan.id
+      );
+      setEditingLoan(null);
+      setActionSuccess('Registo de empréstimo/dívida atualizado com sucesso.');
+    } catch (error) {
+      setActionError('Não foi possível atualizar o empréstimo/dívida.');
+      handleFirestoreError(error, OperationType.UPDATE, `loans/${editingLoan.id}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openEditSettlementModal = (loan: FamilyLoan, st: LoanSettlement) => {
+    if (!isSuperAdmin) return;
+    setEditingSettlement({ loan, settlement: st });
+    setEsAmount(String(st.amountAOA));
+    setEsDate(st.date);
+    setEsMethod(st.paymentMethod);
+    setEsFundOrigin(st.fundOrigin || '');
+    setEsNotes(st.notes || '');
+    setActionError(null);
+  };
+
+  const recalculateLoanTotalsFromSettlements = (
+    loan: FamilyLoan,
+    updatedList: LoanSettlement[]
+  ) => {
+    const totalPaid = Math.round(
+      updatedList.reduce((sum, item) => sum + (Number(item.amountAOA) || 0), 0) * 100
+    ) / 100;
+    const totalPrincipalPaid = updatedList.reduce(
+      (sum, item) => sum + (Number(item.principalPortionAOA ?? item.amountAOA) || 0),
+      0
+    );
+    const nextRemaining = Math.max(
+      0,
+      Math.round((loan.principalAOA - totalPrincipalPaid) * 100) / 100
+    );
+    const nextStatus: LoanStatus =
+      nextRemaining <= 0.01 ? 'settled' : totalPaid > 0 ? 'partially_paid' : 'active';
+    const latestDate = updatedList
+      .map((s) => s.date)
+      .filter(Boolean)
+      .sort()
+      .pop();
+    return {
+      paidAmountAOA: totalPaid,
+      remainingAmountAOA: nextRemaining,
+      status: nextStatus,
+      settledDate: nextStatus === 'settled' ? latestDate || loan.settledDate || new Date().toISOString().slice(0, 10) : undefined,
+    };
+  };
+
+  const handleSaveEditSettlement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || !editingSettlement) return;
+    const { loan, settlement } = editingSettlement;
+    const numeric = Number(esAmount);
+    if (Number.isNaN(numeric) || numeric <= 0) {
+      setActionError('O valor da liquidação deve ser superior a zero.');
+      return;
+    }
+    const cleanOrigin = sanitizeField(esFundOrigin, FIELD_LIMITS.fundOrigin);
+    const cleanNotes = sanitizeField(esNotes, 300);
+    setSaving(true);
+    try {
+      const prevInterest = Number(settlement.interestPortionAOA || 0);
+      const nextInterest = Math.min(prevInterest, numeric);
+      const nextPrincipal = Math.round(Math.max(0, numeric - nextInterest) * 100) / 100;
+
+      const currentList = settlementsByLoan[loan.id] || [];
+      const nextList = currentList.map((item) =>
+        item.id === settlement.id
+          ? {
+              ...item,
+              amountAOA: numeric,
+              principalPortionAOA: nextPrincipal,
+              interestPortionAOA: nextInterest,
+              date: esDate,
+              paymentMethod: esMethod,
+              fundOrigin: cleanOrigin || undefined,
+              notes: cleanNotes || undefined,
+            }
+          : item
+      );
+      const recalc = recalculateLoanTotalsFromSettlements(loan, nextList);
+
+      const isLiveOnline =
+        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `Edição de liquidação (${loan.partyName})`,
+          collectionName: `loans/${loan.id}/settlements`,
+          docId: settlement.id,
+          opType: 'update',
+          payload: {
+            amountAOA: numeric,
+            principalPortionAOA: nextPrincipal,
+            interestPortionAOA: nextInterest,
+            date: esDate,
+            paymentMethod: esMethod,
+            fundOrigin: cleanOrigin || '__deleteField__',
+            notes: cleanNotes || '__deleteField__',
+          },
+          timestampFields: [],
+        });
+        enqueueOfflineReplay({
+          label: `Recálculo de empréstimo (${loan.partyName})`,
+          collectionName: 'loans',
+          docId: loan.id,
+          opType: 'update',
+          payload: {
+            paidAmountAOA: recalc.paidAmountAOA,
+            remainingAmountAOA: recalc.remainingAmountAOA,
+            status: recalc.status,
+            settledDate: recalc.settledDate || '__deleteField__',
+          },
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'loans', loan.id, 'settlements', settlement.id), {
+          amountAOA: numeric,
+          principalPortionAOA: nextPrincipal,
+          interestPortionAOA: nextInterest,
+          date: esDate,
+          paymentMethod: esMethod,
+          fundOrigin: cleanOrigin ? cleanOrigin : deleteField(),
+          notes: cleanNotes ? cleanNotes : deleteField(),
+        });
+        batch.update(doc(db, 'loans', loan.id), {
+          paidAmountAOA: recalc.paidAmountAOA,
+          remainingAmountAOA: recalc.remainingAmountAOA,
+          status: recalc.status,
+          settledDate: recalc.settledDate ? recalc.settledDate : deleteField(),
+          updatedAt: serverTimestamp(),
+        });
+        await fastCommit(`Edição de liquidação (${loan.partyName})`, `loans/${loan.id}`, batch.commit());
+      }
+
+      setSettlementsByLoan((prev) => ({ ...prev, [loan.id]: nextList }));
+      applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
+        prev.map((item) => (item.id === loan.id ? { ...item, ...recalc } : item))
+      );
+      void recordAuditLog(
+        { uid: currentUid, displayName: currentUserName, role: userRole },
+        'EDITAR_LIQUIDACAO',
+        `Admin editou liquidação de ${loan.partyName}: ${formatAOA(numeric)}`,
+        settlement.id
+      );
+      setEditingSettlement(null);
+      setActionSuccess('Liquidação atualizada e saldo do empréstimo recalculado.');
+    } catch (error) {
+      setActionError('Não foi possível editar esta liquidação.');
+      handleFirestoreError(error, OperationType.UPDATE, `loans/${loan.id}/settlements/${settlement.id}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openEditEnterpriseModal = (ent: FamilyEnterprise) => {
+    if (!isSuperAdmin) return;
+    setEditingEnterprise(ent);
+    setEentName(ent.name);
+    setEentSector(ent.sector);
+    setEentLocation(ent.location);
+    setEentInAngola(ent.inAngola);
+    setEentManager(ent.managerName);
+    setEentAnnual(String(ent.annualContributionAOA));
+    setEentStatus(ent.status);
+    setEentDesc(ent.description || '');
+    setActionError(null);
+  };
+
+  const handleSaveEditEnterprise = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || !editingEnterprise) return;
+    const numeric = Number(eentAnnual || 0);
+    const cleanName = sanitizeField(eentName, 140);
+    const cleanSector = sanitizeField(eentSector || 'Comércio & Serviços', 80);
+    const cleanLoc = sanitizeField(eentLocation, 120);
+    const cleanManager = sanitizeField(eentManager, 120);
+    const cleanDesc = sanitizeField(eentDesc, 500);
+    if (cleanName.length < 2 || cleanManager.length < 2 || Number.isNaN(numeric) || numeric < 0) {
+      setActionError('Indique nome da empresa, gestor válidos e valor anual não negativo.');
+      return;
+    }
+    setSaving(true);
+    try {
+      const isLiveOnline =
+        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `Edição da empresa "${cleanName}"`,
+          collectionName: 'enterprises',
+          docId: editingEnterprise.id,
+          opType: 'update',
+          payload: {
+            name: cleanName,
+            sector: cleanSector,
+            location: cleanLoc,
+            inAngola: eentInAngola,
+            managerName: cleanManager,
+            annualContributionAOA: numeric,
+            status: eentStatus,
+            description: cleanDesc || '__deleteField__',
+          },
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          `Edição da empresa "${cleanName}"`,
+          `enterprises/${editingEnterprise.id}`,
+          updateDoc(doc(db, 'enterprises', editingEnterprise.id), {
+            name: cleanName,
+            sector: cleanSector,
+            location: cleanLoc,
+            inAngola: eentInAngola,
+            managerName: cleanManager,
+            annualContributionAOA: numeric,
+            status: eentStatus,
+            description: cleanDesc ? cleanDesc : deleteField(),
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+      applyOptimisticCollectionCache<FamilyEnterprise>('enterprises', (prev) =>
+        prev.map((item) =>
+          item.id === editingEnterprise.id
+            ? {
+                ...item,
+                name: cleanName,
+                sector: cleanSector,
+                location: cleanLoc,
+                inAngola: eentInAngola,
+                managerName: cleanManager,
+                annualContributionAOA: numeric,
+                status: eentStatus,
+                description: cleanDesc || undefined,
+              }
+            : item
+        )
+      );
+      void recordAuditLog(
+        { uid: currentUid, displayName: currentUserName, role: userRole },
+        'EDITAR_EMPRESA',
+        `Admin editou empresa familiar "${cleanName}"`,
+        editingEnterprise.id
+      );
+      setEditingEnterprise(null);
+      setActionSuccess('Empresa familiar atualizada com sucesso.');
+    } catch (error) {
+      setActionError('Não foi possível atualizar esta empresa.');
+      handleFirestoreError(error, OperationType.UPDATE, `enterprises/${editingEnterprise.id}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleConfirmPendingDelete = async () => {
+    if (!isSuperAdmin || !pendingDelete) return;
+    const target = pendingDelete;
+    setSaving(true);
+    setActionError(null);
+    try {
+      const isLiveOnline =
+        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      if (target.kind === 'contribution') {
+        if (!isLiveOnline) {
+          enqueueOfflineReplay({
+            label: `Remoção de contribuição (${target.label})`,
+            collectionName: 'contributions',
+            docId: target.id,
+            opType: 'delete',
+            payload: {},
+          });
+        } else {
+          await fastCommit(
+            `Remoção de contribuição (${target.label})`,
+            `contributions/${target.id}`,
+            deleteDoc(doc(db, 'contributions', target.id))
+          );
+        }
+        applyOptimisticCollectionCache<Contribution>('contributions', (prev) =>
+          prev.filter((item) => item.id !== target.id)
+        );
+        void recordAuditLog(
+          { uid: currentUid, displayName: currentUserName, role: userRole },
+          'ELIMINAR_CONTRIBUICAO',
+          `Admin eliminou contribuição: ${target.label}`,
+          target.id
+        );
+      } else if (target.kind === 'expense') {
+        if (!isLiveOnline) {
+          enqueueOfflineReplay({
+            label: `Remoção de despesa (${target.label})`,
+            collectionName: 'expenses',
+            docId: target.id,
+            opType: 'delete',
+            payload: {},
+          });
+        } else {
+          await fastCommit(
+            `Remoção de despesa (${target.label})`,
+            `expenses/${target.id}`,
+            deleteDoc(doc(db, 'expenses', target.id))
+          );
+        }
+        applyOptimisticCollectionCache<Expense>('expenses', (prev) =>
+          prev.filter((item) => item.id !== target.id)
+        );
+        void recordAuditLog(
+          { uid: currentUid, displayName: currentUserName, role: userRole },
+          'ELIMINAR_DESPESA',
+          `Admin eliminou despesa: ${target.label}`,
+          target.id
+        );
+      } else if (target.kind === 'enterprise') {
+        if (!isLiveOnline) {
+          enqueueOfflineReplay({
+            label: `Remoção de empresa (${target.label})`,
+            collectionName: 'enterprises',
+            docId: target.id,
+            opType: 'delete',
+            payload: {},
+          });
+        } else {
+          await fastCommit(
+            `Remoção de empresa (${target.label})`,
+            `enterprises/${target.id}`,
+            deleteDoc(doc(db, 'enterprises', target.id))
+          );
+        }
+        applyOptimisticCollectionCache<FamilyEnterprise>('enterprises', (prev) =>
+          prev.filter((item) => item.id !== target.id)
+        );
+        void recordAuditLog(
+          { uid: currentUid, displayName: currentUserName, role: userRole },
+          'ELIMINAR_EMPRESA',
+          `Admin eliminou empresa: ${target.label}`,
+          target.id
+        );
+      } else if (target.kind === 'loan') {
+        if (!isLiveOnline) {
+          enqueueOfflineReplay({
+            label: `Remoção de empréstimo (${target.label})`,
+            collectionName: 'loans',
+            docId: target.id,
+            opType: 'delete',
+            payload: {},
+          });
+        } else {
+          const stlSnap = await getDocs(
+            query(
+              collection(db, 'loans', target.id, 'settlements'),
+              where('familyId', '==', FAMILY_ID),
+              limit(200)
+            )
+          );
+          const batch = writeBatch(db);
+          stlSnap.docs.forEach((d) => batch.delete(d.ref));
+          batch.delete(doc(db, 'loans', target.id));
+          await fastCommit(`Remoção de empréstimo (${target.label})`, `loans/${target.id}`, batch.commit());
+        }
+        applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
+          prev.filter((item) => item.id !== target.id)
+        );
+        void recordAuditLog(
+          { uid: currentUid, displayName: currentUserName, role: userRole },
+          'ELIMINAR_EMPRESTIMO',
+          `Admin eliminou empréstimo/dívida: ${target.label}`,
+          target.id
+        );
+      } else if (target.kind === 'settlement' && target.parentLoan) {
+        const loan = target.parentLoan;
+        const nextList = (settlementsByLoan[loan.id] || []).filter((s) => s.id !== target.id);
+        const recalc = recalculateLoanTotalsFromSettlements(loan, nextList);
+        if (!isLiveOnline) {
+          enqueueOfflineReplay({
+            label: `Remoção de liquidação (${target.label})`,
+            collectionName: `loans/${loan.id}/settlements`,
+            docId: target.id,
+            opType: 'delete',
+            payload: {},
+          });
+          enqueueOfflineReplay({
+            label: `Recálculo de empréstimo (${loan.partyName})`,
+            collectionName: 'loans',
+            docId: loan.id,
+            opType: 'update',
+            payload: {
+              paidAmountAOA: recalc.paidAmountAOA,
+              remainingAmountAOA: recalc.remainingAmountAOA,
+              status: recalc.status,
+              settledDate: recalc.settledDate || '__deleteField__',
+            },
+            timestampFields: ['updatedAt'],
+          });
+        } else {
+          const batch = writeBatch(db);
+          batch.delete(doc(db, 'loans', loan.id, 'settlements', target.id));
+          batch.update(doc(db, 'loans', loan.id), {
+            paidAmountAOA: recalc.paidAmountAOA,
+            remainingAmountAOA: recalc.remainingAmountAOA,
+            status: recalc.status,
+            settledDate: recalc.settledDate ? recalc.settledDate : deleteField(),
+            updatedAt: serverTimestamp(),
+          });
+          await fastCommit(`Remoção de liquidação`, `loans/${loan.id}`, batch.commit());
+        }
+        setSettlementsByLoan((prev) => ({ ...prev, [loan.id]: nextList }));
+        applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
+          prev.map((item) => (item.id === loan.id ? { ...item, ...recalc } : item))
+        );
+        void recordAuditLog(
+          { uid: currentUid, displayName: currentUserName, role: userRole },
+          'ELIMINAR_LIQUIDACAO',
+          `Admin eliminou liquidação de ${loan.partyName}: ${target.label}`,
+          target.id
+        );
+      }
+
+      setPendingDelete(null);
+      setActionSuccess('Registo eliminado com sucesso.');
+    } catch (error) {
+      setActionError('Não foi possível eliminar este registo financeiro.');
+      handleFirestoreError(error, OperationType.DELETE, `${target.kind}/${target.id}`);
     } finally {
       setSaving(false);
     }
@@ -1626,18 +2617,47 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                         )}
                       </td>
                       <td className="py-3 px-4 text-right">
-                        {c.status === 'pending' && isTreasurer ? (
-                          <button
-                            type="button"
-                            onClick={() => void handleConfirmContribution(c)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-700 text-xs font-semibold hover:bg-emerald-100"
-                          >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Confirmar</span>
-                          </button>
-                        ) : (
-                          <span className="text-xs text-slate-400">—</span>
-                        )}
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {c.status === 'pending' && isTreasurer && (
+                            <button
+                              type="button"
+                              onClick={() => void handleConfirmContribution(c)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-700 text-xs font-semibold hover:bg-emerald-100"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Confirmar</span>
+                            </button>
+                          )}
+                          {isSuperAdmin && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditContribModal(c)}
+                                title="Editar contribuição (Admin)"
+                                className="p-1.5 rounded-md text-slate-500 hover:text-[#155EEF] hover:bg-blue-50"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPendingDelete({
+                                    kind: 'contribution',
+                                    id: c.id,
+                                    label: `${c.memberName} (${formatAOA(c.amountAOA)})`,
+                                  })
+                                }
+                                title="Eliminar contribuição (Admin)"
+                                className="p-1.5 rounded-md text-slate-500 hover:text-red-600 hover:bg-red-50"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
+                          {!(c.status === 'pending' && isTreasurer) && !isSuperAdmin && (
+                            <span className="text-xs text-slate-400">—</span>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -1857,17 +2877,46 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                         )}
                       </td>
                       <td className="py-3 px-4 text-right">
-                        {ex.status !== 'paid' && isTreasurer ? (
-                          <button
-                            type="button"
-                            onClick={() => void handleMarkExpensePaid(ex)}
-                            className="px-2.5 py-1 rounded-md bg-blue-50 text-[#155EEF] text-xs font-semibold hover:bg-blue-100"
-                          >
-                            Marcar Pago
-                          </button>
-                        ) : (
-                          <span className="text-xs text-slate-400">—</span>
-                        )}
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {ex.status !== 'paid' && isTreasurer && (
+                            <button
+                              type="button"
+                              onClick={() => void handleMarkExpensePaid(ex)}
+                              className="px-2.5 py-1 rounded-md bg-blue-50 text-[#155EEF] text-xs font-semibold hover:bg-blue-100"
+                            >
+                              Marcar Pago
+                            </button>
+                          )}
+                          {isSuperAdmin && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditExpenseModal(ex)}
+                                title="Editar despesa (Admin)"
+                                className="p-1.5 rounded-md text-slate-500 hover:text-[#155EEF] hover:bg-blue-50"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPendingDelete({
+                                    kind: 'expense',
+                                    id: ex.id,
+                                    label: `${ex.title} (${formatAOA(ex.amountAOA)})`,
+                                  })
+                                }
+                                title="Eliminar despesa (Admin)"
+                                className="p-1.5 rounded-md text-slate-500 hover:text-red-600 hover:bg-red-50"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
+                          {!(ex.status !== 'paid' && isTreasurer) && !isSuperAdmin && (
+                            <span className="text-xs text-slate-400">—</span>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -2366,6 +3415,32 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                           <ChevronDown className="w-3.5 h-3.5" />
                         )}
                       </button>
+                      {isSuperAdmin && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => openEditLoanModal(loan)}
+                            title="Editar empréstimo/dívida (Admin)"
+                            className="p-2 rounded-lg border border-slate-200 text-slate-600 hover:text-[#155EEF] hover:bg-blue-50"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPendingDelete({
+                                kind: 'loan',
+                                id: loan.id,
+                                label: `${loan.partyName} (${formatAOA(loan.principalAOA)})`,
+                              })
+                            }
+                            title="Eliminar empréstimo/dívida (Admin)"
+                            className="p-2 rounded-lg border border-slate-200 text-slate-600 hover:text-red-600 hover:bg-red-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
 
@@ -2458,8 +3533,37 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                                   <div className="text-slate-500 mt-0.5">{st.notes}</div>
                                 )}
                               </div>
-                              <div className="font-mono font-bold text-emerald-700 tabular-nums">
-                                +{formatAOA(st.amountAOA)}
+                              <div className="flex items-center gap-2">
+                                <div className="font-mono font-bold text-emerald-700 tabular-nums">
+                                  +{formatAOA(st.amountAOA)}
+                                </div>
+                                {isSuperAdmin && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditSettlementModal(loan, st)}
+                                      title="Editar liquidação (Admin)"
+                                      className="p-1 rounded text-slate-500 hover:text-[#155EEF] hover:bg-blue-50"
+                                    >
+                                      <Edit3 className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setPendingDelete({
+                                          kind: 'settlement',
+                                          id: st.id,
+                                          label: `${st.date} (${formatAOA(st.amountAOA)})`,
+                                          parentLoan: loan,
+                                        })
+                                      }
+                                      title="Eliminar liquidação (Admin)"
+                                      className="p-1 rounded text-slate-500 hover:text-red-600 hover:bg-red-50"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </>
+                                )}
                               </div>
                             </div>
                           ))}
@@ -2610,13 +3714,41 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                       <span>{ent.location}</span>
                     </p>
                   </div>
-                  <span className="text-xs font-semibold text-emerald-700">
-                    {ent.status === 'active'
-                      ? 'Ativa'
-                      : ent.status === 'planning'
-                      ? 'Em Planeamento'
-                      : 'Pausada'}
-                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-xs font-semibold text-emerald-700">
+                      {ent.status === 'active'
+                        ? 'Ativa'
+                        : ent.status === 'planning'
+                        ? 'Em Planeamento'
+                        : 'Pausada'}
+                    </span>
+                    {isSuperAdmin && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openEditEnterpriseModal(ent)}
+                          title="Editar empresa (Admin)"
+                          className="p-1 rounded text-slate-500 hover:text-[#155EEF] hover:bg-blue-50"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPendingDelete({
+                              kind: 'enterprise',
+                              id: ent.id,
+                              label: ent.name,
+                            })
+                          }
+                          title="Eliminar empresa (Admin)"
+                          className="p-1 rounded text-slate-500 hover:text-red-600 hover:bg-red-50"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
                 {ent.description && (
                   <p className="text-sm text-slate-600 leading-relaxed">{ent.description}</p>
@@ -2993,6 +4125,738 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           </div>
         );
       })()}
+
+      {/* SUPER ADMIN EDIT CONTRIBUTION MODAL */}
+      {isSuperAdmin && editingContrib && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full p-6 space-y-4 shadow-xl my-6">
+            <div className="flex items-start justify-between gap-2">
+              <h3 className="text-lg font-bold text-[#0A2E6E]">Editar Contribuição</h3>
+              <button
+                type="button"
+                onClick={() => setEditingContrib(null)}
+                className="p-1 rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditContrib} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Contribuinte *</label>
+                <input
+                  type="text"
+                  value={ecMemberName}
+                  onChange={(e) => setEcMemberName(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  required
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Categoria</label>
+                  <select
+                    value={ecCategory}
+                    onChange={(e) => setEcCategory(e.target.value as ContributionCategory)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="Quota Mensal">Quota Mensal</option>
+                    <option value="Fundo Aldeia Tanga">Fundo Aldeia Tanga</option>
+                    <option value="Fundo Solidario">Fundo Solidário</option>
+                    <option value="Fundo Educacao">Fundo Educação</option>
+                    <option value="Empresa Familiar">Empresa Familiar</option>
+                    <option value="Doacao Especial">Doação Especial</option>
+                    <option value="Receita de Evento">Receita de Evento</option>
+                    <option value="Liquidacao Emprestimo">Liquidação de Empréstimo</option>
+                    <option value="Emprestimo Recebido">Empréstimo Recebido</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Estado</label>
+                  <select
+                    value={ecStatus}
+                    onChange={(e) => setEcStatus(e.target.value as 'confirmed' | 'pending')}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="confirmed">Confirmado</option>
+                    <option value="pending">Pendente</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Valor *</label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="any"
+                    value={ecAmount}
+                    onChange={(e) => setEcAmount(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Moeda</label>
+                  <select
+                    value={ecCurrency}
+                    onChange={(e) => setEcCurrency(e.target.value as CurrencyCode)}
+                    className="w-full px-2 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="AOA">AOA</option>
+                    <option value="EUR">EUR</option>
+                    <option value="USD">USD</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Data *</label>
+                  <input
+                    type="date"
+                    value={ecDate}
+                    onChange={(e) => setEcDate(e.target.value)}
+                    className="w-full px-2 py-2 text-sm border border-slate-300 rounded-lg"
+                    required
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Região</label>
+                  <select
+                    value={ecRegion}
+                    onChange={(e) => setEcRegion(e.target.value as 'Angola' | 'Diaspora')}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="Angola">Angola</option>
+                    <option value="Diaspora">Diáspora</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">País</label>
+                  <input
+                    type="text"
+                    value={ecCountry}
+                    onChange={(e) => setEcCountry(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Origem</label>
+                  <input
+                    type="text"
+                    value={ecFundOrigin}
+                    onChange={(e) => setEcFundOrigin(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Referência</label>
+                  <input
+                    type="text"
+                    value={ecRef}
+                    onChange={(e) => setEcRef(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Evento Associado</label>
+                <select
+                  value={ecEventId}
+                  onChange={(e) => setEcEventId(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="">Sem vínculo a evento</option>
+                  {events.map((ev) => (
+                    <option key={ev.id} value={ev.id}>
+                      {ev.title} ({ev.date})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Notas</label>
+                <input
+                  type="text"
+                  value={ecNotes}
+                  onChange={(e) => setEcNotes(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingContrib(null)}
+                  className="px-4 py-2 text-xs font-medium text-slate-600 rounded-lg hover:bg-slate-100"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-5 py-2 text-xs font-semibold bg-[#155EEF] text-white rounded-lg hover:bg-[#0A2E6E]"
+                >
+                  {saving ? 'A guardar...' : 'Guardar Alterações'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* SUPER ADMIN EDIT EXPENSE MODAL */}
+      {isSuperAdmin && editingExpense && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full p-6 space-y-4 shadow-xl my-6">
+            <div className="flex items-start justify-between gap-2">
+              <h3 className="text-lg font-bold text-[#0A2E6E]">Editar Gasto / Despesa</h3>
+              <button
+                type="button"
+                onClick={() => setEditingExpense(null)}
+                className="p-1 rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditExpense} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Descrição *</label>
+                <input
+                  type="text"
+                  value={eeTitle}
+                  onChange={(e) => setEeTitle(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  required
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Categoria</label>
+                  <select
+                    value={eeCategory}
+                    onChange={(e) => setEeCategory(e.target.value as ExpenseCategory)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="Apoio Social">Apoio Social</option>
+                    <option value="Saude">Saúde</option>
+                    <option value="Educacao">Educação</option>
+                    <option value="Infraestrutura Tanga">Infraestrutura Tanga</option>
+                    <option value="Eventos Familiares">Eventos Familiares</option>
+                    <option value="Administrativo">Administrativo</option>
+                    <option value="Concessao Emprestimo">Concessão de Empréstimo</option>
+                    <option value="Liquidacao Divida">Liquidação de Dívida</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Estado</label>
+                  <select
+                    value={eeStatus}
+                    onChange={(e) => setEeStatus(e.target.value as 'approved' | 'paid' | 'pending')}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="approved">Aprovado</option>
+                    <option value="paid">Pago</option>
+                    <option value="pending">Pendente</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Valor (AOA) *</label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="any"
+                    value={eeAmount}
+                    onChange={(e) => setEeAmount(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Data *</label>
+                  <input
+                    type="date"
+                    value={eeDate}
+                    onChange={(e) => setEeDate(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    required
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Beneficiário *</label>
+                <input
+                  type="text"
+                  value={eeBeneficiary}
+                  onChange={(e) => setEeBeneficiary(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  required
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Evento Associado</label>
+                <select
+                  value={eeEventId}
+                  onChange={(e) => setEeEventId(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="">Sem vínculo a evento</option>
+                  {events.map((ev) => (
+                    <option key={ev.id} value={ev.id}>
+                      {ev.title} ({ev.date})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Observações</label>
+                <input
+                  type="text"
+                  value={eeNotes}
+                  onChange={(e) => setEeNotes(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingExpense(null)}
+                  className="px-4 py-2 text-xs font-medium text-slate-600 rounded-lg hover:bg-slate-100"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-5 py-2 text-xs font-semibold bg-[#155EEF] text-white rounded-lg hover:bg-[#0A2E6E]"
+                >
+                  {saving ? 'A guardar...' : 'Guardar Alterações'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* SUPER ADMIN EDIT LOAN MODAL */}
+      {isSuperAdmin && editingLoan && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full p-6 space-y-4 shadow-xl my-6 max-h-[92vh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-2">
+              <h3 className="text-lg font-bold text-[#0A2E6E]">Editar Empréstimo / Dívida</h3>
+              <button
+                type="button"
+                onClick={() => setEditingLoan(null)}
+                className="p-1 rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditLoan} className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Natureza</label>
+                  <select
+                    value={elType}
+                    onChange={(e) => setElType(e.target.value as LoanType)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="emprestimo_concedido">Empréstimo Concedido</option>
+                    <option value="divida_contraida">Dívida Contraída</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Estado</label>
+                  <select
+                    value={elStatus}
+                    onChange={(e) => setElStatus(e.target.value as LoanStatus)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="active">Em Aberto</option>
+                    <option value="partially_paid">Parcialmente Liquidado</option>
+                    <option value="settled">Liquidado</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Mutuário / Credor *</label>
+                <input
+                  type="text"
+                  value={elPartyName}
+                  onChange={(e) => setElPartyName(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  required
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Principal (AOA) *</label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="any"
+                    value={elPrincipal}
+                    onChange={(e) => setElPrincipal(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Total Pago (AOA)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={elPaidAmount}
+                    onChange={(e) => setElPaidAmount(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Taxa de Juro (%)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.1"
+                    value={elRate}
+                    onChange={(e) => setElRate(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Período</label>
+                  <select
+                    value={elPeriod}
+                    onChange={(e) => setElPeriod(e.target.value as LoanInterestPeriod)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="monthly">Por Mês</option>
+                    <option value="annual">Por Ano</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Data *</label>
+                  <input
+                    type="date"
+                    value={elDate}
+                    onChange={(e) => setElDate(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Vencimento</label>
+                  <input
+                    type="date"
+                    value={elDueDate}
+                    onChange={(e) => setElDueDate(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Origem do Valor</label>
+                <input
+                  type="text"
+                  value={elFundOrigin}
+                  onChange={(e) => setElFundOrigin(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Finalidade *</label>
+                <input
+                  type="text"
+                  value={elPurpose}
+                  onChange={(e) => setElPurpose(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  required
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Notas</label>
+                <input
+                  type="text"
+                  value={elNotes}
+                  onChange={(e) => setElNotes(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingLoan(null)}
+                  className="px-4 py-2 text-xs font-medium text-slate-600 rounded-lg hover:bg-slate-100"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-5 py-2 text-xs font-semibold bg-[#155EEF] text-white rounded-lg hover:bg-[#0A2E6E]"
+                >
+                  {saving ? 'A guardar...' : 'Guardar Alterações'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* SUPER ADMIN EDIT SETTLEMENT MODAL */}
+      {isSuperAdmin && editingSettlement && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-6 space-y-4 shadow-xl my-6">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-lg font-bold text-[#0A2E6E]">Editar Liquidação</h3>
+                <p className="text-xs text-slate-500">{editingSettlement.loan.partyName}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingSettlement(null)}
+                className="p-1 rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditSettlement} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Valor (AOA) *</label>
+                <input
+                  type="number"
+                  min="1"
+                  step="any"
+                  value={esAmount}
+                  onChange={(e) => setEsAmount(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+                  required
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Data *</label>
+                  <input
+                    type="date"
+                    value={esDate}
+                    onChange={(e) => setEsDate(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Meio</label>
+                  <select
+                    value={esMethod}
+                    onChange={(e) => setEsMethod(e.target.value as LoanPaymentMethod)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="Dinheiro">Dinheiro</option>
+                    <option value="Transferencia">Transferência</option>
+                    <option value="Multicaixa">Multicaixa</option>
+                    <option value="Outro">Outro</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Origem</label>
+                <input
+                  type="text"
+                  value={esFundOrigin}
+                  onChange={(e) => setEsFundOrigin(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Notas</label>
+                <input
+                  type="text"
+                  value={esNotes}
+                  onChange={(e) => setEsNotes(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingSettlement(null)}
+                  className="px-4 py-2 text-xs font-medium text-slate-600 rounded-lg hover:bg-slate-100"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-5 py-2 text-xs font-semibold bg-[#155EEF] text-white rounded-lg hover:bg-[#0A2E6E]"
+                >
+                  {saving ? 'A guardar...' : 'Guardar e Recalcular'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* SUPER ADMIN EDIT ENTERPRISE MODAL */}
+      {isSuperAdmin && editingEnterprise && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full p-6 space-y-4 shadow-xl my-6">
+            <div className="flex items-start justify-between gap-2">
+              <h3 className="text-lg font-bold text-[#0A2E6E]">Editar Empresa Familiar</h3>
+              <button
+                type="button"
+                onClick={() => setEditingEnterprise(null)}
+                className="p-1 rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditEnterprise} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Nome da Empresa *</label>
+                <input
+                  type="text"
+                  value={eentName}
+                  onChange={(e) => setEentName(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  required
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Setor *</label>
+                  <input
+                    type="text"
+                    value={eentSector}
+                    onChange={(e) => setEentSector(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Estado</label>
+                  <select
+                    value={eentStatus}
+                    onChange={(e) => setEentStatus(e.target.value as 'active' | 'planning' | 'paused')}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="active">Ativa</option>
+                    <option value="planning">Em Planeamento</option>
+                    <option value="paused">Pausada</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Gestor *</label>
+                  <input
+                    type="text"
+                    value={eentManager}
+                    onChange={(e) => setEentManager(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Contribuição Anual (Kz)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={eentAnnual}
+                    onChange={(e) => setEentAnnual(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Localização</label>
+                  <input
+                    type="text"
+                    value={eentLocation}
+                    onChange={(e) => setEentLocation(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Âmbito</label>
+                  <select
+                    value={eentInAngola ? 'angola' : 'diaspora'}
+                    onChange={(e) => setEentInAngola(e.target.value === 'angola')}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="angola">Em Angola</option>
+                    <option value="diaspora">Diáspora / Internacional</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Descrição</label>
+                <input
+                  type="text"
+                  value={eentDesc}
+                  onChange={(e) => setEentDesc(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingEnterprise(null)}
+                  className="px-4 py-2 text-xs font-medium text-slate-600 rounded-lg hover:bg-slate-100"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-5 py-2 text-xs font-semibold bg-[#155EEF] text-white rounded-lg hover:bg-[#0A2E6E]"
+                >
+                  {saving ? 'A guardar...' : 'Guardar Alterações'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* SUPER ADMIN DELETE CONFIRMATION MODAL */}
+      {isSuperAdmin && pendingDelete && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-6 space-y-4 shadow-xl">
+            <h3 className="text-lg font-bold text-red-700">Confirmar Eliminação</h3>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Tem a certeza que deseja eliminar permanentemente{' '}
+              <strong>{pendingDelete.label}</strong>? Esta ação será registada na auditoria do sistema.
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingDelete(null)}
+                disabled={saving}
+                className="px-4 py-2 text-xs font-medium text-slate-600 rounded-lg hover:bg-slate-100"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmPendingDelete()}
+                disabled={saving}
+                className="px-4 py-2 text-xs font-semibold bg-red-600 text-white rounded-lg hover:bg-red-700"
+              >
+                {saving ? 'A eliminar...' : 'Eliminar Permanentemente'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <DocumentPreviewModal
         payload={pdfPreviewPayload}

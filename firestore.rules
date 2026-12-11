@@ -34,13 +34,18 @@ service cloud.firestore {
     }
 
     function isBootstrappedAdmin() {
-      return isVerified() && request.auth.token.email == 'ngongamanuel@gmail.com';
+      return isVerified() && ('email' in request.auth.token) && request.auth.token.email.lower() == 'ngongamanuel@gmail.com';
+    }
+
+    function hasBootstrapAdminSlot(boot) {
+      return boot.adminUid == request.auth.uid ||
+        ('adminUids' in boot && boot.adminUids is list && request.auth.uid in boot.adminUids);
     }
 
     function isFirstBootstrapAdmin() {
       return isVerified() &&
         exists(/databases/$(database)/documents/systemBootstrap/init) &&
-        get(/databases/$(database)/documents/systemBootstrap/init).data.adminUid == request.auth.uid;
+        hasBootstrapAdminSlot(get(/databases/$(database)/documents/systemBootstrap/init).data);
     }
 
     function isAdmin() {
@@ -57,28 +62,33 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
-    function isActiveMember() {
-      return isAdmin() || (isVerified() && userDocExists() && userDoc().status == 'active');
-    }
-
-    function isElder() {
-      return isAdmin() || (isActiveMember() && userDoc().role == 'elder');
-    }
-
-    function isFamilyCoreMember() {
-      return isAdmin() || isElder() || (
-        isActiveMember() &&
-        (!('profileCategory' in userDoc()) || userDoc().profileCategory == 'familia') &&
-        (!('lineageType' in userDoc()) || !(userDoc().lineageType in ['amigo', 'convidado']))
+    function isCoreUserDoc(u) {
+      return ('status' in u) && u.status == 'active' && (
+        (('role' in u) && u.role == 'elder') || (
+          (!('profileCategory' in u) || u.profileCategory == null || u.profileCategory == '' || u.profileCategory == 'familia') &&
+          (!('lineageType' in u) || u.lineageType == null || u.lineageType == '' || !(u.lineageType in ['amigo', 'convidado']))
+        )
       );
     }
 
+    function isActiveMember() {
+      return isAdmin() || (isVerified() && userDocExists() && ('status' in userDoc()) && userDoc().status == 'active');
+    }
+
+    function isElder() {
+      return isAdmin() || (isVerified() && userDocExists() && ('status' in userDoc()) && userDoc().status == 'active' && ('role' in userDoc()) && userDoc().role == 'elder');
+    }
+
+    function isFamilyCoreMember() {
+      return isAdmin() || (isVerified() && userDocExists() && isCoreUserDoc(userDoc()));
+    }
+
     function isSecretary() {
-      return isAdmin() || isElder() || (isFamilyCoreMember() && userDoc().role == 'secretary');
+      return isAdmin() || (isVerified() && userDocExists() && isCoreUserDoc(userDoc()) && ('role' in userDoc()) && userDoc().role in ['elder', 'secretary']);
     }
 
     function isTreasurer() {
-      return isAdmin() || (isFamilyCoreMember() && userDoc().role == 'treasurer');
+      return isAdmin() || (isVerified() && userDocExists() && isCoreUserDoc(userDoc()) && ('role' in userDoc()) && userDoc().role == 'treasurer');
     }
 
     function isOwner(uid) {
@@ -174,13 +184,26 @@ service cloud.firestore {
     // ------------------------------------------------------------------
     // Entity Validation Blueprints (No existing() or diff() inside!)
     // ------------------------------------------------------------------
+    function isValidAdminUidsList(uids) {
+      return uids is list &&
+        uids.size() >= 1 &&
+        uids.size() <= 4 &&
+        isValidId(uids[0]) &&
+        (uids.size() < 2 || isValidId(uids[1])) &&
+        (uids.size() < 3 || isValidId(uids[2])) &&
+        (uids.size() < 4 || isValidId(uids[3]));
+    }
+
     function isValidSystemBootstrap(data) {
       return data.keys().hasAll(['familyId', 'adminUid', 'adminEmail', 'createdAt']) &&
-        data.keys().hasOnly(['familyId', 'adminUid', 'adminEmail', 'createdAt']) &&
+        data.keys().hasOnly(['familyId', 'adminUid', 'adminEmail', 'adminUids', 'adminCount', 'createdAt', 'updatedAt']) &&
         data.familyId == 'ne-nkanga' &&
         isValidId(data.adminUid) &&
         data.adminEmail is string && data.adminEmail.size() >= 5 && data.adminEmail.size() <= 160 &&
-        data.createdAt is timestamp;
+        (!('adminUids' in data) || isValidAdminUidsList(data.adminUids)) &&
+        (!('adminCount' in data) || (data.adminCount is int && data.adminCount >= 1 && data.adminCount <= 4)) &&
+        data.createdAt is timestamp &&
+        isOptionalTimestamp(data, 'updatedAt');
     }
 
     function isValidAdminUser(data) {
@@ -361,6 +384,7 @@ service cloud.firestore {
           'familyId', 'authorUid', 'authorName', 'authorRole', 'authorLocation', 'title', 'referenceDate', 'content',
           'imageUrl', 'imageUrls', 'photoCaptions', 'imageSizeBytes',
           'mentionedNames', 'mentionedMemberIds', 'mentionedUids',
+          'visibility', 'visibleToUids', 'visibleToMemberIds',
           'relatedToSelf', 'relatedMemberIds', 'relatedMemberNames',
           'reactionsCount', 'commentsCount', 'approvedForHome', 'approvedForOfficialDoc', 'approvedBy', 'moderationStatus', 'createdAt', 'updatedAt'
         ]) &&
@@ -371,7 +395,7 @@ service cloud.firestore {
         isOptionalString(data, 'authorLocation', 100) &&
         isOptionalString(data, 'title', 160) &&
         isOptionalString(data, 'referenceDate', 20) &&
-        data.content is string && data.content.size() >= 1 && data.content.size() <= 2000 &&
+        data.content is string && data.content.size() >= 1 && data.content.size() <= 4000 &&
         isOptionalString(data, 'imageUrl', 400) &&
         isValidImageUrls(data) &&
         isValidStringList(data, 'photoCaptions', 8, 220) &&
@@ -379,6 +403,9 @@ service cloud.firestore {
         isValidStringList(data, 'mentionedNames', 20, 140) &&
         isValidStringList(data, 'mentionedMemberIds', 20, 128) &&
         isValidStringList(data, 'mentionedUids', 20, 128) &&
+        (!('visibility' in data) || data.visibility in ['family', 'private_mentions']) &&
+        isValidStringList(data, 'visibleToUids', 30, 128) &&
+        isValidStringList(data, 'visibleToMemberIds', 30, 128) &&
         isOptionalBool(data, 'relatedToSelf') &&
         isValidStringList(data, 'relatedMemberIds', 25, 128) &&
         isValidStringList(data, 'relatedMemberNames', 25, 140) &&
@@ -398,6 +425,7 @@ service cloud.firestore {
           'familyId', 'authorUid', 'authorName', 'authorRole', 'authorLocation', 'title', 'referenceDate', 'content',
           'imageUrl', 'imageUrls', 'photoCaptions', 'imageSizeBytes',
           'mentionedNames', 'mentionedMemberIds', 'mentionedUids',
+          'visibility', 'visibleToUids', 'visibleToMemberIds',
           'relatedToSelf', 'relatedMemberIds', 'relatedMemberNames',
           'moderationStatus', 'createdAt', 'updatedAt'
         ]) &&
@@ -408,7 +436,7 @@ service cloud.firestore {
         isOptionalString(data, 'authorLocation', 100) &&
         isOptionalString(data, 'title', 160) &&
         isOptionalString(data, 'referenceDate', 20) &&
-        data.content is string && data.content.size() >= 1 && data.content.size() <= 2000 &&
+        data.content is string && data.content.size() >= 1 && data.content.size() <= 4000 &&
         isOptionalString(data, 'imageUrl', 400) &&
         isValidImageUrls(data) &&
         isValidStringList(data, 'photoCaptions', 8, 220) &&
@@ -416,6 +444,9 @@ service cloud.firestore {
         isValidStringList(data, 'mentionedNames', 20, 140) &&
         isValidStringList(data, 'mentionedMemberIds', 20, 128) &&
         isValidStringList(data, 'mentionedUids', 20, 128) &&
+        (!('visibility' in data) || data.visibility in ['family', 'private_mentions']) &&
+        isValidStringList(data, 'visibleToUids', 30, 128) &&
+        isValidStringList(data, 'visibleToMemberIds', 30, 128) &&
         isOptionalBool(data, 'relatedToSelf') &&
         isValidStringList(data, 'relatedMemberIds', 25, 128) &&
         isValidStringList(data, 'relatedMemberNames', 25, 140) &&
@@ -538,8 +569,8 @@ service cloud.firestore {
       isOptionalString(data, 'municipality', 100) &&
       data.originVillage is string && data.originVillage.size() >= 2 && data.originVillage.size() <= 80 &&
       isOptionalString(data, 'occupation', 120) &&
-      isOptionalString(data, 'biography', 3000) &&
-      isOptionalString(data, 'autobiography', 3000) &&
+      isOptionalString(data, 'biography', 8000) &&
+      isOptionalString(data, 'autobiography', 8000) &&
       isValidCustomFieldsList(data) &&
       isOptionalString(data, 'documentHash', 128) &&
       isValidId(data.identitySignature) &&
@@ -736,7 +767,11 @@ service cloud.firestore {
       data.keys().hasOnly([
         'familyId', 'title', 'eventType', 'date', 'plannedTime', 'location',
         'isHistorical', 'eventStatus', 'approvedForPublic', 'approvedForOfficialDoc', 'summary',
-        'imageUrls', 'photoCaptions', 'attendeesCount', 'commentsCount', 'createdBy', 'createdAt', 'updatedAt'
+        'imageUrls', 'photoCaptions',
+        'mentionedNames', 'mentionedMemberIds', 'mentionedUids',
+        'relatedMemberIds', 'relatedMemberNames',
+        'visibility', 'visibleToUids', 'visibleToMemberIds',
+        'attendeesCount', 'commentsCount', 'createdBy', 'createdAt', 'updatedAt'
       ]) &&
       data.familyId == 'ne-nkanga' &&
       data.title is string && data.title.size() >= 3 && data.title.size() <= 160 &&
@@ -748,9 +783,17 @@ service cloud.firestore {
       (!('eventStatus' in data) || data.eventStatus in ['planned', 'completed', 'cancelled']) &&
       isOptionalBool(data, 'approvedForPublic') &&
       isOptionalBool(data, 'approvedForOfficialDoc') &&
-      data.summary is string && data.summary.size() >= 5 && data.summary.size() <= 1200 &&
+      data.summary is string && data.summary.size() >= 5 && data.summary.size() <= 4000 &&
       isValidImageUrls(data) &&
       isValidStringList(data, 'photoCaptions', 8, 220) &&
+      isValidStringList(data, 'mentionedNames', 20, 140) &&
+      isValidStringList(data, 'mentionedMemberIds', 20, 128) &&
+      isValidStringList(data, 'mentionedUids', 20, 128) &&
+      isValidStringList(data, 'relatedMemberIds', 25, 128) &&
+      isValidStringList(data, 'relatedMemberNames', 25, 140) &&
+      (!('visibility' in data) || data.visibility in ['family', 'private_mentions']) &&
+      isValidStringList(data, 'visibleToUids', 30, 128) &&
+      isValidStringList(data, 'visibleToMemberIds', 30, 128) &&
       isOptionalInt(data, 'attendeesCount', 0, 10000) &&
       isOptionalInt(data, 'commentsCount', 0, 10000) &&
       data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
@@ -783,11 +826,11 @@ service cloud.firestore {
       data.familyId == 'ne-nkanga' &&
       data.title is string && data.title.size() >= 3 && data.title.size() <= 160 &&
       data.category in ['Origem & Aldeia', 'Linhagem & Ancestrais', 'Tradicao & Cultura', 'Biografia Coletiva', 'Diaspora & Superacao', 'Outro'] &&
-      data.eraOrDate is string && data.eraOrDate.size() >= 2 && data.eraOrDate.size() <= 40 &&
+      data.eraOrDate is string && data.eraOrDate.size() >= 1 && data.eraOrDate.size() <= 80 &&
       data.location is string && data.location.size() >= 2 && data.location.size() <= 120 &&
       isOptionalString(data, 'village', 80) &&
       isOptionalString(data, 'narrator', 120) &&
-      data.body is string && data.body.size() >= 10 && data.body.size() <= 6000 &&
+      data.body is string && data.body.size() >= 5 && data.body.size() <= 12000 &&
       isValidStoryPhotos(data) &&
       isValidStringList(data, 'relatedMemberIds', 25, 128) &&
       isValidStringList(data, 'relatedMemberNames', 25, 140) &&
@@ -998,6 +1041,49 @@ service cloud.firestore {
       data.createdAt is timestamp;
     }
 
+    function isValidTraditionalDisease(data) {
+      return data.keys().hasAll([
+        'familyId', 'name', 'normalizedName', 'createdBy', 'createdByName', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'familyId', 'name', 'normalizedName', 'description',
+        'createdBy', 'createdByName', 'createdAt', 'updatedAt'
+      ]) &&
+      data.familyId == 'ne-nkanga' &&
+      data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
+      data.normalizedName is string && data.normalizedName.size() >= 2 && data.normalizedName.size() <= 120 &&
+      isOptionalString(data, 'description', 600) &&
+      isValidId(data.createdBy) &&
+      data.createdByName is string && data.createdByName.size() >= 2 && data.createdByName.size() <= 120 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidTraditionalRemedy(data) {
+      return data.keys().hasAll([
+        'familyId', 'title', 'diseaseName', 'ingredients', 'preparation', 'dosage',
+        'createdBy', 'authorName', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'familyId', 'title', 'diseaseId', 'diseaseName', 'ingredients', 'preparation', 'dosage',
+        'notes', 'originOrSource', 'photoUrl', 'createdBy', 'authorName', 'createdAt', 'updatedAt'
+      ]) &&
+      data.familyId == 'ne-nkanga' &&
+      data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
+      isOptionalString(data, 'diseaseId', 128) &&
+      data.diseaseName is string && data.diseaseName.size() >= 2 && data.diseaseName.size() <= 120 &&
+      data.ingredients is string && data.ingredients.size() >= 3 && data.ingredients.size() <= 4000 &&
+      data.preparation is string && data.preparation.size() >= 3 && data.preparation.size() <= 6000 &&
+      data.dosage is string && data.dosage.size() >= 2 && data.dosage.size() <= 1500 &&
+      isOptionalString(data, 'notes', 2000) &&
+      isOptionalString(data, 'originOrSource', 160) &&
+      isOptionalString(data, 'photoUrl', 400) &&
+      isValidId(data.createdBy) &&
+      data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 120 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
     // ------------------------------------------------------------------
     // Collection Rules
     // ------------------------------------------------------------------
@@ -1008,22 +1094,50 @@ service cloud.firestore {
         !exists(/databases/$(database)/documents/systemBootstrap/init) &&
         isValidSystemBootstrap(incoming()) &&
         incoming().adminUid == request.auth.uid &&
-        incoming().createdAt == request.time;
-      allow update, delete: if false;
+        'adminUids' in incoming() &&
+        incoming().adminUids.size() == 1 &&
+        incoming().adminUids[0] == request.auth.uid &&
+        (!('adminCount' in incoming()) || incoming().adminCount == 1) &&
+        incoming().createdAt == request.time &&
+        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time);
+      allow update: if isVerified() && docId == 'init' &&
+        isValidSystemBootstrap(incoming()) &&
+        incoming().familyId == existing().familyId &&
+        incoming().adminUid == existing().adminUid &&
+        incoming().adminEmail == existing().adminEmail &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        'adminUids' in incoming() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['adminUids', 'adminCount', 'updatedAt']) &&
+        request.auth.uid != existing().adminUid &&
+        (
+          (
+            !('adminUids' in existing()) &&
+            incoming().adminUids.size() == 2 &&
+            incoming().adminUids[0] == existing().adminUid &&
+            incoming().adminUids[1] == request.auth.uid &&
+            (!('adminCount' in incoming()) || incoming().adminCount == 2)
+          ) ||
+          (
+            'adminUids' in existing() &&
+            existing().adminUids is list &&
+            existing().adminUids.size() >= 1 &&
+            existing().adminUids.size() < 4 &&
+            !(request.auth.uid in existing().adminUids) &&
+            incoming().adminUids.size() == existing().adminUids.size() + 1 &&
+            incoming().adminUids.hasAll(existing().adminUids) &&
+            request.auth.uid in incoming().adminUids &&
+            (!('adminCount' in incoming()) || incoming().adminCount == incoming().adminUids.size())
+          )
+        );
+      allow delete: if false;
     }
 
     match /admins/{uid} {
       allow get: if isOwner(uid) || isAdmin();
       allow list: if isAdmin();
-      allow create: if isValidId(uid) && isValidAdminUser(incoming()) &&
-        incoming().uid == uid && incoming().createdAt == request.time && (
-          isAdmin() ||
-          (
-            isOwner(uid) &&
-            !exists(/databases/$(database)/documents/systemBootstrap/init) &&
-            existsAfter(/databases/$(database)/documents/systemBootstrap/init)
-          )
-        );
+      allow create: if isAdmin() && isValidId(uid) && isValidAdminUser(incoming()) &&
+        incoming().uid == uid && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if isAdmin() && uid != request.auth.uid;
     }
@@ -1035,13 +1149,7 @@ service cloud.firestore {
         incoming().uid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
-          (isBootstrappedAdmin() && incoming().role == 'super_admin' && incoming().status == 'active') ||
-          (
-            !exists(/databases/$(database)/documents/systemBootstrap/init) &&
-            existsAfter(/databases/$(database)/documents/systemBootstrap/init) &&
-            incoming().role == 'super_admin' &&
-            incoming().status == 'active'
-          ) ||
+          (isAdmin() && incoming().role == 'super_admin' && incoming().status == 'active') ||
           (
             exists(/databases/$(database)/documents/systemBootstrap/init) &&
             incoming().role == 'member' &&
@@ -1132,13 +1240,6 @@ service cloud.firestore {
           isElder() ||
           (
             isOwner(uid) &&
-            !exists(/databases/$(database)/documents/systemBootstrap/init) &&
-            existsAfter(/databases/$(database)/documents/systemBootstrap/init) &&
-            incoming().role == 'super_admin' &&
-            incoming().status == 'active'
-          ) ||
-          (
-            isOwner(uid) &&
             isActiveMember() &&
             incoming().role == userDoc().role &&
             incoming().status == 'active'
@@ -1216,9 +1317,12 @@ service cloud.firestore {
           (
             isFamilyCoreMember() &&
             existing().authorUid == request.auth.uid &&
+            incoming().approvedForHome == existing().approvedForHome &&
+            incoming().approvedForOfficialDoc == existing().approvedForOfficialDoc &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'title', 'referenceDate', 'content', 'imageUrl', 'imageUrls', 'photoCaptions', 'imageSizeBytes',
               'mentionedNames', 'mentionedMemberIds', 'mentionedUids',
+              'visibility', 'visibleToUids', 'visibleToMemberIds',
               'relatedToSelf', 'relatedMemberIds', 'relatedMemberNames', 'updatedAt'
             ])
           ) ||
@@ -1334,10 +1438,24 @@ service cloud.firestore {
       allow create: if isFamilyCoreMember() && isValidId(indexId) &&
         isValidIdentityIndex(incoming()) &&
         incoming().createdBy == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        !exists(/databases/$(database)/documents/memberIdentityIndex/$(indexId));
-      allow update: if false;
-      allow delete: if isSecretary();
+        incoming().createdAt == request.time;
+      allow update: if isFamilyCoreMember() && isValidId(indexId) &&
+        isValidIdentityIndex(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time && (
+          isSecretary() ||
+          !('memberId' in existing()) ||
+          !isValidId(existing().memberId) ||
+          !exists(/databases/$(database)/documents/members/$(existing().memberId))
+        );
+      allow delete: if isSecretary() || (
+        isFamilyCoreMember() && (
+          existing().createdBy == request.auth.uid ||
+          !('memberId' in existing()) ||
+          !isValidId(existing().memberId) ||
+          !exists(/databases/$(database)/documents/members/$(existing().memberId))
+        )
+      );
     }
 
     match /members/{memberId} {
@@ -1347,10 +1465,7 @@ service cloud.firestore {
         isValidFamilyMember(incoming()) &&
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        existsAfter(/databases/$(database)/documents/memberIdentityIndex/$(incoming().identitySignature)) &&
-        (!('documentHash' in incoming()) || incoming().documentHash == '' ||
-          (isValidId(incoming().documentHash) && existsAfter(/databases/$(database)/documents/memberIdentityIndex/$(incoming().documentHash))));
+        incoming().updatedAt == request.time;
       allow update: if isFamilyCoreMember() && isValidId(memberId) &&
         isValidFamilyMember(incoming()) &&
         incoming().familyId == existing().familyId &&
@@ -1359,7 +1474,11 @@ service cloud.firestore {
         incoming().updatedAt == request.time && (
           isSecretary() ||
           (
-            existing().createdBy == request.auth.uid &&
+            (
+              existing().createdBy == request.auth.uid ||
+              ('linkedUid' in existing() && existing().linkedUid == request.auth.uid) ||
+              (userDocExists() && 'linkedMemberId' in userDoc() && userDoc().linkedMemberId == memberId)
+            ) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'residesInAngola', 'country', 'provinceOrCity', 'municipality', 'occupation',
               'biography', 'autobiography', 'customFields', 'vitalStatus', 'deathDate', 'deathPlace', 'platformAccessStatus',
@@ -1372,24 +1491,14 @@ service cloud.firestore {
             ])
           ) ||
           (
-            'linkedUid' in existing() &&
-            existing().linkedUid == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'username', 'familyName', 'fatherFamilyName', 'motherFamilyName',
-              'fatherId', 'motherId', 'fatherName', 'motherName',
-              'fatherVillage', 'motherVillage',
+              'residesInAngola', 'country', 'provinceOrCity', 'municipality', 'occupation',
+              'biography', 'autobiography', 'customFields', 'deathDate', 'deathPlace',
+              'spouseId', 'spouseIds', 'spouseNames', 'fatherId', 'motherId',
+              'fatherName', 'motherName', 'fatherVillage', 'motherVillage',
               'fatherCountry', 'fatherProvince', 'fatherMunicipality', 'fatherPhotoUrl',
               'motherCountry', 'motherProvince', 'motherMunicipality', 'motherPhotoUrl',
-              'spouseId', 'spouseIds', 'spouseNames',
-              'biography', 'autobiography', 'customFields', 'occupation',
-              'residesInAngola', 'country', 'provinceOrCity', 'municipality', 'photoUrl', 'updatedAt'
-            ])
-          ) ||
-          (
-            existing().vitalStatus == 'deceased' &&
-            incoming().vitalStatus == 'deceased' &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'biography', 'occupation', 'customFields', 'deathDate', 'deathPlace', 'updatedAt'
+              'fatherFamilyName', 'motherFamilyName', 'familyName', 'photoUrl', 'updatedAt'
             ])
           )
         );
@@ -1511,7 +1620,13 @@ service cloud.firestore {
           incoming().loanId == loanId &&
           incoming().recordedBy == request.auth.uid &&
           incoming().createdAt == request.time;
-        allow update: if false;
+        allow update: if isAdmin() && isValidId(loanId) && isValidId(settlementId) &&
+          exists(/databases/$(database)/documents/loans/$(loanId)) &&
+          isValidLoanSettlement(incoming()) &&
+          incoming().familyId == existing().familyId &&
+          incoming().loanId == existing().loanId &&
+          incoming().recordedBy == existing().recordedBy &&
+          incoming().createdAt == existing().createdAt;
         allow delete: if isAdmin();
       }
     }
@@ -1529,11 +1644,13 @@ service cloud.firestore {
         incoming().familyId == existing().familyId &&
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'sector', 'location', 'inAngola', 'managerName',
-          'managerMemberId', 'annualContributionAOA', 'status', 'description', 'updatedAt'
-        ]);
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'sector', 'location', 'inAngola', 'managerName',
+            'managerMemberId', 'annualContributionAOA', 'status', 'description', 'updatedAt'
+          ])
+        );
       allow delete: if isAdmin();
     }
 
@@ -1556,7 +1673,11 @@ service cloud.firestore {
             existing().createdBy == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'title', 'eventType', 'date', 'plannedTime', 'location', 'isHistorical', 'eventStatus',
-              'summary', 'imageUrls', 'photoCaptions', 'attendeesCount', 'commentsCount', 'updatedAt'
+              'summary', 'imageUrls', 'photoCaptions',
+              'mentionedNames', 'mentionedMemberIds', 'mentionedUids',
+              'relatedMemberIds', 'relatedMemberNames',
+              'visibility', 'visibleToUids', 'visibleToMemberIds',
+              'attendeesCount', 'commentsCount', 'updatedAt'
             ])
           ) ||
           (
@@ -1785,6 +1906,55 @@ service cloud.firestore {
         incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if isElder() || (isFamilyCoreMember() && existing().createdByUid == request.auth.uid);
+    }
+
+    match /traditionalDiseases/{diseaseId} {
+      allow get: if isFamilyCoreMember() && isValidId(diseaseId) && (resource == null || existing().familyId == 'ne-nkanga');
+      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
+      allow create: if isFamilyCoreMember() && isValidId(diseaseId) &&
+        isValidTraditionalDisease(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isFamilyCoreMember() && isValidId(diseaseId) &&
+        isValidTraditionalDisease(incoming()) &&
+        incoming().familyId == existing().familyId &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isElder() ||
+          (
+            existing().createdBy == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'normalizedName', 'description', 'updatedAt'])
+          )
+        );
+      allow delete: if isElder() || (isFamilyCoreMember() && existing().createdBy == request.auth.uid);
+    }
+
+    match /traditionalRemedies/{remedyId} {
+      allow get: if isFamilyCoreMember() && isValidId(remedyId) && (resource == null || existing().familyId == 'ne-nkanga');
+      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
+      allow create: if isFamilyCoreMember() && isValidId(remedyId) &&
+        isValidTraditionalRemedy(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isFamilyCoreMember() && isValidId(remedyId) &&
+        isValidTraditionalRemedy(incoming()) &&
+        incoming().familyId == existing().familyId &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isElder() ||
+          (
+            existing().createdBy == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'diseaseId', 'diseaseName', 'ingredients', 'preparation', 'dosage',
+              'notes', 'originOrSource', 'photoUrl', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isElder() || (isFamilyCoreMember() && existing().createdBy == request.auth.uid);
     }
   }
 }

@@ -56,9 +56,15 @@ import { AnimatedCommentTicker } from './AnimatedCommentTicker';
 import { FamilyImage } from './FamilyImage';
 import { HeroCarousel } from './HeroCarousel';
 import { PhotoGalleryGrid } from './PhotoGalleryGrid';
+import { parseChronologicalSlices } from '../lib/chronology';
 import { formatAOA } from '../lib/pdfGenerator';
 import { fastCommit } from '../lib/offlineSyncQueue';
-
+import {
+  buildPrivacyViewer,
+  isEventVisibleToViewer,
+  isPostVisibleToViewer,
+} from '../lib/privacyFilter';
+import { ChronologicalTextView } from './ChronologicalTextView';
 import { getLineageShortLabel } from '../lib/lineage';
 
 interface DashboardHomeProps {
@@ -152,11 +158,21 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
   const [lightboxImages, setLightboxImages] = useState<string[] | null>(null);
   const [lightboxIdx, setLightboxIdx] = useState(0);
 
+  const privacyViewer = useMemo(
+    () => buildPrivacyViewer(currentUser, members),
+    [currentUser, members]
+  );
+
+  const visiblePosts = useMemo(
+    () => posts.filter((p) => isPostVisibleToViewer(p, privacyViewer)),
+    [posts, privacyViewer]
+  );
+
   const sortedPosts = useMemo(() => {
-    return [...posts].sort(
+    return [...visiblePosts].sort(
       (a, b) => getSeconds(b.createdAt) - getSeconds(a.createdAt)
     );
-  }, [posts]);
+  }, [visiblePosts]);
 
   const directoryByUid = useMemo(() => {
     const map = new Map<string, { photoUrl?: string; username?: string }>();
@@ -255,14 +271,15 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
   // Upcoming & Planned Future Events for "Nossos Eventos"
   const plannedFutureEvents = useMemo(() => {
     const todayIso = new Date().toISOString().slice(0, 10);
-    return [...events]
+    return events
+      .filter((ev) => isEventVisibleToViewer(ev, privacyViewer))
       .filter(
         (ev) =>
           ev.eventStatus === 'planned' ||
           (!ev.isHistorical && ev.date >= todayIso && ev.eventStatus !== 'cancelled')
       )
       .sort((a, b) => a.date.localeCompare(b.date));
-  }, [events]);
+  }, [events, privacyViewer]);
 
   // Check current user's reaction state on visible feed posts
   useEffect(() => {
@@ -963,12 +980,21 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                     </div>
 
                     {/* Title & Body */}
+                    {post.visibility === 'private_mentions' && (
+                      <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-bold">
+                        <span>Privado · Apenas Mencionados</span>
+                      </div>
+                    )}
                     {post.title && (
                       <h3 className="text-base font-bold text-slate-900">{post.title}</h3>
                     )}
-                    <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line break-words">
-                      {post.content}
-                    </p>
+                    {parseChronologicalSlices(post.content).some((s) => s.hasExplicitDate) ? (
+                      <ChronologicalTextView text={post.content} compact />
+                    ) : (
+                      <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line break-words">
+                        {post.content}
+                      </p>
+                    )}
 
                     {/* Photos Grid (auto-rotates smoothly when multiple photos) */}
                     {photos.length > 0 && (

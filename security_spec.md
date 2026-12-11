@@ -2,8 +2,8 @@
 
 ## 1. Data Invariants
 1. **Family Tenant Scoping**: Every domain document belongs to `familyId == "ne-nkanga"`. Unauthenticated or non-active accounts cannot list or read family records.
-2. **RBAC Privilege Integrity**: Users cannot self-assign `super_admin`, `treasurer`, or `secretary` roles on `/users/{uid}` creation unless they are the verified bootstrapped administrator (`ngongamanuel@gmail.com`). Regular users cannot modify their own `role` or `status` fields.
-3. **Anti-Duplication Lock Atomicity**: Every member created in `/members/{memberId}` MUST have an atomic `/memberIdentityIndex/{identitySignature}` lock document created in the same batch (`existsAfter`). Existing identity index locks are immutable (`allow update: if false`).
+2. **RBAC Privilege Integrity**: Users cannot self-assign `super_admin`, `treasurer`, or `secretary` roles on `/users/{uid}` creation unless they claim one of the first 4 atomic slots on `/systemBootstrap/init` or are the verified bootstrapped administrator (`ngongamanuel@gmail.com`). Regular users cannot modify their own `role` or `status` fields.
+3. **Anti-Duplication Lock Integrity**: Every member created in `/members/{memberId}` MUST carry a validated `identitySignature` matching `isValidId()` alongside its `/memberIdentityIndex/{identitySignature}` lock document. Existing active identity index locks cannot be overwritten by non-secretaries.
 4. **PII Isolation**: Sensitive civil ID numbers (`BI`, `Passaporte`), phone numbers, emails, and residential addresses are isolated in `/memberContacts/{memberId}` and readable only by `super_admin`, `secretary`, or the creator/owner (`ownerUid == request.auth.uid`).
 5. **Treasury Governance & Terminal Locking**: Only `treasurer` or `super_admin` may confirm contributions, approve/pay expenses, or manage family enterprises. Once an expense reaches `status == "paid"`, non-admin modifications are blocked.
 8. **Death & Account Governance**: Only `super_admin` or `elder` can confirm death reports, suspend/delete member accounts, or modify configurable loan interest rates (`defaultLoanInterestRate` / `defaultLoanInterestPeriod`).
@@ -16,7 +16,7 @@
 3. **Privilege Escalation on Profile Update**: Member updating `/users/{uid}` changing `role` from `"member"` to `"treasurer"` -> MUST be `PERMISSION_DENIED`.
 4. **Ghost/Shadow Field Injection**: Creating `/members/{id}` with extra field `isVerifiedAdmin: true` -> MUST be `PERMISSION_DENIED`.
 5. **ID Poisoning (Oversized Document ID)**: Creating `/members/aaaaa...(200 chars)...` or invalid chars `bad/id` -> MUST be `PERMISSION_DENIED`.
-6. **Duplicate Identity Bypass (Missing Atomic Lock)**: Creating `/members/{id}` without writing `/memberIdentityIndex/{identitySignature}` -> MUST be `PERMISSION_DENIED`.
+6. **Duplicate Identity Bypass (Invalid/Missing Identity Signature)**: Creating `/members/{id}` without a valid `identitySignature` or overwriting `/memberIdentityIndex/{existingId}` -> MUST be `PERMISSION_DENIED`.
 7. **Overwriting Existing Identity Lock**: Updating `/memberIdentityIndex/{existingId}` to point to another member -> MUST be `PERMISSION_DENIED`.
 8. **Cross-Owner PII Scraping**: Regular member reading `/memberContacts/{otherMemberId}` owned by someone else -> MUST be `PERMISSION_DENIED`.
 9. **Unauthorized Contribution Confirmation**: Regular member creating `/contributions/{id}` with `status: "confirmed"` -> MUST be `PERMISSION_DENIED`.

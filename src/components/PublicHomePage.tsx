@@ -57,7 +57,7 @@ export const PublicHomePage: React.FC<PublicHomePageProps> = ({
                 className="w-full h-full object-contain rounded-full"
               />
             </div>
-            <span className="font-display font-extrabold text-base sm:text-lg text-[#0A2E6E] tracking-tight truncate max-w-[160px] sm:max-w-none">
+            <span className="font-display font-extrabold text-sm sm:text-lg text-[#0A2E6E] tracking-tight truncate max-w-[120px] sm:max-w-none">
               Família {settings.familyName}
             </span>
           </a>
@@ -74,25 +74,25 @@ export const PublicHomePage: React.FC<PublicHomePageProps> = ({
             </a>
           </nav>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {needRefresh && (
               <button
                 type="button"
                 disabled={updating}
                 onClick={() => void applyUpdate()}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#FFF8E6] border border-[#F4B400] text-[#0A2E6E] text-xs font-bold hover:bg-amber-100 whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg bg-[#FFF8E6] border border-[#F4B400] text-[#0A2E6E] text-xs font-bold hover:bg-amber-100 whitespace-nowrap"
               >
                 <DownloadCloud className="w-4 h-4 text-[#D97706]" />
-                <span>{updating ? 'A atualizar...' : 'Nova Versão'}</span>
+                <span className="hidden sm:inline">
+                  {updating ? 'A atualizar...' : 'Nova Versão'}
+                </span>
               </button>
             )}
-            <div className="hidden sm:block">
-              <PWAInstallButton variant="header" />
-            </div>
+            <PWAInstallButton variant="header" />
             <button
               type="button"
               onClick={() => onOpenAuth('login')}
-              className="inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-lg border border-[#155EEF] text-[#0A2E6E] text-xs sm:text-sm font-bold hover:bg-blue-50 transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-4 py-2 rounded-lg border border-[#155EEF] text-[#0A2E6E] text-xs sm:text-sm font-bold hover:bg-blue-50 transition-colors whitespace-nowrap"
             >
               <LogIn className="w-4 h-4" />
               <span>Entrar</span>
@@ -100,10 +100,11 @@ export const PublicHomePage: React.FC<PublicHomePageProps> = ({
             <button
               type="button"
               onClick={() => onOpenAuth('register')}
-              className="inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs sm:text-sm font-bold hover:bg-[#0A2E6E] transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs sm:text-sm font-bold hover:bg-[#0A2E6E] transition-colors whitespace-nowrap"
             >
               <UserPlus className="w-4 h-4 text-[#F4B400]" />
-              <span>Cadastrar-se</span>
+              <span className="hidden sm:inline">Cadastrar-se</span>
+              <span className="sm:hidden">Registo</span>
             </button>
           </div>
         </div>

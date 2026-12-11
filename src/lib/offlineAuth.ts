@@ -104,6 +104,8 @@ function fallbackSha256Hex(message: string): string {
     H[3] = (H[3] + d) >>> 0;
     H[4] = (H[4] + e) >>> 0;
     H[5] = (H[5] + f) >>> 0;
+    H[6] = (H[6] + g) >>> 0;
+    H[7] = (H[7] + h) >>> 0;
   }
 
   return Array.from(H)
