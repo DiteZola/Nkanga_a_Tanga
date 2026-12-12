@@ -1650,14 +1650,13 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     setSubmitting(true);
     let attemptedMemberId = '';
     let failingStep = 'memberIdentityIndex_lookup';
-    const createdIndexLockIds: string[] = [];
     let memberCoreKeysForDiag: Record<string, string> = {};
     try {
 
       const identitySignature = await buildIdentitySignature(cleanName, cleanBirthDate);
       const docHash = await buildDocumentHash(documentNumber);
 
-      // Server-side atomic index verification & automatic orphan cleanup so stale locks never cause PERMISSION_DENIED
+      // Server-side atomic index verification (stale orphan locks are overwritten atomically in the batch)
       if (isOnlineWithAuth) {
         const readIndexServerFirst = async (key: string) => {
           const ref = doc(db, 'memberIdentityIndex', key);
@@ -1683,7 +1682,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                 return false;
               }
             }
-            return true;
+            return false;
           }
         };
 
@@ -1698,19 +1697,6 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
               setSubmitting(false);
               return;
             }
-            try {
-              await deleteDoc(doc(db, 'memberIdentityIndex', identitySignature));
-            } catch (delErr: unknown) {
-              const delMsg = delErr instanceof Error ? delErr.message : String(delErr);
-              if (/permission|insufficient/i.test(delMsg)) {
-                setFormError(
-                  `Conflito de registo único para "${cleanName}": já existe uma chave de identidade reservada no servidor.`
-                );
-                setSubmitting(false);
-                return;
-              }
-              throw delErr;
-            }
           }
           if (docHash) {
             const docSnap = await readIndexServerFirst(docHash);
@@ -1723,26 +1709,10 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                 setSubmitting(false);
                 return;
               }
-              try {
-                await deleteDoc(doc(db, 'memberIdentityIndex', docHash));
-              } catch (delErr: unknown) {
-                const delMsg = delErr instanceof Error ? delErr.message : String(delErr);
-                if (/permission|insufficient/i.test(delMsg)) {
-                  setFormError(
-                    'Conflito de registo único: este número de documento já está reservado no servidor.'
-                  );
-                  setSubmitting(false);
-                  return;
-                }
-                throw delErr;
-              }
             }
           }
-        } catch (idxErr: unknown) {
-          const code = (idxErr as { code?: string })?.code || '';
-          if (code !== 'unavailable' && code !== 'failed-precondition') {
-            throw idxErr;
-          }
+        } catch {
+          // Non-blocking: atomic batch will reserve/overwrite safely
         }
       }
 
@@ -2175,20 +2145,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
           );
         }
       } else {
-        // Step 1: Reserve anti-duplication lock(s) first so Firestore rules check `exists(...)` deterministically without relying on batch `existsAfter`
-        const writeWithTokenRetry = async (fn: () => Promise<unknown>) => {
-          try {
-            return await fn();
-          } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (/permission|insufficient/i.test(msg) && auth.currentUser) {
-              await auth.currentUser.getIdToken(true).catch(() => undefined);
-              return await fn();
-            }
-            throw err;
-          }
-        };
-
+        // Atomic batch creation: memberIdentityIndex + members + memberContacts
         memberCoreKeysForDiag = Object.fromEntries(
           Object.entries(memberCorePayload).map(([k, v]) => [
             k,
@@ -2200,53 +2157,47 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
           ])
         );
 
-        failingStep = 'memberIdentityIndex';
-        await writeWithTokenRetry(() =>
-          setDoc(doc(db, 'memberIdentityIndex', identitySignature), {
-            ...sigIndexPayload,
-            createdAt: serverTimestamp(),
-          })
-        );
-        createdIndexLockIds.push(identitySignature);
-
-        if (docHash && docHashIndexPayload) {
-          await writeWithTokenRetry(() =>
-            setDoc(doc(db, 'memberIdentityIndex', docHash), {
-              ...docHashIndexPayload,
-              createdAt: serverTimestamp(),
-            })
-          );
-          createdIndexLockIds.push(docHash);
-        }
-
-        // Step 2: Create member record + isolated contact record inside fastCommit
-        const commitMemberAndContact = async () => {
+        const commitAtomicMemberRegistration = async () => {
           const now = serverTimestamp();
+          const batch = writeBatch(db);
           failingStep = 'members';
-          await setDoc(doc(db, 'members', memberId), {
+          batch.set(doc(db, 'memberIdentityIndex', identitySignature), {
+            ...sigIndexPayload,
+            createdAt: now,
+          });
+          if (docHash && docHashIndexPayload) {
+            batch.set(doc(db, 'memberIdentityIndex', docHash), {
+              ...docHashIndexPayload,
+              createdAt: now,
+            });
+          }
+          batch.set(doc(db, 'members', memberId), {
             ...memberCorePayload,
             createdAt: now,
             updatedAt: now,
           });
-          failingStep = 'memberContacts';
-          await setDoc(doc(db, 'memberContacts', memberId), {
+          batch.set(doc(db, 'memberContacts', memberId), {
             ...contactPayload,
-            updatedAt: serverTimestamp(),
+            updatedAt: now,
           });
+          await batch.commit();
         };
 
         try {
-          await fastCommit(`Registo de ${cleanName}`, `members/${memberId}`, commitMemberAndContact(), {
-            toastOnSuccess: true,
-          });
+          await fastCommit(
+            `Registo de ${cleanName}`,
+            `members/${memberId}`,
+            commitAtomicMemberRegistration(),
+            { toastOnSuccess: true }
+          );
         } catch (commitErr: unknown) {
           const commitMsg = commitErr instanceof Error ? commitErr.message : String(commitErr);
-          if (/permission|insufficient/i.test(commitMsg) && auth.currentUser && failingStep === 'members') {
+          if (/permission|insufficient/i.test(commitMsg) && auth.currentUser) {
             await auth.currentUser.getIdToken(true).catch(() => undefined);
             await fastCommit(
               `Registo de ${cleanName}`,
               `members/${memberId}`,
-              commitMemberAndContact(),
+              commitAtomicMemberRegistration(),
               { toastOnSuccess: true }
             );
           } else {
@@ -2347,11 +2298,6 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       setPhotoPreview(null);
       setOverrideSimilar(false);
     } catch (error) {
-      if (failingStep !== 'memberContacts' && createdIndexLockIds.length > 0 && auth.currentUser) {
-        await Promise.allSettled(
-          createdIndexLockIds.map((lockId) => deleteDoc(doc(db, 'memberIdentityIndex', lockId)))
-        );
-      }
       const errMsg = error instanceof Error ? error.message : String(error);
       if (/permission|insufficient/i.test(errMsg)) {
         const errInfo: FirestoreErrorInfo = {
@@ -2374,7 +2320,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         console.error('Firestore Error: ', JSON.stringify(errInfo), memberCoreKeysForDiag);
 
         let diagnosticMessage =
-          `Permissão recusada ao gravar no servidor (etapa: ${failingStep}). Verifique se a sua sessão está ativa e se os dados obrigatórios e regras do Firebase estão atualizados.`;
+          `Permissão recusada no Firebase Firestore (etapa: ${failingStep}). Publique as regras atualizadas do ficheiro firestore.rules no Firebase Console (Firestore Database → Regras → Publicar) e tente novamente.`;
         try {
           if (!auth.currentUser) {
             diagnosticMessage =

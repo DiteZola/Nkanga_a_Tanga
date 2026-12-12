@@ -1,1966 +1,451 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Global Safety Net (Default Deny)
+    // Bloqueio global por defeito
     match /{document=**} {
       allow read, write: if false;
     }
 
     // ------------------------------------------------------------------
-    // Global Hardened Primitives
+    // 1. Funcoes simples de identidade, familia e permissoes
     // ------------------------------------------------------------------
-    function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
-    }
-
-    function isValidUsernameKey(key) {
-      return key is string && key.size() >= 3 && key.size() <= 40 && key.matches('^[a-z0-9_.-]+$');
-    }
-
-    function incoming() {
-      return request.resource.data;
-    }
-
-    function existing() {
-      return resource.data;
-    }
-
-    function isSignedIn() {
-      return request.auth != null;
-    }
-
-    function isVerified() {
-      return isSignedIn();
-    }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    function isOwner(uid) { return isSignedIn() && request.auth.uid == uid; }
+    function isFamily(data) { return ('familyId' in data) && data.familyId == 'ne-nkanga'; }
 
     function isBootstrappedAdmin() {
       return isSignedIn() &&
-        ('email_verified' in request.auth.token) &&
-        request.auth.token.email_verified == true &&
         ('email' in request.auth.token) &&
-        request.auth.token.email.lower() == 'ngongamanuel@gmail.com';
+        request.auth.token.email.lower() == 'ngongamanuel@gmail.com' &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email_verified == true;
     }
 
-    function hasBootstrapAdminSlot(boot) {
-      return boot.adminUid == request.auth.uid ||
-        ('adminUids' in boot && boot.adminUids is list && request.auth.uid in boot.adminUids);
+    function bootstrapData() {
+      return get(/databases/$(database)/documents/systemBootstrap/init).data;
     }
 
-    function isFirstBootstrapAdmin() {
-      return isVerified() &&
+    function isBootstrapAdmin() {
+      return isSignedIn() &&
         exists(/databases/$(database)/documents/systemBootstrap/init) &&
-        hasBootstrapAdminSlot(get(/databases/$(database)/documents/systemBootstrap/init).data);
+        (
+          bootstrapData().adminUid == request.auth.uid ||
+          ('adminUids' in bootstrapData() && bootstrapData().adminUids is list && request.auth.uid in bootstrapData().adminUids)
+        );
     }
 
     function isAdmin() {
-      return isBootstrappedAdmin() || isFirstBootstrapAdmin() || (
-        isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
+      return isBootstrappedAdmin() ||
+        isBootstrapAdmin() ||
+        (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
-    function userDocExists() {
-      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    function userExists() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
     }
 
     function userDoc() {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
-    function isCoreUserDoc(u) {
-      return ('status' in u) && u.status == 'active' && (
-        (('role' in u) && u.role == 'elder') || (
-          (!('profileCategory' in u) || u.profileCategory == null || u.profileCategory == '' || u.profileCategory == 'familia') &&
-          (!('lineageType' in u) || u.lineageType == null || u.lineageType == '' || !(u.lineageType in ['amigo', 'convidado']))
-        )
-      );
+    function isActive() {
+      return isAdmin() || (userExists() && userDoc().get('status', '') == 'active');
     }
 
-    function isActiveMember() {
-      return isAdmin() || (isVerified() && userDocExists() && ('status' in userDoc()) && userDoc().status == 'active');
+    // Todos os membros da familia ativos (inclui Admin Geral, Mais Velhos, Secretarios, Tesoureiros e Membros;
+    // exclui apenas contas externas de Amigo ou Convidado).
+    function isCore() {
+      return isAdmin() || (
+        isActive() && (
+          userDoc().get('role', 'member') in ['super_admin', 'elder', 'treasurer', 'secretary'] ||
+          (
+            userDoc().get('profileCategory', 'familia') in ['', 'familia'] &&
+            !(userDoc().get('lineageType', '') in ['amigo', 'convidado'])
+          )
+        )
+      );
     }
 
     function isElder() {
-      return isAdmin() || (isVerified() && userDocExists() && ('status' in userDoc()) && userDoc().status == 'active' && ('role' in userDoc()) && userDoc().role == 'elder');
-    }
-
-    function isFamilyCoreMember() {
-      return isAdmin() || (isVerified() && userDocExists() && isCoreUserDoc(userDoc()));
+      return isAdmin() || (isActive() && userDoc().get('role', '') in ['super_admin', 'elder']);
     }
 
     function isSecretary() {
-      return isAdmin() || (isVerified() && userDocExists() && isCoreUserDoc(userDoc()) && ('role' in userDoc()) && userDoc().role in ['elder', 'secretary']);
+      return isAdmin() || (isActive() && userDoc().get('role', '') in ['super_admin', 'elder', 'secretary']);
     }
 
     function isTreasurer() {
-      return isAdmin() || (isVerified() && userDocExists() && isCoreUserDoc(userDoc()) && ('role' in userDoc()) && userDoc().role == 'treasurer');
+      return isAdmin() || (isActive() && userDoc().get('role', '') in ['super_admin', 'elder', 'treasurer']);
     }
 
-    function isOwner(uid) {
-      return isVerified() && request.auth.uid == uid;
-    }
-
-    function isOptionalString(data, key, maxLen) {
-      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
-    }
-
-    function isOptionalBool(data, key) {
-      return !(key in data) || (data[key] is bool);
-    }
-
-    function isOptionalInt(data, key, minVal, maxVal) {
-      return !(key in data) || (data[key] is int && data[key] >= minVal && data[key] <= maxVal);
-    }
-
-    function isOptionalTimestamp(data, key) {
-      return !(key in data) || (data[key] is timestamp);
-    }
-
-    function isValidImageUrls(data) {
-      return !('imageUrls' in data) || (
-        data.imageUrls is list &&
-        data.imageUrls.size() <= 8 &&
-        (data.imageUrls.size() == 0 || (data.imageUrls[0] is string && data.imageUrls[0].size() <= 400))
-      );
-    }
-
-    function isValidStringList(data, key, maxItems, maxItemLen) {
-      return !(key in data) || (
-        data[key] is list &&
-        data[key].size() <= maxItems &&
-        (data[key].size() == 0 || (data[key][0] is string && data[key][0].size() <= maxItemLen))
-      );
-    }
-
-    function isValidCustomFieldsList(data) {
-      return !('customFields' in data) || (
-        data.customFields is list &&
-        data.customFields.size() <= 25 &&
-        (
-          data.customFields.size() == 0 ||
-          (
-            data.customFields[0] is map &&
-            data.customFields[0].keys().hasAll(['id', 'label', 'fieldType', 'value']) &&
-            data.customFields[0].keys().hasOnly(['id', 'label', 'fieldType', 'value']) &&
-            data.customFields[0].id is string && data.customFields[0].id.size() >= 1 && data.customFields[0].id.size() <= 64 &&
-            data.customFields[0].label is string && data.customFields[0].label.size() >= 1 && data.customFields[0].label.size() <= 80 &&
-            data.customFields[0].fieldType in ['text', 'number', 'date', 'url'] &&
-            data.customFields[0].value is string && data.customFields[0].value.size() <= 400
-          )
-        )
-      );
-    }
-
-    function isValidHeroGallery(data) {
-      return !('heroGallery' in data) || (
-        data.heroGallery is list &&
-        data.heroGallery.size() <= 12 &&
-        (
-          data.heroGallery.size() == 0 ||
-          (
-            data.heroGallery[0] is map &&
-            data.heroGallery[0].keys().hasAll(['id', 'imageUrl', 'caption']) &&
-            data.heroGallery[0].keys().hasOnly(['id', 'imageUrl', 'caption']) &&
-            data.heroGallery[0].id is string && data.heroGallery[0].id.size() >= 1 && data.heroGallery[0].id.size() <= 64 &&
-            data.heroGallery[0].imageUrl is string && data.heroGallery[0].imageUrl.size() >= 1 && data.heroGallery[0].imageUrl.size() <= 400 &&
-            data.heroGallery[0].caption is string && data.heroGallery[0].caption.size() <= 160
-          )
-        )
-      )
-    }
-
-    function isValidStoryPhotos(data) {
-      return !('photos' in data) || (
-        data.photos is list &&
-        data.photos.size() <= 8 &&
-        (
-          data.photos.size() == 0 ||
-          (
-            data.photos[0] is map &&
-            data.photos[0].keys().hasAll(['url', 'caption']) &&
-            data.photos[0].keys().hasOnly(['url', 'caption']) &&
-            data.photos[0].url is string && data.photos[0].url.size() >= 1 && data.photos[0].url.size() <= 400 &&
-            data.photos[0].caption is string && data.photos[0].caption.size() <= 220
-          )
-        )
-      );
+    // Verificacao de ligacao ao Firestore
+    match /test/connection {
+      allow get: if isSignedIn();
     }
 
     // ------------------------------------------------------------------
-    // Entity Validation Blueprints (No existing() or diff() inside!)
-    // ------------------------------------------------------------------
-    function isValidAdminUidsList(uids) {
-      return uids is list &&
-        uids.size() >= 1 &&
-        uids.size() <= 4 &&
-        isValidId(uids[0]) &&
-        (uids.size() < 2 || isValidId(uids[1])) &&
-        (uids.size() < 3 || isValidId(uids[2])) &&
-        (uids.size() < 4 || isValidId(uids[3]));
-    }
-
-    function isValidSystemBootstrap(data) {
-      return data.keys().hasAll(['familyId', 'adminUid', 'adminEmail', 'createdAt']) &&
-        data.keys().hasOnly(['familyId', 'adminUid', 'adminEmail', 'adminUids', 'adminCount', 'createdAt', 'updatedAt']) &&
-        data.familyId == 'ne-nkanga' &&
-        isValidId(data.adminUid) &&
-        data.adminEmail is string && data.adminEmail.size() >= 5 && data.adminEmail.size() <= 160 &&
-        (!('adminUids' in data) || isValidAdminUidsList(data.adminUids)) &&
-        (!('adminCount' in data) || (data.adminCount is int && data.adminCount >= 1 && data.adminCount <= 4)) &&
-        data.createdAt is timestamp &&
-        isOptionalTimestamp(data, 'updatedAt');
-    }
-
-    function isValidAdminUser(data) {
-      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt']) &&
-        data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt']) &&
-        isValidId(data.uid) &&
-        data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
-        data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128 &&
-        data.createdAt is timestamp;
-    }
-
-    function isValidUserAccount(data) {
-      return data.keys().hasAll(['uid', 'familyId', 'displayName', 'email', 'role', 'status', 'village', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly([
-          'uid', 'familyId', 'username', 'displayName', 'email', 'role', 'status',
-          'profileCategory', 'lineageType', 'familyName', 'fatherFamilyName', 'motherFamilyName', 'village',
-          'fatherName', 'motherName', 'fatherVillage', 'motherVillage',
-          'fatherCountry', 'fatherProvince', 'fatherMunicipality', 'fatherPhotoUrl',
-          'motherCountry', 'motherProvince', 'motherMunicipality', 'motherPhotoUrl',
-          'country', 'provinceOrCity', 'municipality', 'phone', 'address', 'birthDate', 'gender',
-          'documentType', 'documentNumber', 'photoUrl',
-          'linkedMemberId', 'approvedBy', 'createdAt', 'updatedAt'
-        ]) &&
-        isValidId(data.uid) &&
-        data.familyId == 'ne-nkanga' &&
-        (!('username' in data) || isValidUsernameKey(data.username)) &&
-        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 120 &&
-        data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
-        data.role in ['super_admin', 'elder', 'treasurer', 'secretary', 'member'] &&
-        data.status in ['active', 'pending', 'suspended', 'rejected'] &&
-        (!('profileCategory' in data) || data.profileCategory in ['familia', 'amigo', 'convidado']) &&
-        (!('lineageType' in data) || data.lineageType in ['familia_materna', 'filho_paterno', 'neto_geracao', 'conjuge', 'amigo', 'convidado']) &&
-        isOptionalString(data, 'familyName', 80) &&
-        isOptionalString(data, 'fatherFamilyName', 80) &&
-        isOptionalString(data, 'motherFamilyName', 80) &&
-        data.village is string && data.village.size() >= 2 && data.village.size() <= 80 &&
-        isOptionalString(data, 'fatherName', 140) &&
-        isOptionalString(data, 'motherName', 140) &&
-        isOptionalString(data, 'fatherVillage', 80) &&
-        isOptionalString(data, 'motherVillage', 80) &&
-        isOptionalString(data, 'fatherCountry', 80) &&
-        isOptionalString(data, 'fatherProvince', 100) &&
-        isOptionalString(data, 'fatherMunicipality', 100) &&
-        isOptionalString(data, 'fatherPhotoUrl', 400) &&
-        isOptionalString(data, 'motherCountry', 80) &&
-        isOptionalString(data, 'motherProvince', 100) &&
-        isOptionalString(data, 'motherMunicipality', 100) &&
-        isOptionalString(data, 'motherPhotoUrl', 400) &&
-        isOptionalString(data, 'country', 80) &&
-        isOptionalString(data, 'provinceOrCity', 100) &&
-        isOptionalString(data, 'municipality', 100) &&
-        isOptionalString(data, 'phone', 40) &&
-        isOptionalString(data, 'address', 240) &&
-        isOptionalString(data, 'birthDate', 32) &&
-        (!('gender' in data) || data.gender in ['M', 'F']) &&
-        (!('documentType' in data) || data.documentType in ['BI', 'Passaporte', 'Cedula', 'CartaoResidencia', 'Outro']) &&
-        isOptionalString(data, 'documentNumber', 40) &&
-        isOptionalString(data, 'photoUrl', 400) &&
-        isOptionalString(data, 'linkedMemberId', 128) &&
-        isOptionalString(data, 'approvedBy', 128) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidUsernameIndex(data) {
-      return data.keys().hasAll(['familyId', 'username', 'uid', 'email', 'createdAt']) &&
-        data.keys().hasOnly(['familyId', 'username', 'uid', 'email', 'createdAt']) &&
-        data.familyId == 'ne-nkanga' &&
-        isValidUsernameKey(data.username) &&
-        isValidId(data.uid) &&
-        data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
-        data.createdAt is timestamp;
-    }
-
-    function isValidMediaAsset(data) {
-      return data.keys().hasAll(['familyId', 'uploaderUid', 'mimeType', 'dataUrl', 'sizeBytes', 'isPublic', 'createdAt']) &&
-        data.keys().hasOnly(['familyId', 'uploaderUid', 'mimeType', 'dataUrl', 'sizeBytes', 'isPublic', 'createdAt']) &&
-        data.familyId == 'ne-nkanga' &&
-        isValidId(data.uploaderUid) &&
-        data.mimeType in ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf'] &&
-        data.dataUrl is string &&
-        data.dataUrl.size() >= 20 &&
-        data.dataUrl.size() <= 900000 &&
-        data.dataUrl.matches('^data:(image/(jpeg|png|webp|gif)|application/pdf);base64,[A-Za-z0-9+/=]+$') &&
-        data.sizeBytes is int && data.sizeBytes >= 1 && data.sizeBytes <= 900000 &&
-        data.isPublic is bool &&
-        data.createdAt is timestamp;
-    }
-
-    function isValidMemberDirectoryEntry(data) {
-      return data.keys().hasAll(['uid', 'familyId', 'displayName', 'role', 'village', 'status', 'updatedAt']) &&
-        data.keys().hasOnly([
-          'uid', 'familyId', 'username', 'displayName', 'role', 'profileCategory', 'lineageType',
-          'familyName', 'village', 'country', 'provinceOrCity', 'photoUrl',
-          'isOnline', 'lastSeenAt', 'status', 'updatedAt'
-        ]) &&
-        isValidId(data.uid) &&
-        data.familyId == 'ne-nkanga' &&
-        isOptionalString(data, 'username', 40) &&
-        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 120 &&
-        data.role in ['super_admin', 'elder', 'treasurer', 'secretary', 'member'] &&
-        (!('profileCategory' in data) || data.profileCategory in ['familia', 'amigo', 'convidado']) &&
-        (!('lineageType' in data) || data.lineageType in ['familia_materna', 'filho_paterno', 'neto_geracao', 'conjuge', 'amigo', 'convidado']) &&
-        isOptionalString(data, 'familyName', 80) &&
-        data.village is string && data.village.size() >= 1 && data.village.size() <= 80 &&
-        isOptionalString(data, 'country', 80) &&
-        isOptionalString(data, 'provinceOrCity', 100) &&
-        isOptionalString(data, 'photoUrl', 400) &&
-        isOptionalBool(data, 'isOnline') &&
-        isOptionalTimestamp(data, 'lastSeenAt') &&
-        data.status in ['active', 'suspended'] &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidFamilySettings(data) {
-      return data.keys().hasAll(['familyId', 'familyName', 'village', 'region', 'country', 'motto', 'mission', 'currency', 'updatedBy', 'updatedAt']) &&
-        data.keys().hasOnly([
-          'familyId', 'familyName', 'village', 'region', 'country', 'motto', 'mission', 'currency',
-          'heroImageUrl', 'heroGallery', 'logoImageUrl', 'defaultLoanInterestRate', 'defaultLoanInterestPeriod',
-          'updatedBy', 'updatedAt'
-        ]) &&
-        data.familyId == 'ne-nkanga' &&
-        data.familyName is string && data.familyName.size() >= 2 && data.familyName.size() <= 80 &&
-        data.village is string && data.village.size() >= 2 && data.village.size() <= 80 &&
-        data.region is string && data.region.size() >= 2 && data.region.size() <= 80 &&
-        data.country is string && data.country.size() >= 2 && data.country.size() <= 80 &&
-        data.motto is string && data.motto.size() >= 5 && data.motto.size() <= 240 &&
-        data.mission is string && data.mission.size() >= 5 && data.mission.size() <= 500 &&
-        data.currency in ['AOA', 'EUR', 'USD'] &&
-        isOptionalString(data, 'heroImageUrl', 400) &&
-        isValidHeroGallery(data) &&
-        isOptionalString(data, 'logoImageUrl', 400) &&
-        (!('defaultLoanInterestRate' in data) || (data.defaultLoanInterestRate is number && data.defaultLoanInterestRate >= 0 && data.defaultLoanInterestRate <= 100)) &&
-        (!('defaultLoanInterestPeriod' in data) || data.defaultLoanInterestPeriod in ['monthly', 'annual']) &&
-        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidPublicHighlight(data) {
-      return data.keys().hasAll(['familyId', 'title', 'caption', 'imageUrl', 'authorName', 'reactionsCount', 'commentsCount', 'approvedForPublic', 'approvedByUid', 'approvedByName', 'publishedAt']) &&
-        data.keys().hasOnly(['familyId', 'sourcePostId', 'title', 'caption', 'imageUrl', 'imageUrls', 'authorName', 'reactionsCount', 'commentsCount', 'featuredComment', 'approvedForPublic', 'approvedByUid', 'approvedByName', 'publishedAt']) &&
-        data.familyId == 'ne-nkanga' &&
-        isOptionalString(data, 'sourcePostId', 128) &&
-        data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
-        data.caption is string && data.caption.size() >= 2 && data.caption.size() <= 600 &&
-        data.imageUrl is string && data.imageUrl.size() >= 4 && data.imageUrl.size() <= 400 &&
-        isValidImageUrls(data) &&
-        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 120 &&
-        data.reactionsCount is int && data.reactionsCount >= 0 &&
-        data.commentsCount is int && data.commentsCount >= 0 &&
-        isOptionalString(data, 'featuredComment', 300) &&
-        data.approvedForPublic is bool &&
-        data.approvedByUid is string && data.approvedByUid.size() >= 1 && data.approvedByUid.size() <= 128 &&
-        data.approvedByName is string && data.approvedByName.size() >= 2 && data.approvedByName.size() <= 120 &&
-        data.publishedAt is timestamp;
-    }
-
-    function isValidPublicEvent(data) {
-      return data.keys().hasAll(['familyId', 'title', 'eventType', 'date', 'location', 'summary', 'approvedForPublic', 'approvedByUid', 'publishedAt']) &&
-        data.keys().hasOnly(['familyId', 'sourceEventId', 'title', 'eventType', 'date', 'plannedTime', 'location', 'eventStatus', 'summary', 'approvedForPublic', 'approvedByUid', 'publishedAt']) &&
-        data.familyId == 'ne-nkanga' &&
-        isOptionalString(data, 'sourceEventId', 128) &&
-        data.title is string && data.title.size() >= 3 && data.title.size() <= 160 &&
-        data.eventType in ['Historia', 'Assembleia', 'Casamento', 'Nascimento', 'Homenagem', 'Encontro Diaspora'] &&
-        data.date is string && data.date.size() >= 4 && data.date.size() <= 20 &&
-        isOptionalString(data, 'plannedTime', 20) &&
-        data.location is string && data.location.size() >= 2 && data.location.size() <= 120 &&
-        (!('eventStatus' in data) || data.eventStatus in ['planned', 'completed', 'cancelled']) &&
-        data.summary is string && data.summary.size() >= 5 && data.summary.size() <= 600 &&
-        data.approvedForPublic is bool &&
-        data.approvedByUid is string && data.approvedByUid.size() >= 1 && data.approvedByUid.size() <= 128 &&
-        data.publishedAt is timestamp;
-    }
-
-    function isValidSocialPost(data) {
-      return data.keys().hasAll(['familyId', 'authorUid', 'authorName', 'authorRole', 'content', 'reactionsCount', 'commentsCount', 'approvedForHome', 'approvedForOfficialDoc', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly([
-          'familyId', 'authorUid', 'authorName', 'authorRole', 'authorLocation', 'title', 'referenceDate', 'content',
-          'imageUrl', 'imageUrls', 'photoCaptions', 'imageSizeBytes',
-          'mentionedNames', 'mentionedMemberIds', 'mentionedUids',
-          'visibility', 'visibleToUids', 'visibleToMemberIds',
-          'relatedToSelf', 'relatedMemberIds', 'relatedMemberNames',
-          'reactionsCount', 'commentsCount', 'approvedForHome', 'approvedForOfficialDoc', 'approvedBy', 'moderationStatus', 'createdAt', 'updatedAt'
-        ]) &&
-        data.familyId == 'ne-nkanga' &&
-        isValidId(data.authorUid) &&
-        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 120 &&
-        data.authorRole in ['super_admin', 'elder', 'treasurer', 'secretary', 'member'] &&
-        isOptionalString(data, 'authorLocation', 100) &&
-        isOptionalString(data, 'title', 160) &&
-        isOptionalString(data, 'referenceDate', 20) &&
-        data.content is string && data.content.size() >= 1 && data.content.size() <= 4000 &&
-        isOptionalString(data, 'imageUrl', 400) &&
-        isValidImageUrls(data) &&
-        isValidStringList(data, 'photoCaptions', 8, 220) &&
-        isOptionalInt(data, 'imageSizeBytes', 0, 125829120) &&
-        isValidStringList(data, 'mentionedNames', 20, 140) &&
-        isValidStringList(data, 'mentionedMemberIds', 20, 128) &&
-        isValidStringList(data, 'mentionedUids', 20, 128) &&
-        (!('visibility' in data) || data.visibility in ['family', 'private_mentions']) &&
-        isValidStringList(data, 'visibleToUids', 30, 128) &&
-        isValidStringList(data, 'visibleToMemberIds', 30, 128) &&
-        isOptionalBool(data, 'relatedToSelf') &&
-        isValidStringList(data, 'relatedMemberIds', 25, 128) &&
-        isValidStringList(data, 'relatedMemberNames', 25, 140) &&
-        data.reactionsCount is int && data.reactionsCount >= 0 &&
-        data.commentsCount is int && data.commentsCount >= 0 &&
-        data.approvedForHome is bool &&
-        data.approvedForOfficialDoc is bool &&
-        isOptionalString(data, 'approvedBy', 128) &&
-        (!('moderationStatus' in data) || data.moderationStatus in ['pending', 'approved', 'rejected']) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidPendingPost(data) {
-      return data.keys().hasAll(['familyId', 'authorUid', 'authorName', 'authorRole', 'content', 'moderationStatus', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly([
-          'familyId', 'authorUid', 'authorName', 'authorRole', 'authorLocation', 'title', 'referenceDate', 'content',
-          'imageUrl', 'imageUrls', 'photoCaptions', 'imageSizeBytes',
-          'mentionedNames', 'mentionedMemberIds', 'mentionedUids',
-          'visibility', 'visibleToUids', 'visibleToMemberIds',
-          'relatedToSelf', 'relatedMemberIds', 'relatedMemberNames',
-          'moderationStatus', 'createdAt', 'updatedAt'
-        ]) &&
-        data.familyId == 'ne-nkanga' &&
-        isValidId(data.authorUid) &&
-        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 120 &&
-        data.authorRole in ['super_admin', 'elder', 'treasurer', 'secretary', 'member'] &&
-        isOptionalString(data, 'authorLocation', 100) &&
-        isOptionalString(data, 'title', 160) &&
-        isOptionalString(data, 'referenceDate', 20) &&
-        data.content is string && data.content.size() >= 1 && data.content.size() <= 4000 &&
-        isOptionalString(data, 'imageUrl', 400) &&
-        isValidImageUrls(data) &&
-        isValidStringList(data, 'photoCaptions', 8, 220) &&
-        isOptionalInt(data, 'imageSizeBytes', 0, 125829120) &&
-        isValidStringList(data, 'mentionedNames', 20, 140) &&
-        isValidStringList(data, 'mentionedMemberIds', 20, 128) &&
-        isValidStringList(data, 'mentionedUids', 20, 128) &&
-        (!('visibility' in data) || data.visibility in ['family', 'private_mentions']) &&
-        isValidStringList(data, 'visibleToUids', 30, 128) &&
-        isValidStringList(data, 'visibleToMemberIds', 30, 128) &&
-        isOptionalBool(data, 'relatedToSelf') &&
-        isValidStringList(data, 'relatedMemberIds', 25, 128) &&
-        isValidStringList(data, 'relatedMemberNames', 25, 140) &&
-        data.moderationStatus in ['pending', 'approved', 'rejected'] &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidPostComment(data) {
-      return data.keys().hasAll(['familyId', 'postId', 'authorUid', 'authorName', 'authorRole', 'text', 'approvedForHome', 'createdAt']) &&
-        data.keys().hasOnly(['familyId', 'postId', 'authorUid', 'authorName', 'authorRole', 'text', 'mentionedNames', 'mentionedMemberIds', 'mentionedUids', 'approvedForHome', 'createdAt']) &&
-        data.familyId == 'ne-nkanga' &&
-        isValidId(data.postId) &&
-        isValidId(data.authorUid) &&
-        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 120 &&
-        data.authorRole in ['super_admin', 'elder', 'treasurer', 'secretary', 'member'] &&
-        data.text is string && data.text.size() >= 1 && data.text.size() <= 800 &&
-        isValidStringList(data, 'mentionedNames', 20, 140) &&
-        isValidStringList(data, 'mentionedMemberIds', 20, 128) &&
-        isValidStringList(data, 'mentionedUids', 20, 128) &&
-        data.approvedForHome is bool &&
-        data.createdAt is timestamp;
-    }
-
-    function isValidPostReaction(data) {
-      return data.keys().hasAll(['familyId', 'postId', 'uid', 'authorName', 'reactionType', 'createdAt']) &&
-        data.keys().hasOnly(['familyId', 'postId', 'uid', 'authorName', 'reactionType', 'createdAt']) &&
-        data.familyId == 'ne-nkanga' &&
-        isValidId(data.postId) &&
-        isValidId(data.uid) &&
-        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 120 &&
-        data.reactionType in ['like', 'love', 'pride', 'celebrate'] &&
-        data.createdAt is timestamp;
-    }
-
-    function isValidConversation(data) {
-      return data.keys().hasAll(['familyId', 'participants', 'lastMessage', 'lastSenderUid', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['familyId', 'participants', 'lastMessage', 'lastSenderUid', 'createdAt', 'updatedAt']) &&
-        data.familyId == 'ne-nkanga' &&
-        data.participants is list && data.participants.size() == 2 &&
-        data.participants[0] is string && data.participants[0].size() <= 128 &&
-        data.participants[1] is string && data.participants[1].size() <= 128 &&
-        data.lastMessage is string && data.lastMessage.size() <= 400 &&
-        isValidId(data.lastSenderUid) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidChatMessage(data) {
-      return data.keys().hasAll(['familyId', 'convId', 'senderUid', 'senderName', 'text', 'createdAt']) &&
-        data.keys().hasOnly(['familyId', 'convId', 'senderUid', 'senderName', 'text', 'imageUrl', 'createdAt']) &&
-        data.familyId == 'ne-nkanga' &&
-        isValidId(data.convId) &&
-        isValidId(data.senderUid) &&
-        data.senderName is string && data.senderName.size() >= 2 && data.senderName.size() <= 120 &&
-        data.text is string && data.text.size() <= 1500 &&
-        isOptionalString(data, 'imageUrl', 400) &&
-        data.createdAt is timestamp;
-    }
-
-    function isValidFamilyMember(data) {
-      return data.keys().hasAll([
-        'familyId', 'memberCode', 'fullName', 'normalizedName', 'gender',
-        'birthDate', 'vitalStatus', 'generation', 'branchName',
-        'residesInAngola', 'country', 'provinceOrCity', 'originVillage',
-        'identitySignature', 'createdBy', 'createdAt', 'updatedAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'memberCode', 'fullName', 'normalizedName', 'gender',
-        'birthDate', 'vitalStatus', 'deathDate', 'deathPlace', 'platformAccessStatus', 'linkedUid',
-        'generation', 'lineageType', 'username', 'familyName',
-        'fatherFamilyName', 'motherFamilyName', 'branchName',
-        'fatherId', 'motherId', 'spouseId', 'spouseIds', 'spouseNames',
-        'fatherName', 'motherName', 'fatherVillage', 'motherVillage',
-        'fatherCountry', 'fatherProvince', 'fatherMunicipality', 'fatherPhotoUrl',
-        'motherCountry', 'motherProvince', 'motherMunicipality', 'motherPhotoUrl',
-        'residesInAngola', 'country', 'provinceOrCity', 'municipality', 'originVillage',
-        'occupation', 'biography', 'autobiography', 'customFields', 'documentHash', 'identitySignature',
-        'photoUrl', 'approvedForOfficialDoc', 'createdBy', 'createdAt', 'updatedAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      data.memberCode is string && data.memberCode.size() >= 4 && data.memberCode.size() <= 32 &&
-      data.memberCode.matches('^[A-Z0-9\\-]+$') &&
-      data.fullName is string && data.fullName.size() >= 3 && data.fullName.size() <= 140 &&
-      data.normalizedName is string && data.normalizedName.size() >= 3 && data.normalizedName.size() <= 140 &&
-      data.gender in ['M', 'F'] &&
-      data.birthDate is string && data.birthDate.size() >= 4 && data.birthDate.size() <= 32 &&
-      data.vitalStatus in ['alive', 'deceased'] &&
-      isOptionalString(data, 'deathDate', 32) &&
-      isOptionalString(data, 'deathPlace', 120) &&
-      (!('platformAccessStatus' in data) || data.platformAccessStatus in ['active_user', 'offline_no_phone', 'not_registered_yet']) &&
-      isOptionalString(data, 'linkedUid', 128) &&
-      data.generation is int && data.generation >= 1 && data.generation <= 12 &&
-      (!('lineageType' in data) || data.lineageType in ['familia_materna', 'filho_paterno', 'neto_geracao', 'conjuge', 'amigo', 'convidado']) &&
-      isOptionalString(data, 'username', 40) &&
-      isOptionalString(data, 'familyName', 80) &&
-      isOptionalString(data, 'fatherFamilyName', 80) &&
-      isOptionalString(data, 'motherFamilyName', 80) &&
-      data.branchName is string && data.branchName.size() >= 2 && data.branchName.size() <= 100 &&
-      isOptionalString(data, 'fatherId', 128) &&
-      isOptionalString(data, 'motherId', 128) &&
-      isOptionalString(data, 'spouseId', 128) &&
-      isValidStringList(data, 'spouseIds', 10, 128) &&
-      isValidStringList(data, 'spouseNames', 10, 140) &&
-      isOptionalString(data, 'fatherName', 140) &&
-      isOptionalString(data, 'motherName', 140) &&
-      isOptionalString(data, 'fatherVillage', 80) &&
-      isOptionalString(data, 'motherVillage', 80) &&
-      isOptionalString(data, 'fatherCountry', 80) &&
-      isOptionalString(data, 'fatherProvince', 100) &&
-      isOptionalString(data, 'fatherMunicipality', 100) &&
-      isOptionalString(data, 'fatherPhotoUrl', 400) &&
-      isOptionalString(data, 'motherCountry', 80) &&
-      isOptionalString(data, 'motherProvince', 100) &&
-      isOptionalString(data, 'motherMunicipality', 100) &&
-      isOptionalString(data, 'motherPhotoUrl', 400) &&
-      data.residesInAngola is bool &&
-      data.country is string && data.country.size() >= 2 && data.country.size() <= 80 &&
-      data.provinceOrCity is string && data.provinceOrCity.size() >= 2 && data.provinceOrCity.size() <= 100 &&
-      isOptionalString(data, 'municipality', 100) &&
-      data.originVillage is string && data.originVillage.size() >= 2 && data.originVillage.size() <= 80 &&
-      isOptionalString(data, 'occupation', 120) &&
-      isOptionalString(data, 'biography', 8000) &&
-      isOptionalString(data, 'autobiography', 8000) &&
-      isValidCustomFieldsList(data) &&
-      isOptionalString(data, 'documentHash', 128) &&
-      isValidId(data.identitySignature) &&
-      isOptionalString(data, 'photoUrl', 400) &&
-      isOptionalBool(data, 'approvedForOfficialDoc') &&
-      data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
-      data.createdAt is timestamp &&
-      data.updatedAt is timestamp;
-    }
-
-    function isValidMemberContact(data) {
-      return data.keys().hasAll(['familyId', 'memberId', 'ownerUid', 'documentType', 'updatedAt']) &&
-        data.keys().hasOnly(['familyId', 'memberId', 'ownerUid', 'documentType', 'documentNumber', 'phone', 'email', 'address', 'updatedAt']) &&
-        data.familyId == 'ne-nkanga' &&
-        isValidId(data.memberId) &&
-        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
-        data.documentType in ['BI', 'Passaporte', 'Cedula', 'CartaoResidencia', 'Outro'] &&
-        isOptionalString(data, 'documentNumber', 40) &&
-        isOptionalString(data, 'phone', 40) &&
-        isOptionalString(data, 'email', 160) &&
-        isOptionalString(data, 'address', 240) &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidIdentityIndex(data) {
-      return data.keys().hasAll(['familyId', 'indexType', 'memberId', 'fullName', 'country', 'provinceOrCity', 'createdBy', 'createdAt']) &&
-        data.keys().hasOnly(['familyId', 'indexType', 'memberId', 'fullName', 'country', 'provinceOrCity', 'createdBy', 'createdAt']) &&
-        data.familyId == 'ne-nkanga' &&
-        data.indexType in ['signature', 'document'] &&
-        isValidId(data.memberId) &&
-        data.fullName is string && data.fullName.size() >= 3 && data.fullName.size() <= 140 &&
-        data.country is string && data.country.size() >= 2 && data.country.size() <= 80 &&
-        data.provinceOrCity is string && data.provinceOrCity.size() >= 2 && data.provinceOrCity.size() <= 100 &&
-        data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
-        data.createdAt is timestamp;
-    }
-
-    function isValidContribution(data) {
-      return data.keys().hasAll([
-        'familyId', 'memberName', 'originRegion', 'country', 'category',
-        'amount', 'currency', 'amountAOA', 'date', 'status', 'recordedBy', 'createdAt', 'updatedAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'memberId', 'memberName', 'originRegion', 'country', 'category',
-        'amount', 'currency', 'amountAOA', 'date', 'reference', 'fundOrigin', 'status', 'notes',
-        'eventId', 'eventTitle', 'loanId',
-        'recordedBy', 'createdAt', 'updatedAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      isOptionalString(data, 'memberId', 128) &&
-      data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 140 &&
-      data.originRegion in ['Angola', 'Diaspora'] &&
-      data.country is string && data.country.size() >= 2 && data.country.size() <= 80 &&
-      data.category in [
-        'Quota Mensal', 'Fundo Aldeia Tanga', 'Fundo Solidario',
-        'Fundo Educacao', 'Empresa Familiar', 'Doacao Especial',
-        'Receita de Evento', 'Liquidacao Emprestimo', 'Emprestimo Recebido'
-      ] &&
-      data.amount is number && data.amount > 0 &&
-      data.currency in ['AOA', 'EUR', 'USD'] &&
-      data.amountAOA is number && data.amountAOA > 0 &&
-      data.date is string && data.date.size() >= 8 && data.date.size() <= 16 &&
-      isOptionalString(data, 'reference', 80) &&
-      isOptionalString(data, 'fundOrigin', 120) &&
-      data.status in ['confirmed', 'pending'] &&
-      isOptionalString(data, 'notes', 300) &&
-      isOptionalString(data, 'eventId', 128) &&
-      isOptionalString(data, 'eventTitle', 160) &&
-      isOptionalString(data, 'loanId', 128) &&
-      data.recordedBy is string && data.recordedBy.size() >= 1 && data.recordedBy.size() <= 128 &&
-      data.createdAt is timestamp &&
-      data.updatedAt is timestamp;
-    }
-
-    function isValidExpense(data) {
-      return data.keys().hasAll([
-        'familyId', 'title', 'category', 'amountAOA', 'date',
-        'beneficiary', 'status', 'recordedBy', 'createdAt', 'updatedAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'title', 'category', 'amountAOA', 'date',
-        'beneficiary', 'status', 'notes', 'eventId', 'eventTitle', 'loanId',
-        'recordedBy', 'createdAt', 'updatedAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      data.title is string && data.title.size() >= 3 && data.title.size() <= 140 &&
-      data.category in [
-        'Apoio Social', 'Saude', 'Educacao', 'Infraestrutura Tanga',
-        'Eventos Familiares', 'Administrativo', 'Concessao Emprestimo', 'Liquidacao Divida'
-      ] &&
-      data.amountAOA is number && data.amountAOA > 0 &&
-      data.date is string && data.date.size() >= 8 && data.date.size() <= 16 &&
-      data.beneficiary is string && data.beneficiary.size() >= 2 && data.beneficiary.size() <= 140 &&
-      data.status in ['approved', 'paid', 'pending'] &&
-      isOptionalString(data, 'notes', 400) &&
-      isOptionalString(data, 'eventId', 128) &&
-      isOptionalString(data, 'eventTitle', 160) &&
-      isOptionalString(data, 'loanId', 128) &&
-      data.recordedBy is string && data.recordedBy.size() >= 1 && data.recordedBy.size() <= 128 &&
-      data.createdAt is timestamp &&
-      data.updatedAt is timestamp;
-    }
-
-    function isValidFamilyLoan(data) {
-      return data.keys().hasAll([
-        'familyId', 'loanType', 'partyName', 'principalAOA', 'paidAmountAOA',
-        'remainingAmountAOA', 'date', 'purpose', 'status', 'recordedBy', 'createdAt', 'updatedAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'loanType', 'partyName', 'memberId', 'debtorUid', 'eventId', 'eventTitle',
-        'principalAOA', 'paidAmountAOA', 'remainingAmountAOA',
-        'interestRatePercent', 'interestPeriod', 'date', 'dueDate', 'settledDate', 'fundOrigin',
-        'purpose', 'notes', 'status', 'recordedBy', 'createdAt', 'updatedAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      data.loanType in ['emprestimo_concedido', 'divida_contraida'] &&
-      data.partyName is string && data.partyName.size() >= 2 && data.partyName.size() <= 140 &&
-      isOptionalString(data, 'memberId', 128) &&
-      isOptionalString(data, 'debtorUid', 128) &&
-      isOptionalString(data, 'eventId', 128) &&
-      isOptionalString(data, 'eventTitle', 160) &&
-      data.principalAOA is number && data.principalAOA > 0 &&
-      data.paidAmountAOA is number && data.paidAmountAOA >= 0 &&
-      data.remainingAmountAOA is number && data.remainingAmountAOA >= 0 &&
-      (!('interestRatePercent' in data) || (data.interestRatePercent is number && data.interestRatePercent >= 0 && data.interestRatePercent <= 100)) &&
-      (!('interestPeriod' in data) || data.interestPeriod in ['monthly', 'annual']) &&
-      data.date is string && data.date.size() >= 8 && data.date.size() <= 16 &&
-      isOptionalString(data, 'dueDate', 16) &&
-      isOptionalString(data, 'settledDate', 16) &&
-      isOptionalString(data, 'fundOrigin', 120) &&
-      data.purpose is string && data.purpose.size() >= 2 && data.purpose.size() <= 200 &&
-      isOptionalString(data, 'notes', 400) &&
-      data.status in ['active', 'partially_paid', 'settled'] &&
-      isValidId(data.recordedBy) &&
-      data.createdAt is timestamp &&
-      data.updatedAt is timestamp;
-    }
-
-    function isValidLoanSettlement(data) {
-      return data.keys().hasAll([
-        'familyId', 'loanId', 'amountAOA', 'date', 'paymentMethod',
-        'treasuryPosted', 'recordedBy', 'recordedByName', 'createdAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'loanId', 'amountAOA', 'principalPortionAOA', 'interestPortionAOA',
-        'fundOrigin', 'date', 'paymentMethod',
-        'treasuryPosted', 'notes', 'recordedBy', 'recordedByName', 'createdAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      isValidId(data.loanId) &&
-      data.amountAOA is number && data.amountAOA > 0 &&
-      (!('principalPortionAOA' in data) || (data.principalPortionAOA is number && data.principalPortionAOA >= 0)) &&
-      (!('interestPortionAOA' in data) || (data.interestPortionAOA is number && data.interestPortionAOA >= 0)) &&
-      isOptionalString(data, 'fundOrigin', 120) &&
-      data.date is string && data.date.size() >= 8 && data.date.size() <= 16 &&
-      data.paymentMethod in ['Dinheiro', 'Transferencia', 'Multicaixa', 'Outro'] &&
-      data.treasuryPosted is bool &&
-      isOptionalString(data, 'notes', 300) &&
-      isValidId(data.recordedBy) &&
-      data.recordedByName is string && data.recordedByName.size() >= 2 && data.recordedByName.size() <= 120 &&
-      data.createdAt is timestamp;
-    }
-
-    function isValidEnterprise(data) {
-      return data.keys().hasAll([
-        'familyId', 'name', 'sector', 'location', 'inAngola',
-        'managerName', 'annualContributionAOA', 'status', 'createdBy', 'createdAt', 'updatedAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'name', 'sector', 'location', 'inAngola',
-        'managerName', 'managerMemberId', 'annualContributionAOA', 'status',
-        'description', 'createdBy', 'createdAt', 'updatedAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      data.name is string && data.name.size() >= 2 && data.name.size() <= 140 &&
-      data.sector is string && data.sector.size() >= 2 && data.sector.size() <= 80 &&
-      data.location is string && data.location.size() >= 2 && data.location.size() <= 120 &&
-      data.inAngola is bool &&
-      data.managerName is string && data.managerName.size() >= 2 && data.managerName.size() <= 120 &&
-      isOptionalString(data, 'managerMemberId', 128) &&
-      data.annualContributionAOA is number && data.annualContributionAOA >= 0 &&
-      data.status in ['active', 'planning', 'paused'] &&
-      isOptionalString(data, 'description', 500) &&
-      data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
-      data.createdAt is timestamp &&
-      data.updatedAt is timestamp;
-    }
-
-    function isValidEvent(data) {
-      return data.keys().hasAll([
-        'familyId', 'title', 'eventType', 'date', 'location',
-        'isHistorical', 'summary', 'createdBy', 'createdAt', 'updatedAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'title', 'eventType', 'date', 'plannedTime', 'location',
-        'isHistorical', 'eventStatus', 'approvedForPublic', 'approvedForOfficialDoc', 'summary',
-        'imageUrls', 'photoCaptions',
-        'mentionedNames', 'mentionedMemberIds', 'mentionedUids',
-        'relatedMemberIds', 'relatedMemberNames',
-        'visibility', 'visibleToUids', 'visibleToMemberIds',
-        'attendeesCount', 'commentsCount', 'createdBy', 'createdAt', 'updatedAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      data.title is string && data.title.size() >= 3 && data.title.size() <= 160 &&
-      data.eventType in ['Historia', 'Assembleia', 'Casamento', 'Nascimento', 'Homenagem', 'Encontro Diaspora'] &&
-      data.date is string && data.date.size() >= 4 && data.date.size() <= 32 &&
-      isOptionalString(data, 'plannedTime', 20) &&
-      data.location is string && data.location.size() >= 2 && data.location.size() <= 120 &&
-      data.isHistorical is bool &&
-      (!('eventStatus' in data) || data.eventStatus in ['planned', 'completed', 'cancelled']) &&
-      isOptionalBool(data, 'approvedForPublic') &&
-      isOptionalBool(data, 'approvedForOfficialDoc') &&
-      data.summary is string && data.summary.size() >= 5 && data.summary.size() <= 4000 &&
-      isValidImageUrls(data) &&
-      isValidStringList(data, 'photoCaptions', 8, 220) &&
-      isValidStringList(data, 'mentionedNames', 20, 140) &&
-      isValidStringList(data, 'mentionedMemberIds', 20, 128) &&
-      isValidStringList(data, 'mentionedUids', 20, 128) &&
-      isValidStringList(data, 'relatedMemberIds', 25, 128) &&
-      isValidStringList(data, 'relatedMemberNames', 25, 140) &&
-      (!('visibility' in data) || data.visibility in ['family', 'private_mentions']) &&
-      isValidStringList(data, 'visibleToUids', 30, 128) &&
-      isValidStringList(data, 'visibleToMemberIds', 30, 128) &&
-      isOptionalInt(data, 'attendeesCount', 0, 10000) &&
-      isOptionalInt(data, 'commentsCount', 0, 10000) &&
-      data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
-      data.createdAt is timestamp &&
-      data.updatedAt is timestamp;
-    }
-
-    function isValidEventComment(data) {
-      return data.keys().hasAll(['familyId', 'eventId', 'authorUid', 'authorName', 'authorRole', 'text', 'createdAt']) &&
-        data.keys().hasOnly(['familyId', 'eventId', 'authorUid', 'authorName', 'authorRole', 'text', 'createdAt']) &&
-        data.familyId == 'ne-nkanga' &&
-        isValidId(data.eventId) &&
-        isValidId(data.authorUid) &&
-        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 120 &&
-        data.authorRole in ['super_admin', 'elder', 'treasurer', 'secretary', 'member'] &&
-        data.text is string && data.text.size() >= 1 && data.text.size() <= 800 &&
-        data.createdAt is timestamp;
-    }
-
-    function isValidFamilyStory(data) {
-      return data.keys().hasAll([
-        'familyId', 'title', 'category', 'eraOrDate', 'location', 'body',
-        'approvedForOfficialDoc', 'createdBy', 'authorName', 'createdAt', 'updatedAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'title', 'category', 'eraOrDate', 'location', 'village', 'narrator', 'body',
-        'photos', 'relatedMemberIds', 'relatedMemberNames', 'approvedForOfficialDoc',
-        'createdBy', 'authorName', 'createdAt', 'updatedAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      data.title is string && data.title.size() >= 3 && data.title.size() <= 160 &&
-      data.category in ['Origem & Aldeia', 'Linhagem & Ancestrais', 'Tradicao & Cultura', 'Biografia Coletiva', 'Diaspora & Superacao', 'Outro'] &&
-      data.eraOrDate is string && data.eraOrDate.size() >= 1 && data.eraOrDate.size() <= 80 &&
-      data.location is string && data.location.size() >= 2 && data.location.size() <= 120 &&
-      isOptionalString(data, 'village', 80) &&
-      isOptionalString(data, 'narrator', 120) &&
-      data.body is string && data.body.size() >= 5 && data.body.size() <= 12000 &&
-      isValidStoryPhotos(data) &&
-      isValidStringList(data, 'relatedMemberIds', 25, 128) &&
-      isValidStringList(data, 'relatedMemberNames', 25, 140) &&
-      data.approvedForOfficialDoc is bool &&
-      isValidId(data.createdBy) &&
-      data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 120 &&
-      data.createdAt is timestamp &&
-      data.updatedAt is timestamp;
-    }
-
-    function isValidEventAttendance(data) {
-      return data.keys().hasAll([
-        'familyId', 'eventId', 'fullName', 'familyName', 'markedByUid', 'createdAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'eventId', 'memberId', 'uid', 'fullName', 'familyName',
-        'photoUrl', 'village', 'lineageLabel', 'notes', 'markedByUid', 'createdAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      isValidId(data.eventId) &&
-      isOptionalString(data, 'memberId', 128) &&
-      isOptionalString(data, 'uid', 128) &&
-      data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 140 &&
-      data.familyName is string && data.familyName.size() >= 2 && data.familyName.size() <= 80 &&
-      isOptionalString(data, 'photoUrl', 400) &&
-      isOptionalString(data, 'village', 80) &&
-      isOptionalString(data, 'lineageLabel', 80) &&
-      isOptionalString(data, 'notes', 300) &&
-      isValidId(data.markedByUid) &&
-      data.createdAt is timestamp;
-    }
-
-    function isValidDocument(data) {
-      return data.keys().hasAll([
-        'familyId', 'title', 'category', 'issueDate', 'summary', 'authorName', 'createdBy', 'createdAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'title', 'category', 'referenceCode', 'issueDate', 'summary', 'approvedByElders', 'authorName', 'createdBy', 'createdAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      data.title is string && data.title.size() >= 3 && data.title.size() <= 160 &&
-      data.category in ['Ata', 'Estatuto', 'Certidao', 'Relatorio Financeiro', 'Historia', 'Outro'] &&
-      isOptionalString(data, 'referenceCode', 40) &&
-      data.issueDate is string && data.issueDate.size() >= 4 && data.issueDate.size() <= 20 &&
-      data.summary is string && data.summary.size() >= 5 && data.summary.size() <= 1500 &&
-      isOptionalBool(data, 'approvedByElders') &&
-      data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 120 &&
-      data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
-      data.createdAt is timestamp;
-    }
-
-    function isValidCommunication(data) {
-      return data.keys().hasAll([
-        'familyId', 'title', 'body', 'channel', 'priority', 'authorUid', 'authorName', 'createdAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'title', 'body', 'channel', 'priority', 'authorUid', 'authorName', 'authorLocation', 'createdAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
-      data.body is string && data.body.size() >= 2 && data.body.size() <= 1500 &&
-      data.channel in ['Comunicado Oficial', 'Angola', 'Diaspora', 'Geral'] &&
-      data.priority in ['normal', 'important'] &&
-      data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
-      data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 120 &&
-      isOptionalString(data, 'authorLocation', 100) &&
-      data.createdAt is timestamp;
-    }
-
-    function isValidFileDownloadRequest(data) {
-      return data.keys().hasAll([
-        'familyId', 'requesterUid', 'requesterName', 'requesterRole', 'fileScope', 'reason', 'status', 'createdAt', 'updatedAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'requesterUid', 'requesterName', 'requesterRole', 'fileScope', 'reason', 'purposeDetails',
-        'status', 'approvedByUid', 'approvedByName', 'expiresAtMs', 'createdAt', 'updatedAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      isValidId(data.requesterUid) &&
-      data.requesterName is string && data.requesterName.size() >= 2 && data.requesterName.size() <= 120 &&
-      data.requesterRole in ['super_admin', 'elder', 'treasurer', 'secretary', 'member'] &&
-      data.fileScope in ['todos', 'membros', 'tesouraria', 'eventos', 'documentos'] &&
-      data.reason in ['Festa / Cerimonia Familiar', 'Registo Pessoal', 'Consulta Genealogica', 'Assunto Oficial', 'Outro'] &&
-      isOptionalString(data, 'purposeDetails', 400) &&
-      data.status in ['pending', 'approved', 'rejected', 'revoked'] &&
-      isOptionalString(data, 'approvedByUid', 128) &&
-      isOptionalString(data, 'approvedByName', 120) &&
-      isOptionalInt(data, 'expiresAtMs', 0, 9999999999999) &&
-      data.createdAt is timestamp &&
-      data.updatedAt is timestamp;
-    }
-
-    function isValidSecurityAuditLog(data) {
-      return data.keys().hasAll([
-        'familyId', 'actorUid', 'actorName', 'actorRole', 'action', 'details', 'createdAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'actorUid', 'actorName', 'actorRole', 'action', 'targetId', 'details', 'createdAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      isValidId(data.actorUid) &&
-      data.actorName is string && data.actorName.size() >= 2 && data.actorName.size() <= 120 &&
-      data.actorRole in ['super_admin', 'elder', 'treasurer', 'secretary', 'member'] &&
-      data.action is string && data.action.size() >= 2 && data.action.size() <= 80 &&
-      isOptionalString(data, 'targetId', 128) &&
-      data.details is string && data.details.size() >= 2 && data.details.size() <= 400 &&
-      data.createdAt is timestamp;
-    }
-
-    function isValidDeathReport(data) {
-      return data.keys().hasAll([
-        'familyId', 'memberId', 'memberName', 'deathDate', 'reportedByUid', 'reportedByName', 'status', 'createdAt', 'updatedAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'memberId', 'memberName', 'linkedUid', 'deathDate', 'deathPlace', 'causeOrNotes',
-        'reportedByUid', 'reportedByName', 'status', 'reviewedByUid', 'reviewedByName', 'createdEventId',
-        'createdAt', 'updatedAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      isValidId(data.memberId) &&
-      data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 140 &&
-      isOptionalString(data, 'linkedUid', 128) &&
-      data.deathDate is string && data.deathDate.size() >= 4 && data.deathDate.size() <= 32 &&
-      isOptionalString(data, 'deathPlace', 120) &&
-      isOptionalString(data, 'causeOrNotes', 400) &&
-      isValidId(data.reportedByUid) &&
-      data.reportedByName is string && data.reportedByName.size() >= 2 && data.reportedByName.size() <= 120 &&
-      data.status in ['pending', 'confirmed', 'rejected'] &&
-      isOptionalString(data, 'reviewedByUid', 128) &&
-      isOptionalString(data, 'reviewedByName', 120) &&
-      isOptionalString(data, 'createdEventId', 128) &&
-      data.createdAt is timestamp &&
-      data.updatedAt is timestamp;
-    }
-
-    function isValidPasswordSupportRequest(data) {
-      return data.keys().hasAll([
-        'familyId', 'requesterUid', 'requesterName', 'requesterEmail', 'reason', 'status', 'createdAt', 'updatedAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'requesterUid', 'requesterName', 'requesterEmail', 'username', 'reason',
-        'status', 'resolvedByUid', 'resolvedByName', 'adminNote', 'createdAt', 'updatedAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      isValidId(data.requesterUid) &&
-      data.requesterName is string && data.requesterName.size() >= 2 && data.requesterName.size() <= 120 &&
-      data.requesterEmail is string && data.requesterEmail.size() >= 5 && data.requesterEmail.size() <= 160 &&
-      isOptionalString(data, 'username', 40) &&
-      data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 400 &&
-      data.status in ['pending', 'resolved'] &&
-      isOptionalString(data, 'resolvedByUid', 128) &&
-      isOptionalString(data, 'resolvedByName', 120) &&
-      isOptionalString(data, 'adminNote', 300) &&
-      data.createdAt is timestamp &&
-      data.updatedAt is timestamp;
-    }
-
-    function isValidMemberUploadedDocument(data) {
-      return data.keys().hasAll([
-        'familyId', 'title', 'category', 'fileType', 'mimeType', 'fileUrl',
-        'scope', 'docDate', 'uploadedByUid', 'uploadedByName', 'createdAt', 'updatedAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'title', 'category', 'fileType', 'mimeType', 'fileUrl',
-        'fileSizeBytes', 'scope', 'targetMemberId', 'targetMemberName', 'docDate',
-        'summary', 'approvedForOfficialDoc', 'uploadedByUid', 'uploadedByName',
-        'createdAt', 'updatedAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
-      data.category in ['Biografia', 'Autobiografia', 'Certidao', 'Identificacao', 'Memoria', 'Historia Familiar', 'Comprovativo', 'Outro'] &&
-      data.fileType in ['image', 'pdf'] &&
-      data.mimeType in ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf'] &&
-      data.fileUrl is string && data.fileUrl.size() >= 4 && data.fileUrl.size() <= 400 &&
-      isOptionalInt(data, 'fileSizeBytes', 0, 15728640) &&
-      data.scope in ['self', 'member', 'family'] &&
-      isOptionalString(data, 'targetMemberId', 128) &&
-      isOptionalString(data, 'targetMemberName', 140) &&
-      data.docDate is string && data.docDate.size() >= 4 && data.docDate.size() <= 20 &&
-      isOptionalString(data, 'summary', 1500) &&
-      isOptionalBool(data, 'approvedForOfficialDoc') &&
-      isValidId(data.uploadedByUid) &&
-      data.uploadedByName is string && data.uploadedByName.size() >= 2 && data.uploadedByName.size() <= 120 &&
-      data.createdAt is timestamp &&
-      data.updatedAt is timestamp;
-    }
-
-    function isValidKinshipAssertion(data) {
-      return data.keys().hasAll([
-        'familyId', 'fromMemberId', 'fromMemberName', 'toMemberId', 'toMemberName',
-        'relationLabel', 'createdByUid', 'createdByName', 'createdAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'fromMemberId', 'fromMemberName', 'toMemberId', 'toMemberName',
-        'relationLabel', 'reverseRelationLabel', 'notes', 'createdByUid', 'createdByName', 'createdAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      isValidId(data.fromMemberId) &&
-      data.fromMemberName is string && data.fromMemberName.size() >= 2 && data.fromMemberName.size() <= 140 &&
-      isValidId(data.toMemberId) &&
-      data.fromMemberId != data.toMemberId &&
-      data.toMemberName is string && data.toMemberName.size() >= 2 && data.toMemberName.size() <= 140 &&
-      data.relationLabel is string && data.relationLabel.size() >= 2 && data.relationLabel.size() <= 80 &&
-      isOptionalString(data, 'reverseRelationLabel', 80) &&
-      isOptionalString(data, 'notes', 400) &&
-      isValidId(data.createdByUid) &&
-      data.createdByName is string && data.createdByName.size() >= 2 && data.createdByName.size() <= 120 &&
-      data.createdAt is timestamp;
-    }
-
-    function isValidTraditionalDisease(data) {
-      return data.keys().hasAll([
-        'familyId', 'name', 'normalizedName', 'createdBy', 'createdByName', 'createdAt', 'updatedAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'name', 'normalizedName', 'description',
-        'createdBy', 'createdByName', 'createdAt', 'updatedAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
-      data.normalizedName is string && data.normalizedName.size() >= 2 && data.normalizedName.size() <= 120 &&
-      isOptionalString(data, 'description', 600) &&
-      isValidId(data.createdBy) &&
-      data.createdByName is string && data.createdByName.size() >= 2 && data.createdByName.size() <= 120 &&
-      data.createdAt is timestamp &&
-      data.updatedAt is timestamp;
-    }
-
-    function isValidTraditionalRemedy(data) {
-      return data.keys().hasAll([
-        'familyId', 'title', 'diseaseName', 'ingredients', 'preparation', 'dosage',
-        'createdBy', 'authorName', 'createdAt', 'updatedAt'
-      ]) &&
-      data.keys().hasOnly([
-        'familyId', 'title', 'diseaseId', 'diseaseName', 'ingredients', 'preparation', 'dosage',
-        'notes', 'originOrSource', 'photoUrl', 'createdBy', 'authorName', 'createdAt', 'updatedAt'
-      ]) &&
-      data.familyId == 'ne-nkanga' &&
-      data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
-      isOptionalString(data, 'diseaseId', 128) &&
-      data.diseaseName is string && data.diseaseName.size() >= 2 && data.diseaseName.size() <= 120 &&
-      data.ingredients is string && data.ingredients.size() >= 3 && data.ingredients.size() <= 4000 &&
-      data.preparation is string && data.preparation.size() >= 3 && data.preparation.size() <= 6000 &&
-      data.dosage is string && data.dosage.size() >= 2 && data.dosage.size() <= 1500 &&
-      isOptionalString(data, 'notes', 2000) &&
-      isOptionalString(data, 'originOrSource', 160) &&
-      isOptionalString(data, 'photoUrl', 400) &&
-      isValidId(data.createdBy) &&
-      data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 120 &&
-      data.createdAt is timestamp &&
-      data.updatedAt is timestamp;
-    }
-
-    // ------------------------------------------------------------------
-    // Collection Rules
+    // 2. Bootstrap (4 primeiros cadastros = Administrador Geral) e Contas
     // ------------------------------------------------------------------
     match /systemBootstrap/{docId} {
-      allow get: if isSignedIn() && isValidId(docId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if false;
-      allow create: if isVerified() && docId == 'init' &&
+      allow get: if isSignedIn() && (resource == null || isFamily(existing()));
+      allow create: if isSignedIn() && docId == 'init' &&
         !exists(/databases/$(database)/documents/systemBootstrap/init) &&
-        isValidSystemBootstrap(incoming()) &&
+        isFamily(incoming()) &&
         incoming().adminUid == request.auth.uid &&
-        'adminUids' in incoming() &&
-        incoming().adminUids.size() == 1 &&
-        incoming().adminUids[0] == request.auth.uid &&
-        (!('adminCount' in incoming()) || incoming().adminCount == 1) &&
-        incoming().createdAt == request.time &&
-        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time);
-      allow update: if isVerified() && docId == 'init' &&
-        isValidSystemBootstrap(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().adminUid == existing().adminUid &&
-        incoming().adminEmail == existing().adminEmail &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        'adminUids' in incoming() &&
+        incoming().adminUids is list && incoming().adminUids.size() == 1 &&
+        request.auth.uid in incoming().adminUids &&
+        incoming().createdAt == request.time;
+      allow update: if isSignedIn() && docId == 'init' &&
+        isFamily(incoming()) &&
+        incoming().adminUids is list && incoming().adminUids.size() <= 4 &&
+        request.auth.uid in incoming().adminUids &&
         incoming().diff(existing()).affectedKeys().hasOnly(['adminUids', 'adminCount', 'updatedAt']) &&
-        request.auth.uid != existing().adminUid &&
-        (
-          (
-            !('adminUids' in existing()) &&
-            incoming().adminUids.size() == 2 &&
-            incoming().adminUids[0] == existing().adminUid &&
-            incoming().adminUids[1] == request.auth.uid &&
-            (!('adminCount' in incoming()) || incoming().adminCount == 2)
-          ) ||
-          (
-            'adminUids' in existing() &&
-            existing().adminUids is list &&
-            existing().adminUids.size() >= 1 &&
-            existing().adminUids.size() < 4 &&
-            !(request.auth.uid in existing().adminUids) &&
-            incoming().adminUids.size() == existing().adminUids.size() + 1 &&
-            incoming().adminUids.hasAll(existing().adminUids) &&
-            request.auth.uid in incoming().adminUids &&
-            (!('adminCount' in incoming()) || incoming().adminCount == incoming().adminUids.size())
-          )
-        );
-      allow delete: if false;
+        (!('adminUids' in existing()) || (
+          existing().adminUids.size() < 4 &&
+          !(request.auth.uid in existing().adminUids) &&
+          incoming().adminUids.hasAll(existing().adminUids)
+        ));
     }
 
     match /admins/{uid} {
       allow get: if isOwner(uid) || isAdmin();
       allow list: if isAdmin();
-      allow create: if isAdmin() && isValidId(uid) && isValidAdminUser(incoming()) &&
-        incoming().uid == uid && incoming().createdAt == request.time;
-      allow update: if false;
+      allow create: if isAdmin() && incoming().uid == uid;
       allow delete: if isAdmin() && uid != request.auth.uid;
     }
 
     match /users/{uid} {
       allow get: if isOwner(uid) || isElder();
       allow list: if isElder();
-      allow create: if isOwner(uid) && isValidId(uid) && isValidUserAccount(incoming()) &&
-        incoming().uid == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time && (
-          (isAdmin() && incoming().role == 'super_admin' && incoming().status == 'active') ||
-          (
-            exists(/databases/$(database)/documents/systemBootstrap/init) &&
-            incoming().role == 'member' &&
-            incoming().status == 'pending'
-          )
-        );
-      allow update: if isValidId(uid) && isValidUserAccount(incoming()) &&
-        incoming().uid == existing().uid &&
-        incoming().familyId == existing().familyId &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() ||
-          (
-            isElder() &&
-            uid != request.auth.uid &&
-            existing().role != 'super_admin' &&
-            incoming().role in [existing().role, 'elder'] &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'role', 'status', 'approvedBy', 'profileCategory', 'lineageType', 'linkedMemberId', 'updatedAt'
-            ])
-          ) ||
-          (
-            isOwner(uid) &&
-            (incoming().email == existing().email || incoming().email == request.auth.token.email) &&
-            (!('lineageType' in incoming()) || incoming().lineageType == existing().lineageType || !(incoming().lineageType in ['amigo', 'convidado'])) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'username', 'displayName', 'email', 'familyName', 'fatherFamilyName', 'motherFamilyName',
-              'lineageType', 'village', 'fatherName', 'motherName', 'fatherVillage', 'motherVillage',
-              'fatherCountry', 'fatherProvince', 'fatherMunicipality', 'fatherPhotoUrl',
-              'motherCountry', 'motherProvince', 'motherMunicipality', 'motherPhotoUrl',
-              'country', 'provinceOrCity', 'municipality', 'phone', 'address', 'birthDate', 'gender',
-              'documentType', 'documentNumber', 'photoUrl', 'linkedMemberId', 'updatedAt'
-            ])
-          )
-        );
+      allow create: if isOwner(uid) && isFamily(incoming()) && incoming().uid == request.auth.uid && (
+        (isAdmin() && incoming().role == 'super_admin' && incoming().status == 'active') ||
+        (exists(/databases/$(database)/documents/systemBootstrap/init) && incoming().role == 'member' && incoming().status == 'pending')
+      );
+      allow update: if isFamily(incoming()) && (
+        isAdmin() ||
+        (isElder() && uid != request.auth.uid && existing().get('role', '') != 'super_admin' && incoming().role != 'super_admin') ||
+        (isOwner(uid) && incoming().role == existing().get('role', '') && incoming().status == existing().get('status', ''))
+      );
       allow delete: if (isAdmin() && uid != request.auth.uid) ||
-        (isElder() && uid != request.auth.uid && existing().role != 'super_admin');
+        (isElder() && uid != request.auth.uid && existing().get('role', '') != 'super_admin');
     }
 
     match /usernameIndex/{usernameKey} {
-      allow get: if isValidUsernameKey(usernameKey) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if false;
-      allow create: if isVerified() && isValidUsernameKey(usernameKey) &&
-        isValidUsernameIndex(incoming()) &&
-        incoming().uid == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        !exists(/databases/$(database)/documents/usernameIndex/$(usernameKey));
-      allow update: if isVerified() && isValidUsernameKey(usernameKey) &&
-        isValidUsernameIndex(incoming()) &&
-        incoming().uid == request.auth.uid &&
-        existing().uid == request.auth.uid &&
-        incoming().createdAt == existing().createdAt;
-      allow delete: if isAdmin() || (isVerified() && existing().uid == request.auth.uid);
-    }
-
-    match /mediaAssets/{mediaId} {
-      allow get: if isValidId(mediaId) && (
-        resource == null ||
-        (
-          existing().familyId == 'ne-nkanga' &&
-          (
-            existing().isPublic == true ||
-            isActiveMember() ||
-            (isVerified() && existing().uploaderUid == request.auth.uid)
-          )
-        )
-      );
-      allow list: if false;
-      allow create: if isVerified() && isValidId(mediaId) &&
-        isValidMediaAsset(incoming()) &&
-        incoming().uploaderUid == request.auth.uid &&
-        incoming().createdAt == request.time;
-      allow update: if isElder() && isValidId(mediaId) &&
-        isValidMediaAsset(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().uploaderUid == existing().uploaderUid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['isPublic']);
-      allow delete: if isElder() || (isVerified() && existing().uploaderUid == request.auth.uid);
+      allow get: if resource == null || isFamily(existing());
+      allow create: if isSignedIn() && isFamily(incoming()) && incoming().uid == request.auth.uid;
+      allow update: if isSignedIn() && isFamily(incoming()) && incoming().uid == request.auth.uid && existing().uid == request.auth.uid;
+      allow delete: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
     }
 
     match /memberDirectory/{uid} {
-      allow get: if isActiveMember() && isValidId(uid) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isActiveMember() && existing().familyId == 'ne-nkanga';
-      allow create, update: if isValidId(uid) && isValidMemberDirectoryEntry(incoming()) &&
-        incoming().uid == uid &&
-        incoming().updatedAt == request.time && (
-          isElder() ||
-          (
-            isOwner(uid) &&
-            isActiveMember() &&
-            incoming().role == userDoc().role &&
-            incoming().status == 'active'
-          )
-        );
+      allow get: if isActive() && (resource == null || isFamily(existing()));
+      allow list: if isActive() && isFamily(existing());
+      allow create, update: if isFamily(incoming()) && incoming().uid == uid && (
+        isElder() ||
+        (
+          isOwner(uid) && isActive() &&
+          (!('role' in incoming()) || incoming().role == userDoc().get('role', 'member')) &&
+          (!('status' in incoming()) || incoming().status == 'active')
+        )
+      );
       allow delete: if (isAdmin() && uid != request.auth.uid) ||
-        (isElder() && uid != request.auth.uid && existing().role != 'super_admin');
+        (isElder() && uid != request.auth.uid && existing().get('role', '') != 'super_admin');
     }
 
-    match /familySettings/{settingId} {
-      allow get: if isValidId(settingId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if existing().familyId == 'ne-nkanga';
-      allow create: if isSecretary() && isValidId(settingId) &&
-        isValidFamilySettings(incoming()) &&
-        incoming().updatedBy == request.auth.uid &&
-        incoming().updatedAt == request.time &&
-        ((!('defaultLoanInterestRate' in incoming()) && !('defaultLoanInterestPeriod' in incoming())) || isElder());
-      allow update: if isSecretary() && isValidId(settingId) &&
-        isValidFamilySettings(incoming()) &&
-        incoming().updatedBy == request.auth.uid &&
-        incoming().updatedAt == request.time &&
-        (!['defaultLoanInterestRate', 'defaultLoanInterestPeriod'].hasAny(incoming().diff(existing()).affectedKeys()) || isElder());
-      allow delete: if false;
+    // ------------------------------------------------------------------
+    // 3. Membros da Familia (Vivos e Falecidos), Contactos e Parentesco
+    // ------------------------------------------------------------------
+    match /members/{memberId} {
+      allow get: if isCore() && (resource == null || isFamily(existing()));
+      allow list: if isCore() && isFamily(existing());
+      allow create: if isCore() && isFamily(incoming()) &&
+        incoming().fullName is string && incoming().fullName.size() >= 1 && incoming().fullName.size() <= 200 &&
+        incoming().vitalStatus in ['alive', 'deceased'] &&
+        (incoming().createdBy == request.auth.uid || isAdmin());
+      allow update: if isCore() && isFamily(incoming()) &&
+        (!('approvedForOfficialDoc' in incoming().diff(existing()).affectedKeys()) || isElder());
+      allow delete: if isSecretary() ||
+        (isCore() && existing().get('createdBy', '') == request.auth.uid && existing().get('linkedUid', null) in [null, '']);
     }
 
-    match /publicHighlights/{highlightId} {
-      allow get: if isValidId(highlightId) && (resource == null || (existing().familyId == 'ne-nkanga' && existing().approvedForPublic == true));
-      allow list: if existing().familyId == 'ne-nkanga' && existing().approvedForPublic == true;
-      allow create, update: if isElder() && isValidId(highlightId) &&
-        isValidPublicHighlight(incoming()) &&
-        incoming().approvedByUid == request.auth.uid &&
-        incoming().publishedAt == request.time;
-      allow delete: if isElder();
+    match /memberContacts/{memberId} {
+      allow get: if isCore() && (resource == null || isSecretary() || existing().get('ownerUid', '') == request.auth.uid);
+      allow list: if isCore() && (isSecretary() || existing().get('ownerUid', '') == request.auth.uid);
+      allow create, update: if isCore() && isFamily(incoming()) && incoming().memberId == memberId && (
+        isSecretary() ||
+        incoming().get('ownerUid', '') == request.auth.uid ||
+        (resource != null && existing().get('ownerUid', '') == request.auth.uid)
+      );
+      allow delete: if isSecretary() || (isCore() && existing().get('ownerUid', '') == request.auth.uid);
     }
 
-    match /publicEvents/{eventId} {
-      allow get: if isValidId(eventId) && (resource == null || (existing().familyId == 'ne-nkanga' && existing().approvedForPublic == true));
-      allow list: if existing().familyId == 'ne-nkanga' && existing().approvedForPublic == true;
-      allow create, update: if isSecretary() && isValidId(eventId) &&
-        isValidPublicEvent(incoming()) &&
-        incoming().approvedByUid == request.auth.uid &&
-        incoming().publishedAt == request.time;
-      allow delete: if isSecretary();
+    match /memberIdentityIndex/{indexId} {
+      allow get: if isCore() && (resource == null || isFamily(existing()));
+      allow list: if isCore() && isFamily(existing());
+      allow create, update: if isCore() && isFamily(incoming()) &&
+        incoming().memberId is string && incoming().memberId.size() <= 128 &&
+        incoming().createdBy == request.auth.uid;
+      allow delete: if isCore() && isFamily(existing());
     }
 
+    match /kinshipAssertions/{assertionId} {
+      allow get: if isCore() && (resource == null || isFamily(existing()));
+      allow list: if isCore() && isFamily(existing());
+      allow create: if isCore() && isFamily(incoming()) && incoming().createdByUid == request.auth.uid;
+      allow delete: if isElder() || (isCore() && existing().createdByUid == request.auth.uid);
+    }
+
+    // ------------------------------------------------------------------
+    // 4. Rede Social, Publicacoes, Biografias, Historias e Eventos
+    // ------------------------------------------------------------------
     match /posts/{postId} {
-      allow get: if isActiveMember() && isValidId(postId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isActiveMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isValidId(postId) &&
-        isValidSocialPost(incoming()) &&
-        incoming().approvedForHome == false &&
-        incoming().approvedForOfficialDoc == false &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time && (
-          (
-            isFamilyCoreMember() &&
-            incoming().authorUid == request.auth.uid &&
-            (!('moderationStatus' in incoming()) || incoming().moderationStatus == 'approved')
-          ) ||
-          (
-            isElder() &&
-            exists(/databases/$(database)/documents/pendingPosts/$(postId)) &&
-            get(/databases/$(database)/documents/pendingPosts/$(postId)).data.authorUid == incoming().authorUid &&
-            incoming().approvedBy == request.auth.uid &&
-            incoming().moderationStatus == 'approved'
-          )
-        );
-      allow update: if isActiveMember() && isValidId(postId) &&
-        isValidSocialPost(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().authorUid == existing().authorUid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isElder() ||
-          (
-            isFamilyCoreMember() &&
-            existing().authorUid == request.auth.uid &&
-            incoming().approvedForHome == existing().approvedForHome &&
-            incoming().approvedForOfficialDoc == existing().approvedForOfficialDoc &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'referenceDate', 'content', 'imageUrl', 'imageUrls', 'photoCaptions', 'imageSizeBytes',
-              'mentionedNames', 'mentionedMemberIds', 'mentionedUids',
-              'visibility', 'visibleToUids', 'visibleToMemberIds',
-              'relatedToSelf', 'relatedMemberIds', 'relatedMemberNames', 'updatedAt'
-            ])
-          ) ||
-          (
-            isFamilyCoreMember() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['reactionsCount', 'commentsCount', 'updatedAt'])
-          ) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['reactionsCount', 'updatedAt'])
-        );
-      allow delete: if isElder() || (isFamilyCoreMember() && existing().authorUid == request.auth.uid);
+      allow get: if isActive() && (resource == null || isFamily(existing()));
+      allow list: if isActive() && isFamily(existing());
+      allow create: if isFamily(incoming()) &&
+        incoming().content is string && incoming().content.size() >= 1 && incoming().content.size() <= 8000 &&
+        ((isCore() && incoming().authorUid == request.auth.uid) || isElder());
+      allow update: if isActive() && isFamily(incoming()) && (
+        isElder() ||
+        (
+          isCore() && existing().get('authorUid', '') == request.auth.uid &&
+          !('approvedForHome' in incoming().diff(existing()).affectedKeys()) &&
+          !('approvedForOfficialDoc' in incoming().diff(existing()).affectedKeys())
+        ) ||
+        incoming().diff(existing()).affectedKeys().hasOnly(['reactionsCount', 'commentsCount', 'updatedAt'])
+      );
+      allow delete: if isElder() || (isCore() && existing().get('authorUid', '') == request.auth.uid);
 
       match /comments/{commentId} {
-        allow get: if isActiveMember() && isValidId(postId) && isValidId(commentId) &&
-          exists(/databases/$(database)/documents/posts/$(postId)) &&
-          (resource == null || existing().familyId == 'ne-nkanga');
-        allow list: if isActiveMember() && isValidId(postId) &&
-          exists(/databases/$(database)/documents/posts/$(postId)) &&
-          existing().familyId == 'ne-nkanga';
-        allow create: if isFamilyCoreMember() && isValidId(postId) && isValidId(commentId) &&
-          exists(/databases/$(database)/documents/posts/$(postId)) &&
-          isValidPostComment(incoming()) &&
-          incoming().postId == postId &&
-          incoming().authorUid == request.auth.uid &&
-          incoming().createdAt == request.time;
-        allow update: if isElder() && isValidId(postId) && isValidId(commentId) &&
-          isValidPostComment(incoming()) &&
-          incoming().postId == existing().postId &&
-          incoming().authorUid == existing().authorUid &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['approvedForHome']);
-        allow delete: if isElder() || (isFamilyCoreMember() && existing().authorUid == request.auth.uid);
+        allow get: if isActive() && exists(/databases/$(database)/documents/posts/$(postId)) && (resource == null || isFamily(existing()));
+        allow list: if isActive() && exists(/databases/$(database)/documents/posts/$(postId)) && isFamily(existing());
+        allow create: if isCore() && isFamily(incoming()) && incoming().authorUid == request.auth.uid &&
+          incoming().text is string && incoming().text.size() <= 1500;
+        allow update: if isElder();
+        allow delete: if isElder() || (isCore() && existing().get('authorUid', '') == request.auth.uid);
       }
 
       match /reactions/{uid} {
-        allow get: if isActiveMember() && isValidId(postId) && isValidId(uid) &&
-          exists(/databases/$(database)/documents/posts/$(postId));
-        allow list: if isActiveMember() && isValidId(postId) &&
-          exists(/databases/$(database)/documents/posts/$(postId)) &&
-          existing().familyId == 'ne-nkanga';
-        allow create, update: if isActiveMember() && isOwner(uid) && isValidId(postId) && isValidId(uid) &&
-          exists(/databases/$(database)/documents/posts/$(postId)) &&
-          isValidPostReaction(incoming()) &&
-          incoming().postId == postId &&
-          incoming().uid == request.auth.uid &&
-          incoming().createdAt == request.time;
-        allow delete: if isActiveMember() && isOwner(uid) && isValidId(postId) && isValidId(uid);
+        allow get: if isActive() && exists(/databases/$(database)/documents/posts/$(postId)) && (resource == null || isFamily(existing()));
+        allow list: if isActive() && exists(/databases/$(database)/documents/posts/$(postId)) && isFamily(existing());
+        allow create, update: if isActive() && isOwner(uid) && isFamily(incoming()) && incoming().uid == request.auth.uid;
+        allow delete: if isActive() && isOwner(uid);
       }
     }
 
     match /pendingPosts/{postId} {
-      allow get: if isValidId(postId) && (
-        isElder() ||
-        (isActiveMember() && (resource == null || existing().authorUid == request.auth.uid))
-      );
-      allow list: if (isElder() && existing().familyId == 'ne-nkanga') ||
-        (isActiveMember() && existing().familyId == 'ne-nkanga' && existing().authorUid == request.auth.uid);
-      allow create: if isActiveMember() && isValidId(postId) &&
-        isValidPendingPost(incoming()) &&
-        incoming().authorUid == request.auth.uid &&
-        incoming().moderationStatus == 'pending' &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isElder() && isValidId(postId) &&
-        isValidPendingPost(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().authorUid == existing().authorUid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time;
-      allow delete: if isElder() || (isActiveMember() && existing().authorUid == request.auth.uid);
+      allow get: if isElder() || (isActive() && (resource == null || existing().get('authorUid', '') == request.auth.uid));
+      allow list: if isFamily(existing()) && (isElder() || (isActive() && existing().get('authorUid', '') == request.auth.uid));
+      allow create: if isActive() && isFamily(incoming()) && incoming().authorUid == request.auth.uid && incoming().moderationStatus == 'pending';
+      allow update: if isElder() && isFamily(incoming());
+      allow delete: if isElder() || (isActive() && existing().get('authorUid', '') == request.auth.uid);
     }
 
-    match /conversations/{convId} {
-      allow get: if isFamilyCoreMember() && isValidId(convId) &&
-        (resource == null || (existing().familyId == 'ne-nkanga' && request.auth.uid in existing().participants));
-      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga' &&
-        request.auth.uid in existing().participants;
-      allow create: if isFamilyCoreMember() && isValidId(convId) &&
-        isValidConversation(incoming()) &&
-        request.auth.uid in incoming().participants &&
-        incoming().lastSenderUid == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isFamilyCoreMember() && isValidId(convId) &&
-        isValidConversation(incoming()) &&
-        request.auth.uid in existing().participants &&
-        incoming().participants == existing().participants &&
-        incoming().familyId == existing().familyId &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().lastSenderUid == request.auth.uid &&
-        incoming().updatedAt == request.time;
-      allow delete: if false;
+    match /stories/{storyId} {
+      allow get: if isCore() && (resource == null || isFamily(existing()));
+      allow list: if isCore() && isFamily(existing());
+      allow create: if isCore() && isFamily(incoming()) &&
+        incoming().title is string && incoming().title.size() <= 240 &&
+        incoming().body is string && incoming().body.size() <= 20000 &&
+        incoming().createdBy == request.auth.uid &&
+        (isElder() || !incoming().get('approvedForOfficialDoc', false));
+      allow update: if isCore() && isFamily(incoming()) && (
+        isElder() ||
+        ((isSecretary() || existing().get('createdBy', '') == request.auth.uid) && !('approvedForOfficialDoc' in incoming().diff(existing()).affectedKeys()))
+      );
+      allow delete: if isElder() || (isCore() && existing().get('createdBy', '') == request.auth.uid);
+    }
 
-      match /messages/{msgId} {
-        allow get: if isFamilyCoreMember() && isValidId(convId) && isValidId(msgId) &&
-          request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants;
-        allow list: if isFamilyCoreMember() && isValidId(convId) &&
-          existing().familyId == 'ne-nkanga' &&
-          request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants;
-        allow create: if isFamilyCoreMember() && isValidId(convId) && isValidId(msgId) &&
-          request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants &&
-          isValidChatMessage(incoming()) &&
-          incoming().convId == convId &&
-          incoming().senderUid == request.auth.uid &&
-          incoming().createdAt == request.time;
-        allow update: if false;
-        allow delete: if isFamilyCoreMember() && existing().senderUid == request.auth.uid;
+    match /memberDocuments/{docId} {
+      allow get: if isCore() && (resource == null || isFamily(existing()));
+      allow list: if isCore() && isFamily(existing());
+      allow create: if isCore() && isFamily(incoming()) && incoming().uploadedByUid == request.auth.uid;
+      allow update: if isCore() && isFamily(incoming()) && (
+        isElder() ||
+        (existing().get('uploadedByUid', '') == request.auth.uid && !('approvedForOfficialDoc' in incoming().diff(existing()).affectedKeys()))
+      );
+      allow delete: if isElder() || (isCore() && existing().get('uploadedByUid', '') == request.auth.uid);
+    }
+
+    match /events/{eventId} {
+      allow get: if isActive() && (resource == null || isFamily(existing()));
+      allow list: if isActive() && isFamily(existing());
+      allow create: if isCore() && isFamily(incoming()) && incoming().createdBy == request.auth.uid;
+      allow update: if isActive() && isFamily(incoming()) && (
+        isSecretary() ||
+        (
+          isCore() && existing().get('createdBy', '') == request.auth.uid &&
+          !('approvedForPublic' in incoming().diff(existing()).affectedKeys()) &&
+          !('approvedForOfficialDoc' in incoming().diff(existing()).affectedKeys())
+        ) ||
+        (isCore() && incoming().diff(existing()).affectedKeys().hasOnly(['imageUrls', 'photoCaptions', 'attendeesCount', 'commentsCount', 'updatedAt'])) ||
+        incoming().diff(existing()).affectedKeys().hasOnly(['attendeesCount', 'commentsCount', 'updatedAt'])
+      );
+      allow delete: if isSecretary();
+
+      match /attendances/{attendeeId} {
+        allow get: if isActive() && exists(/databases/$(database)/documents/events/$(eventId)) && (resource == null || isFamily(existing()));
+        allow list: if isActive() && exists(/databases/$(database)/documents/events/$(eventId)) && isFamily(existing());
+        allow create: if isActive() && isFamily(incoming()) && incoming().markedByUid == request.auth.uid;
+        allow delete: if isSecretary() || (isActive() && existing().get('markedByUid', '') == request.auth.uid);
+      }
+
+      match /comments/{commentId} {
+        allow get: if isActive() && exists(/databases/$(database)/documents/events/$(eventId)) && (resource == null || isFamily(existing()));
+        allow list: if isActive() && exists(/databases/$(database)/documents/events/$(eventId)) && isFamily(existing());
+        allow create: if isActive() && isFamily(incoming()) && incoming().authorUid == request.auth.uid;
+        allow delete: if isSecretary() || (isActive() && existing().get('authorUid', '') == request.auth.uid);
       }
     }
 
-    match /memberIdentityIndex/{indexId} {
-      allow get: if isFamilyCoreMember() && isValidId(indexId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isFamilyCoreMember() && isValidId(indexId) &&
-        isValidIdentityIndex(incoming()) &&
-        incoming().createdBy == request.auth.uid &&
-        incoming().createdAt == request.time;
-      allow update: if isFamilyCoreMember() && isValidId(indexId) &&
-        isValidIdentityIndex(incoming()) &&
-        incoming().createdBy == request.auth.uid &&
-        incoming().createdAt == request.time && (
-          isSecretary() ||
-          !('memberId' in existing()) ||
-          !isValidId(existing().memberId) ||
-          !exists(/databases/$(database)/documents/members/$(existing().memberId))
-        );
-      allow delete: if isSecretary() || (
-        isFamilyCoreMember() && (
-          existing().createdBy == request.auth.uid ||
-          !('memberId' in existing()) ||
-          !isValidId(existing().memberId) ||
-          !exists(/databases/$(database)/documents/members/$(existing().memberId))
-        )
-      );
+    // ------------------------------------------------------------------
+    // 5. Midia, Configuracoes, Destaques Publicos, Chat e Comunicados
+    // ------------------------------------------------------------------
+    match /mediaAssets/{mediaId} {
+      allow get: if resource == null || (isFamily(existing()) && (existing().get('isPublic', false) == true || isActive() || (isSignedIn() && existing().get('uploaderUid', '') == request.auth.uid)));
+      allow create: if isSignedIn() && isFamily(incoming()) && incoming().uploaderUid == request.auth.uid &&
+        incoming().sizeBytes is number && incoming().sizeBytes <= 950000;
+      allow update: if isElder() && incoming().diff(existing()).affectedKeys().hasOnly(['isPublic']);
+      allow delete: if isElder() || (isSignedIn() && existing().get('uploaderUid', '') == request.auth.uid);
     }
 
-    match /members/{memberId} {
-      allow get: if isFamilyCoreMember() && isValidId(memberId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isFamilyCoreMember() && isValidId(memberId) &&
-        isValidFamilyMember(incoming()) &&
-        incoming().createdBy == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isFamilyCoreMember() && isValidId(memberId) &&
-        isValidFamilyMember(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().createdBy == existing().createdBy &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isSecretary() ||
-          (
-            (
-              existing().createdBy == request.auth.uid ||
-              ('linkedUid' in existing() && existing().linkedUid == request.auth.uid) ||
-              (userDocExists() && 'linkedMemberId' in userDoc() && userDoc().linkedMemberId == memberId)
-            ) &&
-            (!('linkedUid' in incoming().diff(existing()).affectedKeys()) || incoming().linkedUid == request.auth.uid) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'residesInAngola', 'country', 'provinceOrCity', 'municipality', 'occupation',
-              'biography', 'autobiography', 'customFields', 'vitalStatus', 'deathDate', 'deathPlace',
-              'platformAccessStatus', 'linkedUid',
-              'spouseId', 'spouseIds', 'spouseNames', 'fatherId', 'motherId',
-              'fatherName', 'motherName', 'fatherVillage', 'motherVillage',
-              'fatherCountry', 'fatherProvince', 'fatherMunicipality', 'fatherPhotoUrl',
-              'motherCountry', 'motherProvince', 'motherMunicipality', 'motherPhotoUrl',
-              'fatherFamilyName', 'motherFamilyName', 'username',
-              'lineageType', 'familyName', 'photoUrl', 'updatedAt'
-            ])
-          ) ||
-          (
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'residesInAngola', 'country', 'provinceOrCity', 'municipality', 'occupation',
-              'biography', 'autobiography', 'customFields', 'deathDate', 'deathPlace',
-              'spouseId', 'spouseIds', 'spouseNames', 'fatherId', 'motherId',
-              'fatherName', 'motherName', 'fatherVillage', 'motherVillage',
-              'fatherCountry', 'fatherProvince', 'fatherMunicipality', 'fatherPhotoUrl',
-              'motherCountry', 'motherProvince', 'motherMunicipality', 'motherPhotoUrl',
-              'fatherFamilyName', 'motherFamilyName', 'familyName', 'photoUrl', 'updatedAt'
-            ])
-          )
-        );
-      allow delete: if isSecretary();
+    match /familySettings/{settingId} {
+      allow get: if resource == null || isFamily(existing());
+      allow list: if isFamily(existing());
+      allow create, update: if isSecretary() && isFamily(incoming());
     }
 
-    match /memberContacts/{memberId} {
-      allow get: if isFamilyCoreMember() && isValidId(memberId) &&
-        (resource == null || isSecretary() || existing().ownerUid == request.auth.uid);
-      allow list: if isFamilyCoreMember() &&
-        (isSecretary() || existing().ownerUid == request.auth.uid);
-      allow create: if isFamilyCoreMember() && isValidId(memberId) &&
-        isValidMemberContact(incoming()) &&
-        incoming().memberId == memberId &&
-        (incoming().ownerUid == request.auth.uid || isSecretary()) &&
-        incoming().updatedAt == request.time;
-      allow update: if isFamilyCoreMember() && isValidId(memberId) &&
-        isValidMemberContact(incoming()) &&
-        incoming().memberId == existing().memberId &&
-        incoming().ownerUid == existing().ownerUid &&
-        incoming().updatedAt == request.time && (
-          isSecretary() ||
-          (
-            existing().ownerUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'documentType', 'documentNumber', 'phone', 'email', 'address', 'updatedAt'
-            ])
-          )
-        );
+    match /publicHighlights/{highlightId} {
+      allow get: if resource == null || (isFamily(existing()) && existing().approvedForPublic == true);
+      allow list: if isFamily(existing()) && existing().approvedForPublic == true;
+      allow create, update, delete: if isElder();
+    }
+
+    match /publicEvents/{eventId} {
+      allow get: if resource == null || (isFamily(existing()) && existing().approvedForPublic == true);
+      allow list: if isFamily(existing()) && existing().approvedForPublic == true;
+      allow create, update, delete: if isSecretary();
+    }
+
+    match /conversations/{convId} {
+      allow get: if isCore() && (resource == null || (isFamily(existing()) && request.auth.uid in existing().get('participants', [])));
+      allow list: if isCore() && isFamily(existing()) && request.auth.uid in existing().get('participants', []);
+      allow create: if isCore() && isFamily(incoming()) && incoming().participants is list &&
+        incoming().participants.size() == 2 && request.auth.uid in incoming().participants;
+      allow update: if isCore() && isFamily(incoming()) &&
+        request.auth.uid in existing().get('participants', []) && incoming().participants == existing().get('participants', []);
+
+      match /messages/{msgId} {
+        allow get: if isCore() && exists(/databases/$(database)/documents/conversations/$(convId)) &&
+          request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants;
+        allow list: if isCore() && isFamily(existing()) &&
+          exists(/databases/$(database)/documents/conversations/$(convId)) &&
+          request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants;
+        allow create: if isCore() && isFamily(incoming()) && incoming().senderUid == request.auth.uid &&
+          exists(/databases/$(database)/documents/conversations/$(convId)) &&
+          request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants;
+        allow delete: if isCore() && existing().get('senderUid', '') == request.auth.uid;
+      }
+    }
+
+    match /communications/{messageId} {
+      allow get: if isActive() && (resource == null || isFamily(existing()));
+      allow list: if isActive() && isFamily(existing());
+      allow create: if isCore() && isFamily(incoming()) && incoming().authorUid == request.auth.uid &&
+        (isSecretary() || incoming().channel != 'Comunicado Oficial');
+      allow delete: if isSecretary() || (isCore() && existing().get('authorUid', '') == request.auth.uid);
+    }
+
+    // ------------------------------------------------------------------
+    // 6. Documentos Oficiais, Tesouraria, Remedios e Governanca
+    // ------------------------------------------------------------------
+    match /documents/{documentId} {
+      allow get: if isCore() && (resource == null || isFamily(existing()));
+      allow list: if isCore() && isFamily(existing());
+      allow create: if isSecretary() && isFamily(incoming());
+      allow update: if isElder() && isFamily(incoming());
       allow delete: if isSecretary();
     }
 
     match /contributions/{contributionId} {
-      allow get: if isFamilyCoreMember() && isValidId(contributionId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isFamilyCoreMember() && isValidId(contributionId) &&
-        isValidContribution(incoming()) &&
-        incoming().recordedBy == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
+      allow get: if isCore() && (resource == null || isFamily(existing()));
+      allow list: if isCore() && isFamily(existing());
+      allow create: if isCore() && isFamily(incoming()) && incoming().recordedBy == request.auth.uid &&
         (isTreasurer() || incoming().status == 'pending');
-      allow update: if isTreasurer() && isValidId(contributionId) &&
-        isValidContribution(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().recordedBy == existing().recordedBy &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() ||
-          (
-            existing().status != 'confirmed' &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'amount', 'currency', 'amountAOA', 'category', 'reference', 'fundOrigin', 'notes', 'eventId', 'eventTitle', 'updatedAt'
-            ])
-          )
-        );
-      allow delete: if isTreasurer();
+      allow update, delete: if isTreasurer();
     }
 
     match /expenses/{expenseId} {
-      allow get: if isFamilyCoreMember() && isValidId(expenseId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isTreasurer() && isValidId(expenseId) &&
-        isValidExpense(incoming()) &&
-        incoming().recordedBy == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isTreasurer() && isValidId(expenseId) &&
-        isValidExpense(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().recordedBy == existing().recordedBy &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() ||
-          (
-            existing().status != 'paid' &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'category', 'amountAOA', 'date', 'beneficiary', 'status', 'notes', 'eventId', 'eventTitle', 'updatedAt'
-            ])
-          )
-        );
+      allow get: if isCore() && (resource == null || isFamily(existing()));
+      allow list: if isCore() && isFamily(existing());
+      allow create, update: if isTreasurer() && isFamily(incoming());
       allow delete: if isAdmin();
     }
 
     match /loans/{loanId} {
-      allow get: if isFamilyCoreMember() && isValidId(loanId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isTreasurer() && isValidId(loanId) &&
-        isValidFamilyLoan(incoming()) &&
-        incoming().recordedBy == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isTreasurer() && isValidId(loanId) &&
-        isValidFamilyLoan(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().recordedBy == existing().recordedBy &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() ||
-          (
-            existing().status != 'settled' &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'paidAmountAOA', 'remainingAmountAOA', 'status', 'dueDate', 'settledDate',
-              'interestRatePercent', 'interestPeriod', 'fundOrigin', 'notes', 'updatedAt'
-            ])
-          )
-        );
+      allow get: if isCore() && (resource == null || isFamily(existing()));
+      allow list: if isCore() && isFamily(existing());
+      allow create, update: if isTreasurer() && isFamily(incoming());
       allow delete: if isAdmin();
 
       match /settlements/{settlementId} {
-        allow get: if isFamilyCoreMember() && isValidId(loanId) && isValidId(settlementId) &&
-          exists(/databases/$(database)/documents/loans/$(loanId)) &&
-          (resource == null || existing().familyId == 'ne-nkanga');
-        allow list: if isFamilyCoreMember() && isValidId(loanId) &&
-          exists(/databases/$(database)/documents/loans/$(loanId)) &&
-          existing().familyId == 'ne-nkanga';
-        allow create: if isTreasurer() && isValidId(loanId) && isValidId(settlementId) &&
-          exists(/databases/$(database)/documents/loans/$(loanId)) &&
-          isValidLoanSettlement(incoming()) &&
-          incoming().loanId == loanId &&
-          incoming().recordedBy == request.auth.uid &&
-          incoming().createdAt == request.time;
-        allow update: if isAdmin() && isValidId(loanId) && isValidId(settlementId) &&
-          exists(/databases/$(database)/documents/loans/$(loanId)) &&
-          isValidLoanSettlement(incoming()) &&
-          incoming().familyId == existing().familyId &&
-          incoming().loanId == existing().loanId &&
-          incoming().recordedBy == existing().recordedBy &&
-          incoming().createdAt == existing().createdAt;
+        allow get: if isCore() && exists(/databases/$(database)/documents/loans/$(loanId)) && (resource == null || isFamily(existing()));
+        allow list: if isCore() && exists(/databases/$(database)/documents/loans/$(loanId)) && isFamily(existing());
+        allow create, update: if isTreasurer() && isFamily(incoming());
         allow delete: if isAdmin();
       }
     }
 
     match /enterprises/{enterpriseId} {
-      allow get: if isFamilyCoreMember() && isValidId(enterpriseId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isTreasurer() && isValidId(enterpriseId) &&
-        isValidEnterprise(incoming()) &&
-        incoming().createdBy == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isTreasurer() && isValidId(enterpriseId) &&
-        isValidEnterprise(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().createdBy == existing().createdBy &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'sector', 'location', 'inAngola', 'managerName',
-            'managerMemberId', 'annualContributionAOA', 'status', 'description', 'updatedAt'
-          ])
-        );
+      allow get: if isCore() && (resource == null || isFamily(existing()));
+      allow list: if isCore() && isFamily(existing());
+      allow create, update: if isTreasurer() && isFamily(incoming());
       allow delete: if isAdmin();
     }
 
-    match /events/{eventId} {
-      allow get: if isActiveMember() && isValidId(eventId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isActiveMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isFamilyCoreMember() && isValidId(eventId) &&
-        isValidEvent(incoming()) &&
-        incoming().createdBy == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isActiveMember() && isValidId(eventId) &&
-        isValidEvent(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().createdBy == existing().createdBy &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isSecretary() ||
-          (
-            existing().createdBy == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'eventType', 'date', 'plannedTime', 'location', 'isHistorical', 'eventStatus',
-              'summary', 'imageUrls', 'photoCaptions',
-              'mentionedNames', 'mentionedMemberIds', 'mentionedUids',
-              'relatedMemberIds', 'relatedMemberNames',
-              'visibility', 'visibleToUids', 'visibleToMemberIds',
-              'attendeesCount', 'commentsCount', 'updatedAt'
-            ])
-          ) ||
-          (
-            isFamilyCoreMember() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['imageUrls', 'photoCaptions', 'attendeesCount', 'commentsCount', 'updatedAt'])
-          ) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['attendeesCount', 'commentsCount', 'updatedAt'])
-        );
-      allow delete: if isSecretary();
-
-      match /attendances/{attendeeId} {
-        allow get: if isActiveMember() && isValidId(eventId) && isValidId(attendeeId) &&
-          exists(/databases/$(database)/documents/events/$(eventId)) &&
-          (resource == null || existing().familyId == 'ne-nkanga');
-        allow list: if isActiveMember() && isValidId(eventId) &&
-          exists(/databases/$(database)/documents/events/$(eventId)) &&
-          existing().familyId == 'ne-nkanga';
-        allow create: if isActiveMember() && isValidId(eventId) && isValidId(attendeeId) &&
-          exists(/databases/$(database)/documents/events/$(eventId)) &&
-          isValidEventAttendance(incoming()) &&
-          incoming().eventId == eventId &&
-          incoming().markedByUid == request.auth.uid &&
-          incoming().createdAt == request.time;
-        allow update: if false;
-        allow delete: if isSecretary() || (isActiveMember() && existing().markedByUid == request.auth.uid);
-      }
-
-      match /comments/{commentId} {
-        allow get: if isActiveMember() && isValidId(eventId) && isValidId(commentId) &&
-          exists(/databases/$(database)/documents/events/$(eventId)) &&
-          (resource == null || existing().familyId == 'ne-nkanga');
-        allow list: if isActiveMember() && isValidId(eventId) &&
-          exists(/databases/$(database)/documents/events/$(eventId)) &&
-          existing().familyId == 'ne-nkanga';
-        allow create: if isActiveMember() && isValidId(eventId) && isValidId(commentId) &&
-          exists(/databases/$(database)/documents/events/$(eventId)) &&
-          isValidEventComment(incoming()) &&
-          incoming().eventId == eventId &&
-          incoming().authorUid == request.auth.uid &&
-          incoming().createdAt == request.time;
-        allow update: if false;
-        allow delete: if isSecretary() || (isActiveMember() && existing().authorUid == request.auth.uid);
-      }
-    }
-
-    match /stories/{storyId} {
-      allow get: if isFamilyCoreMember() && isValidId(storyId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isFamilyCoreMember() && isValidId(storyId) &&
-        isValidFamilyStory(incoming()) &&
-        incoming().createdBy == request.auth.uid &&
-        (incoming().approvedForOfficialDoc == false || isElder()) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isFamilyCoreMember() && isValidId(storyId) &&
-        isValidFamilyStory(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().createdBy == existing().createdBy &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isElder() ||
-          (
-            (isSecretary() || existing().createdBy == request.auth.uid) &&
-            incoming().approvedForOfficialDoc == existing().approvedForOfficialDoc &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'category', 'eraOrDate', 'location', 'village', 'narrator',
-              'body', 'photos', 'relatedMemberIds', 'relatedMemberNames', 'updatedAt'
-            ])
-          )
-        );
-      allow delete: if isElder() || (isFamilyCoreMember() && existing().createdBy == request.auth.uid);
-    }
-
-    match /documents/{documentId} {
-      allow get: if isFamilyCoreMember() && isValidId(documentId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isSecretary() && isValidId(documentId) &&
-        isValidDocument(incoming()) &&
-        incoming().createdBy == request.auth.uid &&
-        incoming().createdAt == request.time;
-      allow update: if isElder() && isValidId(documentId) &&
-        isValidDocument(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().createdBy == existing().createdBy &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['approvedByElders']);
-      allow delete: if isSecretary();
-    }
-
-    match /communications/{messageId} {
-      allow get: if isActiveMember() && isValidId(messageId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isActiveMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isFamilyCoreMember() && isValidId(messageId) &&
-        isValidCommunication(incoming()) &&
-        incoming().authorUid == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        (isSecretary() || incoming().channel != 'Comunicado Oficial');
-      allow update: if false;
-      allow delete: if isSecretary() || (isFamilyCoreMember() && existing().authorUid == request.auth.uid);
-    }
-
-    match /fileDownloadRequests/{requestId} {
-      allow get: if isValidId(requestId) && (
-        isElder() ||
-        (isFamilyCoreMember() && (resource == null || existing().requesterUid == request.auth.uid))
-      );
-      allow list: if isElder() || (isFamilyCoreMember() && existing().requesterUid == request.auth.uid);
-      allow create: if isFamilyCoreMember() && isValidId(requestId) &&
-        isValidFileDownloadRequest(incoming()) &&
-        incoming().requesterUid == request.auth.uid &&
-        incoming().status == 'pending' &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isElder() && isValidId(requestId) &&
-        isValidFileDownloadRequest(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().requesterUid == existing().requesterUid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'status', 'approvedByUid', 'approvedByName', 'expiresAtMs', 'updatedAt'
-        ]);
-      allow delete: if isAdmin() || (
-        isFamilyCoreMember() &&
-        existing().requesterUid == request.auth.uid &&
-        existing().status == 'pending'
-      );
-    }
-
-    match /securityAuditLogs/{logId} {
-      allow get: if isElder() && isValidId(logId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isElder() && existing().familyId == 'ne-nkanga';
-      allow create: if isActiveMember() && isValidId(logId) &&
-        isValidSecurityAuditLog(incoming()) &&
-        incoming().actorUid == request.auth.uid &&
-        incoming().createdAt == request.time;
-      allow update, delete: if false;
-    }
-
-    match /deathReports/{reportId} {
-      allow get: if isFamilyCoreMember() && isValidId(reportId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isFamilyCoreMember() && isValidId(reportId) &&
-        isValidDeathReport(incoming()) &&
-        incoming().reportedByUid == request.auth.uid &&
-        incoming().status == 'pending' &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isElder() && isValidId(reportId) &&
-        existing().status != 'confirmed' &&
-        isValidDeathReport(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().memberId == existing().memberId &&
-        incoming().reportedByUid == existing().reportedByUid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'status', 'reviewedByUid', 'reviewedByName', 'createdEventId', 'updatedAt'
-        ]);
-      allow delete: if isElder() || (
-        isFamilyCoreMember() &&
-        existing().reportedByUid == request.auth.uid &&
-        existing().status == 'pending'
-      );
-    }
-
-    match /passwordSupportRequests/{requestId} {
-      allow get: if isValidId(requestId) && (
-        isAdmin() ||
-        (isVerified() && (resource == null || existing().requesterUid == request.auth.uid))
-      );
-      allow list: if isAdmin() || (isVerified() && existing().requesterUid == request.auth.uid);
-      allow create: if isVerified() && isValidId(requestId) &&
-        isValidPasswordSupportRequest(incoming()) &&
-        incoming().requesterUid == request.auth.uid &&
-        incoming().status == 'pending' &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() && isValidId(requestId) &&
-        isValidPasswordSupportRequest(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().requesterUid == existing().requesterUid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'status', 'resolvedByUid', 'resolvedByName', 'adminNote', 'updatedAt'
-        ]);
-      allow delete: if isAdmin() || (
-        isVerified() &&
-        existing().requesterUid == request.auth.uid &&
-        existing().status == 'pending'
-      );
-    }
-
-    match /memberDocuments/{docId} {
-      allow get: if isFamilyCoreMember() && isValidId(docId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isFamilyCoreMember() && isValidId(docId) &&
-        isValidMemberUploadedDocument(incoming()) &&
-        incoming().uploadedByUid == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isFamilyCoreMember() && isValidId(docId) &&
-        isValidMemberUploadedDocument(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().uploadedByUid == existing().uploadedByUid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isElder() ||
-          (
-            existing().uploadedByUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'category', 'docDate', 'summary', 'targetMemberId', 'targetMemberName', 'scope', 'updatedAt'
-            ])
-          )
-        );
-      allow delete: if isElder() || (isFamilyCoreMember() && existing().uploadedByUid == request.auth.uid);
-    }
-
-    match /kinshipAssertions/{assertionId} {
-      allow get: if isFamilyCoreMember() && isValidId(assertionId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isFamilyCoreMember() && isValidId(assertionId) &&
-        isValidKinshipAssertion(incoming()) &&
-        incoming().createdByUid == request.auth.uid &&
-        incoming().createdAt == request.time;
-      allow update: if false;
-      allow delete: if isElder() || (isFamilyCoreMember() && existing().createdByUid == request.auth.uid);
-    }
-
     match /traditionalDiseases/{diseaseId} {
-      allow get: if isFamilyCoreMember() && isValidId(diseaseId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isFamilyCoreMember() && isValidId(diseaseId) &&
-        isValidTraditionalDisease(incoming()) &&
-        incoming().createdBy == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isFamilyCoreMember() && isValidId(diseaseId) &&
-        isValidTraditionalDisease(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().createdBy == existing().createdBy &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isElder() ||
-          (
-            existing().createdBy == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'normalizedName', 'description', 'updatedAt'])
-          )
-        );
-      allow delete: if isElder() || (isFamilyCoreMember() && existing().createdBy == request.auth.uid);
+      allow get: if isCore() && (resource == null || isFamily(existing()));
+      allow list: if isCore() && isFamily(existing());
+      allow create: if isCore() && isFamily(incoming()) && incoming().createdBy == request.auth.uid;
+      allow update, delete: if isElder() || (isCore() && existing().get('createdBy', '') == request.auth.uid);
     }
 
     match /traditionalRemedies/{remedyId} {
-      allow get: if isFamilyCoreMember() && isValidId(remedyId) && (resource == null || existing().familyId == 'ne-nkanga');
-      allow list: if isFamilyCoreMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isFamilyCoreMember() && isValidId(remedyId) &&
-        isValidTraditionalRemedy(incoming()) &&
-        incoming().createdBy == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isFamilyCoreMember() && isValidId(remedyId) &&
-        isValidTraditionalRemedy(incoming()) &&
-        incoming().familyId == existing().familyId &&
-        incoming().createdBy == existing().createdBy &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isElder() ||
-          (
-            existing().createdBy == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'diseaseId', 'diseaseName', 'ingredients', 'preparation', 'dosage',
-              'notes', 'originOrSource', 'photoUrl', 'updatedAt'
-            ])
-          )
-        );
-      allow delete: if isElder() || (isFamilyCoreMember() && existing().createdBy == request.auth.uid);
+      allow get: if isCore() && (resource == null || isFamily(existing()));
+      allow list: if isCore() && isFamily(existing());
+      allow create: if isCore() && isFamily(incoming()) && incoming().createdBy == request.auth.uid;
+      allow update, delete: if isElder() || (isCore() && existing().get('createdBy', '') == request.auth.uid);
+    }
+
+    match /fileDownloadRequests/{requestId} {
+      allow get: if isElder() || (isCore() && (resource == null || existing().get('requesterUid', '') == request.auth.uid));
+      allow list: if isElder() || (isCore() && existing().get('requesterUid', '') == request.auth.uid);
+      allow create: if isCore() && isFamily(incoming()) && incoming().requesterUid == request.auth.uid;
+      allow update: if isElder();
+      allow delete: if isAdmin() || (isCore() && existing().get('requesterUid', '') == request.auth.uid && existing().get('status', '') == 'pending');
+    }
+
+    match /deathReports/{reportId} {
+      allow get: if isCore() && (resource == null || isFamily(existing()));
+      allow list: if isCore() && isFamily(existing());
+      allow create: if isCore() && isFamily(incoming()) && incoming().reportedByUid == request.auth.uid && incoming().status == 'pending';
+      allow update: if isElder() && existing().get('status', '') != 'confirmed';
+      allow delete: if isElder() || (isCore() && existing().get('reportedByUid', '') == request.auth.uid && existing().get('status', '') == 'pending');
+    }
+
+    match /passwordSupportRequests/{requestId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || existing().get('requesterUid', '') == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().get('requesterUid', '') == request.auth.uid);
+      allow create: if isSignedIn() && isFamily(incoming()) && incoming().requesterUid == request.auth.uid && incoming().status == 'pending';
+      allow update: if isAdmin();
+      allow delete: if isAdmin() || (isSignedIn() && existing().get('requesterUid', '') == request.auth.uid && existing().get('status', '') == 'pending');
+    }
+
+    match /securityAuditLogs/{logId} {
+      allow get: if isElder() && (resource == null || isFamily(existing()));
+      allow list: if isElder() && isFamily(existing());
+      allow create: if isActive() && isFamily(incoming()) && incoming().actorUid == request.auth.uid;
     }
   }
 }

@@ -1100,9 +1100,6 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
           finalTargetId = sigMemberId;
           finalTargetName = (existingSigSnap.data().fullName as string) || cleanRelName;
         } else {
-          if (existingSigSnap?.exists() && isLiveOnline) {
-            await deleteDoc(doc(db, 'memberIdentityIndex', sig));
-          }
           const newId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
           const newCode = `NNK-${String(members.length + 1).padStart(3, '0')}`;
           const targetGen =
@@ -1261,35 +1258,31 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
               timestampFields: ['updatedAt'],
             }, { silentToast: true });
           } else {
-            await setDoc(doc(db, 'memberIdentityIndex', sig), {
-              ...sigPlain,
-              createdAt: serverTimestamp(),
-            });
-
-            const createMemberAndContact = async () => {
+            const createAtomicRelative = async () => {
               const writeNow = serverTimestamp();
-              await setDoc(doc(db, 'members', newId), {
+              const batch = writeBatch(db);
+              batch.set(doc(db, 'memberIdentityIndex', sig), {
+                ...sigPlain,
+                createdAt: writeNow,
+              });
+              batch.set(doc(db, 'members', newId), {
                 ...newMemberPlain,
                 createdAt: writeNow,
                 updatedAt: writeNow,
               });
-              await setDoc(doc(db, 'memberContacts', newId), {
+              batch.set(doc(db, 'memberContacts', newId), {
                 ...contactPlain,
-                updatedAt: serverTimestamp(),
+                updatedAt: writeNow,
               });
+              await batch.commit();
             };
 
-            try {
-              await fastCommit(
-                `Cadastro de familiar (${cleanRelName})`,
-                `members/${newId}`,
-                createMemberAndContact(),
-                { toastOnSuccess: true }
-              );
-            } catch (createErr) {
-              await deleteDoc(doc(db, 'memberIdentityIndex', sig)).catch(() => undefined);
-              throw createErr;
-            }
+            await fastCommit(
+              `Cadastro de familiar (${cleanRelName})`,
+              `members/${newId}`,
+              createAtomicRelative(),
+              { toastOnSuccess: true }
+            );
           }
 
           applyOptimisticCollectionCache<FamilyMember>('members', (prev) => [

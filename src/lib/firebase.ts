@@ -1,5 +1,11 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  getAuth,
+  GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  setPersistence,
+} from 'firebase/auth';
 import {
   doc,
   Firestore,
@@ -70,6 +76,30 @@ function createFirestoreClient(): Firestore {
 
 export const db = createFirestoreClient();
 export const auth = getAuth(app);
+export const authPersistenceReady: Promise<void> =
+  typeof window === 'undefined'
+    ? Promise.resolve()
+    : setPersistence(auth, indexedDBLocalPersistence)
+        .catch(() => setPersistence(auth, browserLocalPersistence))
+        .catch(() => undefined);
+
+export async function ensureFreshAuthToken(forceRefresh = false): Promise<string | null> {
+  try {
+    await authPersistenceReady;
+    if (typeof auth.authStateReady === 'function') {
+      await auth.authStateReady();
+    }
+    const user = auth.currentUser;
+    if (!user) return null;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return await user.getIdToken(false).catch(() => null);
+    }
+    return await user.getIdToken(forceRefresh);
+  } catch {
+    return null;
+  }
+}
+
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 export { waitForPendingWrites };

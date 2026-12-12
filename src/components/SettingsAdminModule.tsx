@@ -1012,9 +1012,13 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
         await deleteDoc(doc(db, 'admins', target.uid)).catch(() => undefined);
       }
 
+      const targetHasLiveMember = Boolean(
+        (target.linkedMemberId && members.some((m) => m.id === target.linkedMemberId)) ||
+          members.some((m) => m.linkedUid === target.uid)
+      );
       if (
         target.status === 'active' &&
-        !target.linkedMemberId &&
+        !targetHasLiveMember &&
         (newRole === 'super_admin' || newRole === 'elder')
       ) {
         const linkedId = await import('../lib/memberProvisioning').then((mod) =>
@@ -1199,8 +1203,19 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
         batch.set(
           doc(db, 'memberDirectory', target.uid),
           {
-            lineageType: newLineage,
+            uid: target.uid,
+            familyId: FAMILY_ID,
+            displayName: target.displayName,
+            ...(target.username ? { username: target.username } : {}),
+            role: target.role,
             profileCategory: newCat,
+            lineageType: newLineage,
+            ...(target.familyName ? { familyName: target.familyName } : {}),
+            village: target.village || 'Tanga',
+            ...(target.country ? { country: target.country } : {}),
+            ...(target.provinceOrCity ? { provinceOrCity: target.provinceOrCity } : {}),
+            ...(target.photoUrl ? { photoUrl: target.photoUrl } : {}),
+            status: 'active',
             updatedAt: now,
           },
           { merge: true }

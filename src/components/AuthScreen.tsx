@@ -4,6 +4,7 @@ import {
   browserSessionPersistence,
   createUserWithEmailAndPassword,
   getRedirectResult,
+  indexedDBLocalPersistence,
   sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
@@ -563,7 +564,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
         await setPersistence(
           auth,
-          rememberMe ? browserLocalPersistence : browserSessionPersistence
+          rememberMe ? indexedDBLocalPersistence : browserSessionPersistence
+        ).catch(() =>
+          setPersistence(auth, rememberMe ? browserLocalPersistence : browserSessionPersistence)
         );
         const { email: resolvedEmail } = await resolveEmailForLogin(loginIdentifier);
         const cred = await signInWithEmailAndPassword(auth, resolvedEmail, password);
@@ -658,7 +661,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
       await setPersistence(
         auth,
-        rememberMe ? browserLocalPersistence : browserSessionPersistence
+        rememberMe ? indexedDBLocalPersistence : browserSessionPersistence
+      ).catch(() =>
+        setPersistence(auth, rememberMe ? browserLocalPersistence : browserSessionPersistence)
       );
       persistPendingProfileDraft(email.trim());
       const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);

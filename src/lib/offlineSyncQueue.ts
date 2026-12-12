@@ -3,13 +3,14 @@ import {
   deleteDoc,
   deleteField,
   doc,
+  getDocFromServer,
   onSnapshotsInSync,
   serverTimestamp,
   setDoc,
   updateDoc,
   waitForPendingWrites,
 } from 'firebase/firestore';
-import { auth, db } from './firebase';
+import { auth, db, ensureFreshAuthToken, isPermissionDeniedError } from './firebase';
 import {
   readLastSyncedTimestamp,
   readOfflineSnapshot,
@@ -39,6 +40,7 @@ export interface OfflineReplayOperation {
   timestampFields?: string[];
   merge?: boolean;
   createdAt: number;
+  retryCount?: number;
 }
 
 export interface SyncToastMessage {
@@ -62,6 +64,24 @@ const STORAGE_KEY = 'nkanga_sync_queue_v1';
 const REPLAY_STORAGE_KEY = 'nkanga_offline_replay_v1';
 const MAX_STORED_ITEMS = 30;
 const MAX_REPLAY_ITEMS = 80;
+const FAMILY_ID_CONST = 'ne-nkanga';
+
+const OWNER_UID_FIELDS_ON_SET = [
+  'createdBy',
+  'createdByUid',
+  'authorUid',
+  'recordedBy',
+  'reportedByUid',
+  'uploadedByUid',
+  'markedByUid',
+  'actorUid',
+  'ownerUid',
+  'requesterUid',
+  'senderUid',
+  'lastSenderUid',
+  'uploaderUid',
+  'approvedBy',
+] as const;
 
 let queueItems: SyncQueueItem[] = loadStoredQueue();
 let replayOps: OfflineReplayOperation[] = loadStoredReplayOps();
@@ -71,6 +91,7 @@ let lastSyncedAtValue: number | null = readLastSyncedTimestamp();
 let activeToast: SyncToastMessage | null = null;
 let toastClearTimer: ReturnType<typeof setTimeout> | null = null;
 let syncResetTimer: ReturnType<typeof setTimeout> | null = null;
+let onlineDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let initializedListeners = false;
 let replayingInFlight = false;
 
@@ -169,7 +190,7 @@ export function enqueueOfflineReplay(
   if (!options?.silentToast) {
     emitSyncToast(
       'Guardado offline no dispositivo',
-      `"${op.label}" será sincronizado automaticamente quando houver sessão online.`,
+      `"${op.label}" será sincronizado automaticamente quando houver internet.`,
       'queued'
     );
   }
@@ -193,10 +214,90 @@ function materializePayloadForReplay(op: OfflineReplayOperation): Record<string,
   return base;
 }
 
+function buildNormalizedReplayData(
+  op: OfflineReplayOperation,
+  currentUid: string
+): Record<string, unknown> {
+  const data = materializePayloadForReplay(op);
+
+  if (op.opType === 'set') {
+    if (
+      op.collectionName !== 'admins' &&
+      op.collectionName !== 'systemBootstrap' &&
+      !('familyId' in data)
+    ) {
+      data.familyId = FAMILY_ID_CONST;
+    }
+
+    if (op.collectionName === 'mediaAssets') {
+      data.uploaderUid = currentUid;
+    } else if (op.collectionName === 'memberDirectory' && op.docId === currentUid) {
+      data.uid = currentUid;
+    } else {
+      const isElderApprovingPost =
+        op.collectionName === 'posts' && typeof data.approvedBy === 'string';
+      for (const ownerField of OWNER_UID_FIELDS_ON_SET) {
+        if (
+          ownerField === 'authorUid' &&
+          isElderApprovingPost
+        ) {
+          continue;
+        }
+        if (
+          ownerField in data &&
+          typeof data[ownerField] === 'string' &&
+          data[ownerField] !== currentUid
+        ) {
+          data[ownerField] = currentUid;
+        }
+      }
+      if ('uid' in data && typeof data.uid === 'string' && data.uid !== currentUid) {
+        if (
+          op.collectionName === 'users' ||
+          op.collectionName.endsWith('/reactions') ||
+          op.collectionName === 'memberDirectory'
+        ) {
+          data.uid = currentUid;
+        }
+      }
+    }
+  } else if (op.opType === 'update') {
+    for (const actorField of ['actorUid', 'lastSenderUid', 'approvedBy'] as const) {
+      if (
+        actorField in data &&
+        typeof data[actorField] === 'string' &&
+        data[actorField] !== currentUid
+      ) {
+        data[actorField] = currentUid;
+      }
+    }
+  }
+
+  return data;
+}
+
+async function executeReplayOp(op: OfflineReplayOperation, currentUid: string): Promise<void> {
+  const targetRef = doc(db, `${op.collectionName}/${op.docId}`);
+  if (op.opType === 'delete') {
+    await deleteDoc(targetRef);
+    return;
+  }
+
+  const data = buildNormalizedReplayData(op, currentUid);
+  if (op.opType === 'set') {
+    if (op.merge) {
+      await setDoc(targetRef, data, { merge: true });
+    } else {
+      await setDoc(targetRef, data);
+    }
+  } else {
+    await updateDoc(targetRef, data);
+  }
+}
+
 export async function replayOfflineMutationsNow(): Promise<number> {
   if (replayingInFlight || replayOps.length === 0) return 0;
   if (typeof navigator !== 'undefined' && !navigator.onLine) return 0;
-  if (!auth.currentUser) return 0;
 
   replayingInFlight = true;
   syncStateValue = 'syncing';
@@ -206,80 +307,103 @@ export async function replayOfflineMutationsNow(): Promise<number> {
   let errorCount = 0;
   let lastErrorMsg = '';
   const remaining: OfflineReplayOperation[] = [];
-  const currentUid = auth.currentUser.uid;
 
-  for (const op of replayOps) {
-    try {
-      const targetRef = doc(db, `${op.collectionName}/${op.docId}`);
-      if (op.opType === 'delete') {
-        await deleteDoc(targetRef);
-      } else {
-        const data = materializePayloadForReplay(op);
-        // Ensure actor/owner UID matches the live Firebase Auth UID on replay if an offline session was used
-        if (op.collectionName === 'mediaAssets' && data.uploaderUid !== currentUid) {
-          data.uploaderUid = currentUid;
-        } else {
-          for (const ownerField of [
-            'createdBy',
-            'authorUid',
-            'recordedBy',
-            'reportedByUid',
-            'uploadedByUid',
-            'markedByUid',
-            'actorUid',
-          ]) {
-            if (ownerField in data && typeof data[ownerField] === 'string' && data[ownerField] !== currentUid) {
-              data[ownerField] = currentUid;
+  try {
+    // Ensure Firebase Auth IndexedDB persistence and ID token are ready before touching Firestore
+    const initialToken = await ensureFreshAuthToken(false);
+    const liveUser = auth.currentUser;
+    if (!liveUser) {
+      return 0;
+    }
+
+    const currentUid = liveUser.uid;
+    let forcedTokenRefreshDone = false;
+    if (!initialToken) {
+      await ensureFreshAuthToken(true);
+      forcedTokenRefreshDone = true;
+    }
+
+    for (const op of replayOps) {
+      try {
+        await executeReplayOp(op, currentUid);
+        syncedCount += 1;
+        updateItemStatus(op.id, 'synced');
+      } catch (firstErr) {
+        let finalErr: unknown = firstErr;
+        let recovered = false;
+
+        if (isPermissionDeniedError(firstErr)) {
+          if (!forcedTokenRefreshDone) {
+            forcedTokenRefreshDone = true;
+            await ensureFreshAuthToken(true);
+            await new Promise<void>((r) => setTimeout(r, 600));
+          }
+          try {
+            await executeReplayOp(op, currentUid);
+            recovered = true;
+            syncedCount += 1;
+            updateItemStatus(op.id, 'synced');
+          } catch (retryErr) {
+            finalErr = retryErr;
+            // If non-merge setDoc already reached server previously (missing offline ACK),
+            // verify existence on server so create-only rules don't trigger update permission errors.
+            if (
+              op.opType === 'set' &&
+              !op.merge &&
+              isPermissionDeniedError(retryErr)
+            ) {
+              const targetRef = doc(db, `${op.collectionName}/${op.docId}`);
+              const existingOnServer = await getDocFromServer(targetRef).catch(() => null);
+              if (existingOnServer?.exists()) {
+                recovered = true;
+                syncedCount += 1;
+                updateItemStatus(op.id, 'synced');
+              }
             }
           }
         }
-        if (op.opType === 'set') {
-          if (op.merge) {
-            await setDoc(targetRef, data, { merge: true });
-          } else {
-            await setDoc(targetRef, data);
-          }
+
+        if (recovered) continue;
+
+        const msg = finalErr instanceof Error ? finalErr.message : String(finalErr);
+        const code =
+          typeof finalErr === 'object' && finalErr !== null && 'code' in finalErr
+            ? String((finalErr as { code?: unknown }).code || '').toLowerCase()
+            : '';
+        const lower = msg.toLowerCase();
+        const isTransient =
+          code === 'unavailable' ||
+          code === 'deadline-exceeded' ||
+          code === 'aborted' ||
+          code === 'resource-exhausted' ||
+          lower.includes('offline') ||
+          lower.includes('unavailable') ||
+          lower.includes('network') ||
+          lower.includes('failed to fetch');
+
+        const retries = op.retryCount ?? 0;
+        if (isTransient || (isPermissionDeniedError(finalErr) && retries < 1)) {
+          remaining.push({ ...op, retryCount: retries + 1 });
+          updateItemStatus(op.id, 'pending');
         } else {
-          await updateDoc(targetRef, data);
+          errorCount += 1;
+          lastErrorMsg = msg;
+          updateItemStatus(op.id, 'error', msg.slice(0, 160));
         }
       }
-      syncedCount += 1;
-      updateItemStatus(op.id, 'synced');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const code =
-        typeof err === 'object' && err !== null && 'code' in err
-          ? String((err as { code?: unknown }).code || '').toLowerCase()
-          : '';
-      const lower = msg.toLowerCase();
-      if (
-        code === 'unavailable' ||
-        code === 'deadline-exceeded' ||
-        code === 'aborted' ||
-        code === 'resource-exhausted' ||
-        lower.includes('offline') ||
-        lower.includes('unavailable') ||
-        lower.includes('network') ||
-        lower.includes('failed to fetch')
-      ) {
-        remaining.push(op);
-      } else {
-        errorCount += 1;
-        lastErrorMsg = msg;
-        updateItemStatus(op.id, 'error', msg.slice(0, 160));
-      }
     }
-  }
 
-  replayOps = remaining;
-  persistReplayOps();
-  replayingInFlight = false;
+    replayOps = remaining;
+    persistReplayOps();
+  } finally {
+    replayingInFlight = false;
+  }
 
   if (errorCount > 0) {
     emitSyncToast(
-      'Erro ao gravar no Firebase',
+      'Erro ao sincronizar com o Firebase',
       /permission|insufficient/i.test(lastErrorMsg)
-        ? `${errorCount} registo(s) recusado(s) pelas regras do Firebase (PERMISSION_DENIED). Verifique se o firestore.rules foi publicado no projeto.`
+        ? `${errorCount} registo(s) recusado(s) pelas regras do Firebase (PERMISSION_DENIED). Verifique o estado da sua conta e as regras do firestore.rules.`
         : `${errorCount} registo(s) falharam ao sincronizar: ${lastErrorMsg.slice(0, 120)}`,
       'error',
       7000
@@ -290,7 +414,7 @@ export async function replayOfflineMutationsNow(): Promise<number> {
     lastSyncedAtValue = recordLastSyncedNow();
     emitSyncToast(
       'Alterações offline sincronizadas',
-      `${syncedCount} registo(s) guardado(s) offline foram enviados para o Firebase.`,
+      `${syncedCount} registo(s) guardado(s) offline foram sincronizados com o Firebase.`,
       'synced'
     );
   }
@@ -369,6 +493,7 @@ export async function syncPendingWritesNow(): Promise<boolean> {
   notify();
 
   try {
+    await ensureFreshAuthToken(false);
     if (auth.currentUser && replayOps.length > 0) {
       await replayOfflineMutationsNow();
     }
@@ -411,11 +536,17 @@ function ensureGlobalSyncListeners() {
     isOnlineState = true;
     emitSyncToast(
       'Internet restabelecida',
-      'A sincronizar os dados guardados no dispositivo...',
+      'A sincronizar automaticamente os dados guardados no dispositivo...',
       'queued',
       3500
     );
-    void syncPendingWritesNow();
+    if (onlineDebounceTimer) clearTimeout(onlineDebounceTimer);
+    onlineDebounceTimer = setTimeout(() => {
+      void (async () => {
+        await ensureFreshAuthToken(true);
+        await syncPendingWritesNow();
+      })();
+    }, 900);
   });
 
   window.addEventListener('offline', () => {
@@ -423,7 +554,7 @@ function ensureGlobalSyncListeners() {
     syncStateValue = 'idle';
     emitSyncToast(
       'Modo offline ativo',
-      'Pode continuar a trabalhar; tudo será guardado no dispositivo e sincronizado depois.',
+      'Pode continuar a trabalhar; tudo será guardado no dispositivo e sincronizado automaticamente.',
       'offline',
       5000
     );
@@ -433,7 +564,11 @@ function ensureGlobalSyncListeners() {
   const tryAutoSync = () => {
     const online = typeof navigator === 'undefined' ? true : navigator.onLine;
     isOnlineState = online;
-    if (online && auth.currentUser && (replayOps.length > 0 || queueItems.some((i) => i.status === 'pending'))) {
+    if (
+      online &&
+      auth.currentUser &&
+      (replayOps.length > 0 || queueItems.some((i) => i.status === 'pending'))
+    ) {
       void syncPendingWritesNow();
     }
   };
@@ -445,10 +580,20 @@ function ensureGlobalSyncListeners() {
   });
   window.addEventListener('focus', tryAutoSync);
   setInterval(() => {
-    if (typeof navigator !== 'undefined' && navigator.onLine && replayOps.length > 0 && auth.currentUser) {
-      void replayOfflineMutationsNow();
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.onLine &&
+      auth.currentUser &&
+      (replayOps.length > 0 || queueItems.some((i) => i.status === 'pending'))
+    ) {
+      void syncPendingWritesNow();
     }
-  }, 30000);
+  }, 20000);
+}
+
+// Register global listeners eagerly so reconnect auto-sync works from any screen
+if (typeof window !== 'undefined') {
+  ensureGlobalSyncListeners();
 }
 
 function updateItemStatus(id: string, status: SyncItemStatus, error?: string) {

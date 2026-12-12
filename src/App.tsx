@@ -61,8 +61,10 @@ import { TraditionalRemediesModule } from './components/TraditionalRemediesModul
 import { TreasuryModule } from './components/TreasuryModule';
 import {
   auth,
+  authPersistenceReady,
   BOOTSTRAPPED_ADMIN_EMAIL,
   db,
+  ensureFreshAuthToken,
   FIREBASE_WEB_CONFIG,
   isPermissionDeniedError,
 } from './lib/firebase';
@@ -88,7 +90,7 @@ import {
   saveOfflineSession,
 } from './lib/offlineAuth';
 import { readOfflineSnapshot, writeOfflineSnapshot } from './lib/offlineCache';
-import { replayOfflineMutationsNow } from './lib/offlineSyncQueue';
+import { syncPendingWritesNow } from './lib/offlineSyncQueue';
 import {
   claimOrUpdateUsernameIndex,
   isUsernameAvailable,
@@ -485,16 +487,32 @@ function FamilyPlatformApp() {
     }
 
     try {
+      const isOnlineNow = typeof navigator === 'undefined' ? true : navigator.onLine;
+      if (isOnlineNow) {
+        await ensureFreshAuthToken(false);
+      }
+
       const userRef = doc(db, 'users', user.uid);
-      const snap =
-        typeof navigator !== 'undefined' && !navigator.onLine
-          ? await Promise.race([
-              getDoc(userRef),
-              new Promise<never>((_, reject) =>
-                setTimeout(() => reject(new Error('offline-read-timeout')), 2500)
-              ),
-            ])
-          : await getDoc(userRef);
+      let snap;
+      if (!isOnlineNow) {
+        snap = await Promise.race([
+          getDoc(userRef),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('offline-read-timeout')), 2500)
+          ),
+        ]);
+      } else {
+        try {
+          snap = await getDoc(userRef);
+        } catch (readErr) {
+          if (isPermissionDeniedError(readErr)) {
+            await ensureFreshAuthToken(true);
+            snap = await getDoc(userRef);
+          } else {
+            throw readErr;
+          }
+        }
+      }
 
       if (snap.exists()) {
         let fresh = snap.data() as UserAccount;
@@ -517,9 +535,18 @@ function FamilyPlatformApp() {
               grantedBy: 'system_bootstrap',
               createdAt: now,
             });
+            const resolvedCat = 'familia' as const;
+            const resolvedLin =
+              fresh.lineageType &&
+              fresh.lineageType !== 'amigo' &&
+              fresh.lineageType !== 'convidado'
+                ? fresh.lineageType
+                : 'familia_materna';
             batch.update(userRef, {
               role: 'super_admin',
               status: 'active',
+              profileCategory: resolvedCat,
+              lineageType: resolvedLin,
               updatedAt: now,
             });
             batch.set(
@@ -530,8 +557,8 @@ function FamilyPlatformApp() {
                 ...(fresh.username ? { username: fresh.username } : {}),
                 displayName: fresh.displayName,
                 role: 'super_admin',
-                profileCategory: fresh.profileCategory || 'familia',
-                lineageType: fresh.lineageType || 'familia_materna',
+                profileCategory: resolvedCat,
+                lineageType: resolvedLin,
                 ...(fresh.familyName ? { familyName: fresh.familyName } : {}),
                 village: safeVillage,
                 ...(fresh.country ? { country: fresh.country } : {}),
@@ -545,7 +572,13 @@ function FamilyPlatformApp() {
               { merge: true }
             );
             await batch.commit();
-            fresh = { ...fresh, role: 'super_admin', status: 'active' };
+            fresh = {
+              ...fresh,
+              role: 'super_admin',
+              status: 'active',
+              profileCategory: resolvedCat,
+              lineageType: resolvedLin,
+            };
           }
         }
 
@@ -741,15 +774,19 @@ function FamilyPlatformApp() {
         sessionStorage.removeItem(PENDING_MOTHER_PHOTO_KEY);
       }
     } catch (error) {
+      const fallback = readCachedUserAccount(user.uid) || readOfflineSession();
       if (isPermissionDeniedError(error)) {
         setFirebasePermissionBlocked(true);
-        setUserAccount(null);
+        if (fallback) {
+          setUserAccount(fallback);
+        } else {
+          setUserAccount(null);
+        }
         setBootProfileError(
           `Permissão recusada no Firebase (projeto "${FIREBASE_WEB_CONFIG.projectId}"). Publique o ficheiro firestore.rules no Firebase Console (Firestore Database → Regras → Publicar) para permitir guardar e ler os dados.`
         );
         return;
       }
-      const fallback = readCachedUserAccount(user.uid);
       if (fallback) {
         setUserAccount(fallback);
       } else {
@@ -766,28 +803,51 @@ function FamilyPlatformApp() {
 
   // 2. Auth State, Registration Hydration & First-4 Admins Bootstrap vs Pending Approval
   useEffect(() => {
+    let cancelled = false;
+    let unsub: (() => void) | undefined;
+
     void getRedirectResult(auth).catch(() => undefined);
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      setFirebaseUser(user);
-      setBootProfileError(null);
-      if (!user) {
-        setUserAccount(null);
-        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+
+    void authPersistenceReady
+      .then(async () => {
+        if (typeof auth.authStateReady === 'function') {
+          await auth.authStateReady().catch(() => undefined);
+        }
+        if (cancelled) return;
+        unsub = onAuthStateChanged(auth, async (user) => {
+          if (cancelled) return;
+          setFirebaseUser(user);
+          setBootProfileError(null);
+          if (!user) {
+            setUserAccount(null);
+            // Keep offline vault session intact even after internet returns until explicit sign-out
+            const savedOffline = readOfflineSession();
+            if (savedOffline) {
+              setOfflineAccount(savedOffline);
+            }
+            setShowAuthScreen(false);
+            setAuthReady(true);
+            return;
+          }
+
+          setOfflineAccount(null);
+          await hydrateAuthenticatedUser(user);
+        });
+      })
+      .catch(() => {
+        if (!cancelled) {
           const savedOffline = readOfflineSession();
           if (savedOffline) {
             setOfflineAccount(savedOffline);
           }
+          setAuthReady(true);
         }
-        setShowAuthScreen(false);
-        setAuthReady(true);
-        return;
-      }
+      });
 
-      setOfflineAccount(null);
-      await hydrateAuthenticatedUser(user);
-    });
-
-    return unsub;
+    return () => {
+      cancelled = true;
+      if (unsub) unsub();
+    };
   }, []);
 
   // Live listener on current user's account doc so pending -> active updates immediately upon Elder/Admin approval
@@ -936,10 +996,26 @@ function FamilyPlatformApp() {
     return () => window.removeEventListener('nkanga-offline-cache-updated', onCacheUpdated);
   }, []);
 
-  // Replay queued offline mutations whenever online Firebase session is ready
+  // Automatically refresh auth token, re-hydrate account, and sync queued offline mutations when online
   useEffect(() => {
     if (!authReady || !firebaseUser || !isDeviceOnline) return;
-    void replayOfflineMutationsNow();
+    let cancelled = false;
+
+    const timer = setTimeout(() => {
+      void (async () => {
+        if (cancelled) return;
+        await ensureFreshAuthToken(true);
+        if (cancelled) return;
+        await hydrateAuthenticatedUser(firebaseUser);
+        if (cancelled) return;
+        await syncPendingWritesNow();
+      })();
+    }, 500);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [authReady, firebaseUser, isDeviceOnline]);
 
   // 3. Online Presence Synchronization for Chat & Active Directory
@@ -1529,8 +1605,15 @@ function FamilyPlatformApp() {
 
   // 4b. Automatically ensure General Admin & active core family members exist in `members` with their lineage & generation
   useEffect(() => {
-    if (!authReady || !activeUid || !userAccount || !isCoreFamilyMember || !membersLoaded) return;
-    if (userAccount.linkedMemberId) return;
+    if (!authReady || !activeUid || !userAccount || !firebaseUser || !isCoreFamilyMember || !membersLoaded) {
+      return;
+    }
+    const hasLiveLinkedMember = Boolean(
+      (userAccount.linkedMemberId &&
+        members.some((m) => m.id === userAccount.linkedMemberId)) ||
+        members.some((m) => m.linkedUid === activeUid)
+    );
+    if (hasLiveLinkedMember) return;
     if (autoLinkedUidRef.current === activeUid) return;
     autoLinkedUidRef.current = activeUid;
 
@@ -1540,12 +1623,14 @@ function FamilyPlatformApp() {
           setUserAccount((prev) =>
             prev && prev.uid === activeUid ? { ...prev, linkedMemberId: memberId } : prev
           );
+        } else {
+          autoLinkedUidRef.current = null;
         }
       }
     ).catch(() => {
       autoLinkedUidRef.current = null;
     });
-  }, [authReady, activeUid, userAccount, isCoreFamilyMember, membersLoaded, members, settings]);
+  }, [authReady, activeUid, userAccount, firebaseUser, isCoreFamilyMember, membersLoaded, members, settings]);
 
   const handleRefreshAccountStatus = async () => {
     if (!firebaseUser) return;
@@ -1989,7 +2074,7 @@ function FamilyPlatformApp() {
           {offlineAccount && !firebaseUser && isDeviceOnline && (
             <div className="mb-5 bg-[#FFF8E6] border border-[#F4B400]/60 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="text-xs text-[#0A2E6E]">
-                <strong className="font-bold">Ligação à internet restabelecida:</strong> A sua sessão foi iniciada no cofre offline. Entre brevemente com a sua conta Google ou E-mail para sincronizar novos registos no servidor.
+                <strong className="font-bold">Ligação à internet restabelecida:</strong> A sua sessão continua ativa no dispositivo. Confirme rapidamente a sua conta Google ou E-mail para enviar automaticamente para o Firebase os registos guardados offline.
               </div>
               <button
                 type="button"
@@ -1999,7 +2084,7 @@ function FamilyPlatformApp() {
                 }}
                 className="px-3.5 py-2 rounded-lg bg-[#0A2E6E] text-white text-xs font-bold hover:bg-[#155EEF] shrink-0"
               >
-                Ligar Conta para Sincronizar
+                Confirmar Conta para Sincronizar
               </button>
             </div>
           )}
