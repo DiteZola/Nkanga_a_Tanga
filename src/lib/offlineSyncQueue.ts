@@ -215,9 +215,23 @@ export async function replayOfflineMutationsNow(): Promise<number> {
         await deleteDoc(targetRef);
       } else {
         const data = materializePayloadForReplay(op);
-        // Ensure author/uploader UID matches the live Firebase Auth UID on replay if offline placeholder was used
+        // Ensure actor/owner UID matches the live Firebase Auth UID on replay if an offline session was used
         if (op.collectionName === 'mediaAssets' && data.uploaderUid !== currentUid) {
           data.uploaderUid = currentUid;
+        } else {
+          for (const ownerField of [
+            'createdBy',
+            'authorUid',
+            'recordedBy',
+            'reportedByUid',
+            'uploadedByUid',
+            'markedByUid',
+            'actorUid',
+          ]) {
+            if (ownerField in data && typeof data[ownerField] === 'string' && data[ownerField] !== currentUid) {
+              data[ownerField] = currentUid;
+            }
+          }
         }
         if (op.opType === 'set') {
           if (op.merge) {
@@ -233,11 +247,20 @@ export async function replayOfflineMutationsNow(): Promise<number> {
       updateItemStatus(op.id, 'synced');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '').toLowerCase()
+          : '';
       const lower = msg.toLowerCase();
       if (
+        code === 'unavailable' ||
+        code === 'deadline-exceeded' ||
+        code === 'aborted' ||
+        code === 'resource-exhausted' ||
         lower.includes('offline') ||
         lower.includes('unavailable') ||
-        lower.includes('network')
+        lower.includes('network') ||
+        lower.includes('failed to fetch')
       ) {
         remaining.push(op);
       } else {
@@ -330,8 +353,9 @@ function markAllPendingAsSyncedIfOnline() {
 }
 
 export async function syncPendingWritesNow(): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    isOnlineState = false;
+  const onlineNow = typeof navigator === 'undefined' ? true : navigator.onLine;
+  isOnlineState = onlineNow;
+  if (!onlineNow) {
     emitSyncToast(
       'Sem ligação à internet',
       'Os dados continuam guardados neste dispositivo e serão enviados assim que houver rede.',
@@ -405,6 +429,26 @@ function ensureGlobalSyncListeners() {
     );
     notify();
   });
+
+  const tryAutoSync = () => {
+    const online = typeof navigator === 'undefined' ? true : navigator.onLine;
+    isOnlineState = online;
+    if (online && auth.currentUser && (replayOps.length > 0 || queueItems.some((i) => i.status === 'pending'))) {
+      void syncPendingWritesNow();
+    }
+  };
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      tryAutoSync();
+    }
+  });
+  window.addEventListener('focus', tryAutoSync);
+  setInterval(() => {
+    if (typeof navigator !== 'undefined' && navigator.onLine && replayOps.length > 0 && auth.currentUser) {
+      void replayOfflineMutationsNow();
+    }
+  }, 30000);
 }
 
 function updateItemStatus(id: string, status: SyncItemStatus, error?: string) {

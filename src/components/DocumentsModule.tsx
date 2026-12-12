@@ -1,7 +1,5 @@
 import React, { useState } from 'react';
 import {
-  addDoc,
-  collection,
   deleteDoc,
   doc,
   serverTimestamp,
@@ -27,9 +25,14 @@ import {
 } from 'lucide-react';
 import { normalizeText, sanitizeField } from '../lib/antiDuplication';
 import { recordAuditLog } from '../lib/auditLogger';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { openOrDownloadFamilyMedia } from '../lib/mediaResolver';
 import { cloneFileToMemory, uploadFamilyDocument } from '../lib/mediaUpload';
+import {
+  applyOptimisticCollectionCache,
+  enqueueOfflineReplay,
+  fastCommit,
+} from '../lib/offlineSyncQueue';
 import { PdfPreviewSourcePayload } from '../lib/pdfPreviewTypes';
 import { DocumentPreviewModal } from './DocumentPreviewModal';
 import { MentionTextarea } from './MentionTextarea';
@@ -139,6 +142,9 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
     currentUser.role === 'super_admin' || currentUser.role === 'elder';
   const canManageDocs = isElderOrAdmin || currentUser.role === 'secretary';
 
+  const isOnlineSession = () =>
+    (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+
   const handleSubmitDownloadRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isCoreFamilyMember) return;
@@ -146,25 +152,56 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
     setReqFeedback(null);
     try {
       const reqId = `freq_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      const now = serverTimestamp();
-      await setDoc(doc(db, 'fileDownloadRequests', reqId), {
+      const safeReqName = sanitizeField(currentUser.displayName, 120);
+      const basePayload = {
         familyId: FAMILY_ID,
         requesterUid: currentUser.uid,
-        requesterName: currentUser.displayName,
+        requesterName: safeReqName.length >= 2 ? safeReqName : 'Membro Familiar',
         requesterRole: currentUser.role,
         fileScope: reqScope,
         reason: reqReason,
         ...(reqDetails.trim()
           ? { purposeDetails: sanitizeField(reqDetails, 400) }
           : {}),
-        status: 'pending',
-        createdAt: now,
-        updatedAt: now,
-      });
+        status: 'pending' as const,
+      };
+      if (!isOnlineSession()) {
+        enqueueOfflineReplay({
+          label: 'Pedido de liberação de ficheiro PDF',
+          collectionName: 'fileDownloadRequests',
+          docId: reqId,
+          opType: 'set',
+          payload: basePayload,
+          timestampFields: ['createdAt', 'updatedAt'],
+        });
+      } else {
+        const now = serverTimestamp();
+        await fastCommit(
+          'Pedido de liberação de ficheiro PDF',
+          `fileDownloadRequests/${reqId}`,
+          setDoc(doc(db, 'fileDownloadRequests', reqId), {
+            ...basePayload,
+            createdAt: now,
+            updatedAt: now,
+          })
+        );
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
+      applyOptimisticCollectionCache<FileDownloadRequest>('fileDownloadRequests', (prev) => [
+        {
+          id: reqId,
+          ...basePayload,
+          createdAt: { seconds: nowSec },
+          updatedAt: { seconds: nowSec },
+        },
+        ...prev.filter((r) => r.id !== reqId),
+      ]);
       setShowRequestForm(false);
       setReqDetails('');
       setReqFeedback(
-        'Pedido enviado aos Mais Velhos e ao Administrador. Assim que for liberado, poderá descarregar os ficheiros PDF.'
+        !isOnlineSession()
+          ? 'Pedido guardado offline no dispositivo. Será sincronizado assim que voltar a ficar online.'
+          : 'Pedido enviado aos Mais Velhos e ao Administrador. Assim que for liberado, poderá descarregar os ficheiros PDF.'
       );
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'fileDownloadRequests');
@@ -180,24 +217,21 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
   ) => {
     if (!isElderOrAdmin) return;
     try {
-      const now = serverTimestamp();
-      const batch = writeBatch(db);
       const expiresAtMs =
         decision === 'approved' ? Date.now() + durationHours * 3600 * 1000 : 0;
-
-      batch.update(doc(db, 'fileDownloadRequests', req.id), {
+      const safeActorName = sanitizeField(currentUser.displayName, 120);
+      const actorName = safeActorName.length >= 2 ? safeActorName : 'Conselho';
+      const updatePayload = {
         status: decision,
         approvedByUid: currentUser.uid,
-        approvedByName: currentUser.displayName,
+        approvedByName: actorName,
         ...(decision === 'approved' ? { expiresAtMs } : {}),
-        updatedAt: now,
-      });
-
+      };
       const logId = `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      batch.set(doc(db, 'securityAuditLogs', logId), {
+      const logPayload = {
         familyId: FAMILY_ID,
         actorUid: currentUser.uid,
-        actorName: currentUser.displayName,
+        actorName,
         actorRole: currentUser.role,
         action:
           decision === 'approved'
@@ -212,10 +246,58 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
           })`,
           400
         ),
-        createdAt: now,
-      });
+      };
 
-      await batch.commit();
+      if (!isOnlineSession()) {
+        enqueueOfflineReplay({
+          label: `Decisão de ficheiro (${req.requesterName})`,
+          collectionName: 'fileDownloadRequests',
+          docId: req.id,
+          opType: 'update',
+          payload: updatePayload,
+          timestampFields: ['updatedAt'],
+        });
+        enqueueOfflineReplay(
+          {
+            label: 'Registo de auditoria',
+            collectionName: 'securityAuditLogs',
+            docId: logId,
+            opType: 'set',
+            payload: logPayload,
+            timestampFields: ['createdAt'],
+          },
+          { silentToast: true }
+        );
+      } else {
+        const now = serverTimestamp();
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'fileDownloadRequests', req.id), {
+          ...updatePayload,
+          updatedAt: now,
+        });
+        batch.set(doc(db, 'securityAuditLogs', logId), {
+          ...logPayload,
+          createdAt: now,
+        });
+        await fastCommit(
+          `Decisão de ficheiro (${req.requesterName})`,
+          `fileDownloadRequests/${req.id}`,
+          batch.commit()
+        );
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      applyOptimisticCollectionCache<FileDownloadRequest>('fileDownloadRequests', (prev) =>
+        prev.map((item) =>
+          item.id === req.id
+            ? {
+                ...item,
+                ...updatePayload,
+                updatedAt: { seconds: nowSec },
+              }
+            : item
+        )
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `fileDownloadRequests/${req.id}`);
     }
@@ -242,23 +324,52 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
     if (!canManageDocs || cleanTitle.length < 3 || cleanSummary.length < 5) return;
     setSaving(true);
     try {
-      const docRef = await addDoc(collection(db, 'documents'), {
+      const docId = `doc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const cleanRef = referenceCode.trim() ? sanitizeField(referenceCode, 40) : '';
+      const cleanIssueDate = issueDate.trim().slice(0, 20) || new Date().toISOString().slice(0, 10);
+      const basePayload = {
         familyId: FAMILY_ID,
         title: cleanTitle,
         category,
-        ...(referenceCode.trim() ? { referenceCode: sanitizeField(referenceCode, 40) } : {}),
-        issueDate: issueDate.trim().slice(0, 20) || new Date().toISOString().slice(0, 10),
+        ...(cleanRef ? { referenceCode: cleanRef } : {}),
+        issueDate: cleanIssueDate,
         summary: cleanSummary,
         approvedByElders: isElderOrAdmin,
         authorName: safeAuthor,
         createdBy: currentUser.uid,
-        createdAt: serverTimestamp(),
-      });
+      };
+      if (!isOnlineSession()) {
+        enqueueOfflineReplay({
+          label: `Documento oficial: ${cleanTitle}`,
+          collectionName: 'documents',
+          docId,
+          opType: 'set',
+          payload: basePayload,
+          timestampFields: ['createdAt'],
+        });
+      } else {
+        await fastCommit(
+          `Documento oficial: ${cleanTitle}`,
+          `documents/${docId}`,
+          setDoc(doc(db, 'documents', docId), {
+            ...basePayload,
+            createdAt: serverTimestamp(),
+          })
+        );
+      }
+      applyOptimisticCollectionCache<FamilyDocument>('documents', (prev) => [
+        {
+          id: docId,
+          ...basePayload,
+          createdAt: { seconds: Math.floor(Date.now() / 1000) },
+        },
+        ...prev.filter((d) => d.id !== docId),
+      ]);
       void recordAuditLog(
         { uid: currentUser.uid, displayName: safeAuthor, role: currentUser.role },
         'CRIAR_DOCUMENTO_OFICIAL',
         `Ata/Documento registado: "${cleanTitle.slice(0, 120)}" (${category})`,
-        docRef.id
+        docId
       );
       setShowForm(false);
       setTitle('');
@@ -275,9 +386,29 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
     if (!isElderOrAdmin) return;
     try {
       const next = !d.approvedByElders;
-      await updateDoc(doc(db, 'documents', d.id), {
-        approvedByElders: next,
-      });
+      if (!isOnlineSession()) {
+        enqueueOfflineReplay({
+          label: `${next ? 'Aprovar' : 'Desaprovar'} documento (${d.title})`,
+          collectionName: 'documents',
+          docId: d.id,
+          opType: 'update',
+          payload: { approvedByElders: next },
+          timestampFields: [],
+        });
+      } else {
+        await fastCommit(
+          `${next ? 'Aprovar' : 'Desaprovar'} documento (${d.title})`,
+          `documents/${d.id}`,
+          updateDoc(doc(db, 'documents', d.id), {
+            approvedByElders: next,
+          })
+        );
+      }
+      applyOptimisticCollectionCache<FamilyDocument>('documents', (prev) =>
+        prev.map((item) =>
+          item.id === d.id ? { ...item, approvedByElders: next } : item
+        )
+      );
       void recordAuditLog(
         { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
         next ? 'APROVAR_DOCUMENTO' : 'DESAPROVAR_DOCUMENTO',
@@ -292,7 +423,23 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
   const handleDeleteDoc = async (id: string) => {
     if (!canManageDocs) return;
     try {
-      await deleteDoc(doc(db, 'documents', id));
+      if (!isOnlineSession()) {
+        enqueueOfflineReplay({
+          label: 'Eliminar documento oficial',
+          collectionName: 'documents',
+          docId: id,
+          opType: 'delete',
+        });
+      } else {
+        await fastCommit(
+          'Eliminar documento oficial',
+          `documents/${id}`,
+          deleteDoc(doc(db, 'documents', id))
+        );
+      }
+      applyOptimisticCollectionCache<FamilyDocument>('documents', (prev) =>
+        prev.filter((item) => item.id !== id)
+      );
       void recordAuditLog(
         { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
         'ELIMINAR_DOCUMENTO_OFICIAL',
@@ -343,10 +490,10 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
     try {
       const uploaded = await uploadFamilyDocument(mDocFile, { isPublic: false });
       const docId = `mdoc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      const now = serverTimestamp();
       const cleanSummary = sanitizeField(mDocSummary, FIELD_LIMITS.summary);
-
-      await setDoc(doc(db, 'memberDocuments', docId), {
+      const rawUploader = sanitizeField(currentUser.displayName, 120);
+      const safeUploaderName = rawUploader.length >= 2 ? rawUploader : 'Membro Familiar';
+      const basePayload = {
         familyId: FAMILY_ID,
         title: cleanTitle,
         category: mDocCategory,
@@ -361,19 +508,50 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
               targetMemberName: chosenTarget.fullName,
             }
           : effectiveScope === 'self'
-          ? { targetMemberName: currentUser.displayName }
+          ? { targetMemberName: safeUploaderName }
           : {}),
         docDate: mDocDate.slice(0, 20),
         ...(cleanSummary ? { summary: cleanSummary } : {}),
         approvedForOfficialDoc: effectiveScope === 'family' && isElderOrAdmin,
         uploadedByUid: currentUser.uid,
-        uploadedByName: sanitizeField(currentUser.displayName, 120),
-        createdAt: now,
-        updatedAt: now,
-      });
+        uploadedByName: safeUploaderName,
+      };
+
+      if (!isOnlineSession()) {
+        enqueueOfflineReplay({
+          label: `Anexo carregado: ${cleanTitle}`,
+          collectionName: 'memberDocuments',
+          docId,
+          opType: 'set',
+          payload: basePayload,
+          timestampFields: ['createdAt', 'updatedAt'],
+        });
+      } else {
+        const now = serverTimestamp();
+        await fastCommit(
+          `Anexo carregado: ${cleanTitle}`,
+          `memberDocuments/${docId}`,
+          setDoc(doc(db, 'memberDocuments', docId), {
+            ...basePayload,
+            createdAt: now,
+            updatedAt: now,
+          })
+        );
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      applyOptimisticCollectionCache<MemberUploadedDocument>('memberDocuments', (prev) => [
+        {
+          id: docId,
+          ...basePayload,
+          createdAt: { seconds: nowSec },
+          updatedAt: { seconds: nowSec },
+        },
+        ...prev.filter((d) => d.id !== docId),
+      ]);
 
       void recordAuditLog(
-        { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
+        { uid: currentUser.uid, displayName: safeUploaderName, role: currentUser.role },
         'CARREGAR_ANEXO_MEMBRO',
         `Anexo carregado: "${cleanTitle}" (${mDocCategory}, âmbito: ${effectiveScope})`,
         docId
@@ -383,7 +561,9 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
       setMDocFile(null);
       setShowMemberDocForm(false);
       setMDocFeedback(
-        effectiveScope === 'family'
+        !isOnlineSession()
+          ? 'Documento guardado offline no dispositivo. Será sincronizado automaticamente quando voltar a ficar online.'
+          : effectiveScope === 'family'
           ? 'Documento carregado e integrado no arquivo documental da família.'
           : 'Documento carregado e associado ao histórico pessoal correspondente.'
       );
@@ -402,10 +582,36 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
     if (!isElderOrAdmin) return;
     try {
       const next = !d.approvedForOfficialDoc;
-      await updateDoc(doc(db, 'memberDocuments', d.id), {
-        approvedForOfficialDoc: next,
-        updatedAt: serverTimestamp(),
-      });
+      if (!isOnlineSession()) {
+        enqueueOfflineReplay({
+          label: `${next ? 'Aprovar' : 'Remover'} anexo oficial (${d.title})`,
+          collectionName: 'memberDocuments',
+          docId: d.id,
+          opType: 'update',
+          payload: { approvedForOfficialDoc: next },
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          `${next ? 'Aprovar' : 'Remover'} anexo oficial (${d.title})`,
+          `memberDocuments/${d.id}`,
+          updateDoc(doc(db, 'memberDocuments', d.id), {
+            approvedForOfficialDoc: next,
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+      applyOptimisticCollectionCache<MemberUploadedDocument>('memberDocuments', (prev) =>
+        prev.map((item) =>
+          item.id === d.id
+            ? {
+                ...item,
+                approvedForOfficialDoc: next,
+                updatedAt: { seconds: Math.floor(Date.now() / 1000) },
+              }
+            : item
+        )
+      );
       void recordAuditLog(
         { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
         next ? 'APROVAR_ANEXO_OFICIAL' : 'REMOVER_ANEXO_OFICIAL',
@@ -420,7 +626,23 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
   const handleDeleteMemberDoc = async (d: MemberUploadedDocument) => {
     if (!isElderOrAdmin && d.uploadedByUid !== currentUser.uid) return;
     try {
-      await deleteDoc(doc(db, 'memberDocuments', d.id));
+      if (!isOnlineSession()) {
+        enqueueOfflineReplay({
+          label: `Eliminar anexo (${d.title})`,
+          collectionName: 'memberDocuments',
+          docId: d.id,
+          opType: 'delete',
+        });
+      } else {
+        await fastCommit(
+          `Eliminar anexo (${d.title})`,
+          `memberDocuments/${d.id}`,
+          deleteDoc(doc(db, 'memberDocuments', d.id))
+        );
+      }
+      applyOptimisticCollectionCache<MemberUploadedDocument>('memberDocuments', (prev) =>
+        prev.filter((item) => item.id !== d.id)
+      );
       void recordAuditLog(
         { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
         'ELIMINAR_ANEXO_MEMBRO',

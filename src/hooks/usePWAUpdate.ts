@@ -107,6 +107,14 @@ export function initPWAUpdater(): void {
         if (!registration) return;
         swRegistration = registration;
         runVersionCheck();
+        // Ensure root document and core manifest icons are warmed into SW runtime cache for offline cold-start
+        if (navigator.onLine) {
+          void Promise.allSettled([
+            fetch('./', { credentials: 'same-origin' }),
+            fetch('./icon.svg', { credentials: 'same-origin' }),
+            fetch('./pwa-192x192.png', { credentials: 'same-origin' }),
+          ]);
+        }
       },
     });
   } catch {
@@ -115,7 +123,7 @@ export function initPWAUpdater(): void {
 }
 
 export async function triggerPWAUpdate(): Promise<void> {
-  if (currentState.updating) return;
+  if (currentState.updating || !navigator.onLine) return;
   emitState({ updating: true });
   try {
     if (updateSWFn) {

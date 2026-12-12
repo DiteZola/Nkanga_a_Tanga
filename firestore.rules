@@ -30,11 +30,15 @@ service cloud.firestore {
     }
 
     function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn();
     }
 
     function isBootstrappedAdmin() {
-      return isVerified() && ('email' in request.auth.token) && request.auth.token.email.lower() == 'ngongamanuel@gmail.com';
+      return isSignedIn() &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email_verified == true &&
+        ('email' in request.auth.token) &&
+        request.auth.token.email.lower() == 'ngongamanuel@gmail.com';
     }
 
     function hasBootstrapAdminSlot(boot) {
@@ -257,7 +261,7 @@ service cloud.firestore {
         isOptionalString(data, 'municipality', 100) &&
         isOptionalString(data, 'phone', 40) &&
         isOptionalString(data, 'address', 240) &&
-        isOptionalString(data, 'birthDate', 16) &&
+        isOptionalString(data, 'birthDate', 32) &&
         (!('gender' in data) || data.gender in ['M', 'F']) &&
         (!('documentType' in data) || data.documentType in ['BI', 'Passaporte', 'Cedula', 'CartaoResidencia', 'Outro']) &&
         isOptionalString(data, 'documentNumber', 40) &&
@@ -533,9 +537,9 @@ service cloud.firestore {
       data.fullName is string && data.fullName.size() >= 3 && data.fullName.size() <= 140 &&
       data.normalizedName is string && data.normalizedName.size() >= 3 && data.normalizedName.size() <= 140 &&
       data.gender in ['M', 'F'] &&
-      data.birthDate is string && data.birthDate.size() >= 4 && data.birthDate.size() <= 16 &&
+      data.birthDate is string && data.birthDate.size() >= 4 && data.birthDate.size() <= 32 &&
       data.vitalStatus in ['alive', 'deceased'] &&
-      isOptionalString(data, 'deathDate', 16) &&
+      isOptionalString(data, 'deathDate', 32) &&
       isOptionalString(data, 'deathPlace', 120) &&
       (!('platformAccessStatus' in data) || data.platformAccessStatus in ['active_user', 'offline_no_phone', 'not_registered_yet']) &&
       isOptionalString(data, 'linkedUid', 128) &&
@@ -776,7 +780,7 @@ service cloud.firestore {
       data.familyId == 'ne-nkanga' &&
       data.title is string && data.title.size() >= 3 && data.title.size() <= 160 &&
       data.eventType in ['Historia', 'Assembleia', 'Casamento', 'Nascimento', 'Homenagem', 'Encontro Diaspora'] &&
-      data.date is string && data.date.size() >= 4 && data.date.size() <= 20 &&
+      data.date is string && data.date.size() >= 4 && data.date.size() <= 32 &&
       isOptionalString(data, 'plannedTime', 20) &&
       data.location is string && data.location.size() >= 2 && data.location.size() <= 120 &&
       data.isHistorical is bool &&
@@ -953,7 +957,7 @@ service cloud.firestore {
       isValidId(data.memberId) &&
       data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 140 &&
       isOptionalString(data, 'linkedUid', 128) &&
-      data.deathDate is string && data.deathDate.size() >= 4 && data.deathDate.size() <= 16 &&
+      data.deathDate is string && data.deathDate.size() >= 4 && data.deathDate.size() <= 32 &&
       isOptionalString(data, 'deathPlace', 120) &&
       isOptionalString(data, 'causeOrNotes', 400) &&
       isValidId(data.reportedByUid) &&
@@ -1479,9 +1483,11 @@ service cloud.firestore {
               ('linkedUid' in existing() && existing().linkedUid == request.auth.uid) ||
               (userDocExists() && 'linkedMemberId' in userDoc() && userDoc().linkedMemberId == memberId)
             ) &&
+            (!('linkedUid' in incoming().diff(existing()).affectedKeys()) || incoming().linkedUid == request.auth.uid) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'residesInAngola', 'country', 'provinceOrCity', 'municipality', 'occupation',
-              'biography', 'autobiography', 'customFields', 'vitalStatus', 'deathDate', 'deathPlace', 'platformAccessStatus',
+              'biography', 'autobiography', 'customFields', 'vitalStatus', 'deathDate', 'deathPlace',
+              'platformAccessStatus', 'linkedUid',
               'spouseId', 'spouseIds', 'spouseNames', 'fatherId', 'motherId',
               'fatherName', 'motherName', 'fatherVillage', 'motherVillage',
               'fatherCountry', 'fatherProvince', 'fatherMunicipality', 'fatherPhotoUrl',
@@ -1770,13 +1776,13 @@ service cloud.firestore {
     match /communications/{messageId} {
       allow get: if isActiveMember() && isValidId(messageId) && (resource == null || existing().familyId == 'ne-nkanga');
       allow list: if isActiveMember() && existing().familyId == 'ne-nkanga';
-      allow create: if isActiveMember() && isValidId(messageId) &&
+      allow create: if isFamilyCoreMember() && isValidId(messageId) &&
         isValidCommunication(incoming()) &&
         incoming().authorUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         (isSecretary() || incoming().channel != 'Comunicado Oficial');
       allow update: if false;
-      allow delete: if isSecretary() || (isActiveMember() && existing().authorUid == request.auth.uid);
+      allow delete: if isSecretary() || (isFamilyCoreMember() && existing().authorUid == request.auth.uid);
     }
 
     match /fileDownloadRequests/{requestId} {

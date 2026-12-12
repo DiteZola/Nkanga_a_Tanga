@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import {
   getRedirectResult,
   onAuthStateChanged,
-  sendEmailVerification,
   signOut,
   User,
 } from 'firebase/auth';
@@ -193,6 +192,7 @@ function cacheUserAccount(account: UserAccount | null) {
     delete safeCopy.updatedAt;
     localStorage.setItem(`${CACHED_ACCOUNT_PREFIX}${account.uid}`, JSON.stringify(safeCopy));
     cacheUserAccountLocally(safeCopy);
+    saveOfflineSession(safeCopy);
   } catch {
     // Ignore storage quota errors
   }
@@ -473,24 +473,28 @@ function FamilyPlatformApp() {
     setBootProfileError(null);
     setFirebasePermissionBlocked(false);
 
-    try {
-      const tokenRes = await user.getIdTokenResult();
-      if (!tokenRes.claims.email_verified) {
-        await user.getIdToken(true);
-      }
-    } catch {
-      // Ignore offline token check errors
-    }
-
     const cached = readCachedUserAccount(user.uid);
     if (cached) {
       setUserAccount(cached);
+      saveOfflineSession(cached);
       setAuthReady(true);
+    }
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine && cached) {
+      return;
     }
 
     try {
       const userRef = doc(db, 'users', user.uid);
-      const snap = await getDoc(userRef);
+      const snap =
+        typeof navigator !== 'undefined' && !navigator.onLine
+          ? await Promise.race([
+              getDoc(userRef),
+              new Promise<never>((_, reject) =>
+                setTimeout(() => reject(new Error('offline-read-timeout')), 2500)
+              ),
+            ])
+          : await getDoc(userRef);
 
       if (snap.exists()) {
         let fresh = snap.data() as UserAccount;
@@ -768,19 +772,18 @@ function FamilyPlatformApp() {
       setBootProfileError(null);
       if (!user) {
         setUserAccount(null);
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          const savedOffline = readOfflineSession();
+          if (savedOffline) {
+            setOfflineAccount(savedOffline);
+          }
+        }
         setShowAuthScreen(false);
         setAuthReady(true);
         return;
       }
+
       setOfflineAccount(null);
-      clearOfflineSession();
-
-      if (!user.emailVerified) {
-        setUserAccount(null);
-        setAuthReady(true);
-        return;
-      }
-
       await hydrateAuthenticatedUser(user);
     });
 
@@ -789,7 +792,7 @@ function FamilyPlatformApp() {
 
   // Live listener on current user's account doc so pending -> active updates immediately upon Elder/Admin approval
   useEffect(() => {
-    if (!authReady || !firebaseUser?.emailVerified) return;
+    if (!authReady || !firebaseUser) return;
     const unsub = onSnapshot(
       doc(db, 'users', firebaseUser.uid),
       (snap) => {
@@ -895,6 +898,21 @@ function FamilyPlatformApp() {
           if (next) setCommunications(next);
           break;
         }
+        case 'fileDownloadRequests': {
+          const next = readOfflineSnapshot<FileDownloadRequest[]>('fileDownloadRequests');
+          if (next) setFileRequests(next);
+          break;
+        }
+        case 'deathReports': {
+          const next = readOfflineSnapshot<DeathReport[]>('deathReports');
+          if (next) setDeathReports(next);
+          break;
+        }
+        case 'passwordSupportRequests': {
+          const next = readOfflineSnapshot<PasswordSupportRequest[]>('passwordSupportRequests');
+          if (next) setPasswordRequests(next);
+          break;
+        }
         case 'traditionalDiseases': {
           const next = readOfflineSnapshot<TraditionalDisease[]>('traditionalDiseases');
           if (next) setTraditionalDiseases(next);
@@ -920,7 +938,7 @@ function FamilyPlatformApp() {
 
   // Replay queued offline mutations whenever online Firebase session is ready
   useEffect(() => {
-    if (!authReady || !firebaseUser?.emailVerified || !isDeviceOnline) return;
+    if (!authReady || !firebaseUser || !isDeviceOnline) return;
     void replayOfflineMutationsNow();
   }, [authReady, firebaseUser, isDeviceOnline]);
 
@@ -1630,36 +1648,6 @@ function FamilyPlatformApp() {
     );
   }
 
-  if (firebaseUser && !firebaseUser.emailVerified) {
-    return (
-      <>
-        <AuthScreen
-          logoImageUrl={settings.logoImageUrl}
-          pendingVerificationEmail={firebaseUser.email}
-          onBackToHome={() => void handleBackToPublicHome()}
-          onResendVerification={async () => {
-            await sendEmailVerification(firebaseUser);
-          }}
-          onCheckVerified={async () => {
-            await firebaseUser.reload();
-            const refreshed = auth.currentUser;
-            if (!refreshed?.emailVerified) {
-              return false;
-            }
-            await refreshed.getIdToken(true);
-            setFirebaseUser(refreshed);
-            await hydrateAuthenticatedUser(refreshed);
-            return true;
-          }}
-          onSignOutPending={async () => {
-            await handleBackToPublicHome();
-          }}
-        />
-        <OfflineIndicator />
-      </>
-    );
-  }
-
   const activeAccount = userAccount || offlineAccount;
 
   if (!activeAccount) {
@@ -2259,6 +2247,7 @@ function FamilyPlatformApp() {
               currentUid={activeAccount.uid}
               authorName={activeAccount.displayName}
               userRole={activeAccount.role}
+              isCoreFamilyMember={isCoreFamilyMember}
             />
           )}
 

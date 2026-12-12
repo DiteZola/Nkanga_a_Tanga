@@ -899,7 +899,8 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         FIELD_LIMITS.relationLabel
       );
       const cleanNotes = sanitizeField(kinNotes, FIELD_LIMITS.notes);
-      const docRef = await addDoc(collection(db, 'kinshipAssertions'), {
+      const kinId = `kin_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const kinPayload = {
         familyId: FAMILY_ID,
         fromMemberId: sourceMember.id,
         fromMemberName: safeLabel(sourceMember.fullName, 'Membro Familiar'),
@@ -910,20 +911,51 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         ...(cleanNotes ? { notes: cleanNotes } : {}),
         createdByUid: effectiveActorUid,
         createdByName: safeLabel(currentUser?.displayName, 'Membro Familiar').slice(0, 120),
-        createdAt: serverTimestamp(),
-      });
+      };
+
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Parentesco: ${target.fullName}`,
+          collectionName: 'kinshipAssertions',
+          docId: kinId,
+          opType: 'set',
+          payload: kinPayload,
+          timestampFields: ['createdAt'],
+        });
+      } else {
+        await fastCommit(
+          `Parentesco: ${target.fullName}`,
+          `kinshipAssertions/${kinId}`,
+          setDoc(doc(db, 'kinshipAssertions', kinId), {
+            ...kinPayload,
+            createdAt: serverTimestamp(),
+          })
+        );
+      }
+      applyOptimisticCollectionCache<KinshipAssertion>('kinshipAssertions', (prev) => [
+        {
+          id: kinId,
+          ...kinPayload,
+          createdAt: { seconds: Math.floor(Date.now() / 1000) },
+        },
+        ...prev.filter((item) => item.id !== kinId),
+      ]);
       void recordAuditLog(
         auditActor,
         'LINK_KINSHIP',
         `Vínculo registado: ${target.fullName} como ${cleanLabel} de ${sourceMember.fullName}.`,
-        docRef.id
+        kinId
       );
       setKinToMemberId('');
       setKinSearchQuery('');
       setKinCustomLabel('');
       setKinNotes('');
       setKinSuccess(
-        `Relação gravada: ${target.fullName} identificado(a) como ${cleanLabel} de ${sourceMember.fullName}.`
+        !isOnline
+          ? `Relação guardada offline no dispositivo: ${target.fullName} identificado(a) como ${cleanLabel} de ${sourceMember.fullName}.`
+          : `Relação gravada: ${target.fullName} identificado(a) como ${cleanLabel} de ${sourceMember.fullName}.`
       );
     } catch (error) {
       setKinError(
@@ -937,7 +969,25 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const handleDeleteKinshipAssertion = async (kin: KinshipAssertion) => {
     if (!isElderOrAdmin && kin.createdByUid !== currentUid) return;
     try {
-      await deleteDoc(doc(db, 'kinshipAssertions', kin.id));
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: 'Remover parentesco',
+          collectionName: 'kinshipAssertions',
+          docId: kin.id,
+          opType: 'delete',
+        });
+      } else {
+        await fastCommit(
+          'Remover parentesco',
+          `kinshipAssertions/${kin.id}`,
+          deleteDoc(doc(db, 'kinshipAssertions', kin.id))
+        );
+      }
+      applyOptimisticCollectionCache<KinshipAssertion>('kinshipAssertions', (prev) =>
+        prev.filter((item) => item.id !== kin.id)
+      );
       void recordAuditLog(
         auditActor,
         'DELETE_KINSHIP',
@@ -1093,7 +1143,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
           : {}),
         ...(editMatchedFather ? { fatherId: editMatchedFather.id } : {}),
         ...(editMatchedMother ? { motherId: editMatchedMother.id } : {}),
-        ...(editDeathDate.trim() ? { deathDate: editDeathDate.trim().slice(0, 16) } : {}),
+        ...(editDeathDate.trim() ? { deathDate: editDeathDate.trim().slice(0, 32) } : {}),
         ...(editDeathPlace.trim() ? { deathPlace: sanitizeField(editDeathPlace, 120) } : {}),
         spouseIds: cleanSpouseIds,
         spouseNames: cleanSpouseNames,
@@ -1267,7 +1317,8 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       const safeReporterName = rawReporterName.length >= 2 ? rawReporterName : 'Membro Familiar';
       const rawDeceasedName = sanitizeField(reportingDeathMember.fullName || '', 140);
       const safeDeceasedName = rawDeceasedName.length >= 2 ? rawDeceasedName : 'Membro Familiar';
-      await addDoc(collection(db, 'deathReports'), {
+      const reportId = `death_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const reportPayload = {
         familyId: FAMILY_ID,
         memberId: reportingDeathMember.id,
         memberName: safeDeceasedName,
@@ -1279,12 +1330,45 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         ...(cleanNotes ? { causeOrNotes: cleanNotes } : {}),
         reportedByUid: effectiveReporterUid,
         reportedByName: safeReporterName,
-        status: 'pending',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+        status: 'pending' as const,
+      };
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Comunicação de falecimento (${safeDeceasedName})`,
+          collectionName: 'deathReports',
+          docId: reportId,
+          opType: 'set',
+          payload: reportPayload,
+          timestampFields: ['createdAt', 'updatedAt'],
+        });
+      } else {
+        const now = serverTimestamp();
+        await fastCommit(
+          `Comunicação de falecimento (${safeDeceasedName})`,
+          `deathReports/${reportId}`,
+          setDoc(doc(db, 'deathReports', reportId), {
+            ...reportPayload,
+            createdAt: now,
+            updatedAt: now,
+          })
+        );
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
+      applyOptimisticCollectionCache<DeathReport>('deathReports', (prev) => [
+        {
+          id: reportId,
+          ...reportPayload,
+          createdAt: { seconds: nowSec },
+          updatedAt: { seconds: nowSec },
+        },
+        ...prev.filter((r) => r.id !== reportId),
+      ]);
       setDeathActionNotice(
-        `Comunicação de falecimento de "${reportingDeathMember.fullName}" enviada ao Administrador e aos Mais Velhos para confirmação.`
+        !isOnline
+          ? `Comunicação de falecimento de "${reportingDeathMember.fullName}" guardada offline no dispositivo. Será sincronizada automaticamente quando ficar online.`
+          : `Comunicação de falecimento de "${reportingDeathMember.fullName}" enviada ao Administrador e aos Mais Velhos para confirmação.`
       );
       setReportingDeathMember(null);
       setReportDeathPlace('');
@@ -1561,7 +1645,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     const isOnlineWithAuth = Boolean(
       (typeof navigator === 'undefined' || navigator.onLine) && auth.currentUser
     );
-    const cleanBirthDate = birthDate.trim().slice(0, 16);
+    const cleanBirthDate = birthDate.trim().slice(0, 32);
 
     setSubmitting(true);
     let attemptedMemberId = '';
@@ -1569,16 +1653,6 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     const createdIndexLockIds: string[] = [];
     let memberCoreKeysForDiag: Record<string, string> = {};
     try {
-      if (isOnlineWithAuth && auth.currentUser) {
-        try {
-          const tokenResult = await auth.currentUser.getIdTokenResult();
-          if (!tokenResult.claims.email_verified) {
-            await auth.currentUser.getIdToken(true);
-          }
-        } catch {
-          // Proceed and let Firestore handle connectivity/offline fallback
-        }
-      }
 
       const identitySignature = await buildIdentitySignature(cleanName, cleanBirthDate);
       const docHash = await buildDocumentHash(documentNumber);
@@ -1811,7 +1885,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         birthDate: cleanBirthDate,
         vitalStatus,
         ...(vitalStatus === 'deceased' && deathDate.trim().length >= 1
-          ? { deathDate: deathDate.trim().slice(0, 16) }
+          ? { deathDate: deathDate.trim().slice(0, 32) }
           : {}),
         ...(vitalStatus === 'deceased' && deathPlace.trim()
           ? { deathPlace: sanitizeField(deathPlace, 120) }
@@ -1993,7 +2067,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                 const safeDeceasedLoc =
                   rawDeceasedLoc.length >= 2 ? rawDeceasedLoc : cleanCity || cleanVillage;
                 const deceasedEventDate =
-                  deathDate.trim().length >= 4 ? deathDate.trim().slice(0, 16) : cleanBirthDate;
+                  deathDate.trim().length >= 4 ? deathDate.trim().slice(0, 32) : cleanBirthDate;
                 return {
                   familyId: FAMILY_ID,
                   title: sanitizeField(`Em Memória de ${cleanName}`, 160),
@@ -2305,9 +2379,6 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
           if (!auth.currentUser) {
             diagnosticMessage =
               'A sua sessão Firebase não está autenticada online. Termine a sessão e volte a entrar com internet ativa para registar novos membros.';
-          } else if (!auth.currentUser.emailVerified) {
-            diagnosticMessage =
-              'O seu endereço de e-mail ainda não está verificado na sessão atual. Verifique o e-mail e volte a iniciar sessão.';
           } else {
             const uSnap = await getDocFromServer(doc(db, 'users', auth.currentUser.uid)).catch(() => null);
             const isBoot =
@@ -2349,12 +2420,59 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const handleDeleteMember = async (member: FamilyMember) => {
     if (!canManageAll) return;
     try {
-      await deleteDoc(doc(db, 'members', member.id));
-      await deleteDoc(doc(db, 'memberIdentityIndex', member.identitySignature)).catch(() => undefined);
-      await deleteDoc(doc(db, 'memberContacts', member.id)).catch(() => undefined);
-      if (member.documentHash) {
-        await deleteDoc(doc(db, 'memberIdentityIndex', member.documentHash)).catch(() => undefined);
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Remover membro (${member.fullName})`,
+          collectionName: 'members',
+          docId: member.id,
+          opType: 'delete',
+        });
+        enqueueOfflineReplay(
+          {
+            label: 'Limpar índice de identidade',
+            collectionName: 'memberIdentityIndex',
+            docId: member.identitySignature,
+            opType: 'delete',
+          },
+          { silentToast: true }
+        );
+        enqueueOfflineReplay(
+          {
+            label: 'Limpar contactos de membro',
+            collectionName: 'memberContacts',
+            docId: member.id,
+            opType: 'delete',
+          },
+          { silentToast: true }
+        );
+        if (member.documentHash) {
+          enqueueOfflineReplay(
+            {
+              label: 'Limpar índice de documento',
+              collectionName: 'memberIdentityIndex',
+              docId: member.documentHash,
+              opType: 'delete',
+            },
+            { silentToast: true }
+          );
+        }
+      } else {
+        await fastCommit(
+          `Remover membro (${member.fullName})`,
+          `members/${member.id}`,
+          deleteDoc(doc(db, 'members', member.id))
+        );
+        await deleteDoc(doc(db, 'memberIdentityIndex', member.identitySignature)).catch(() => undefined);
+        await deleteDoc(doc(db, 'memberContacts', member.id)).catch(() => undefined);
+        if (member.documentHash) {
+          await deleteDoc(doc(db, 'memberIdentityIndex', member.documentHash)).catch(() => undefined);
+        }
       }
+      applyOptimisticCollectionCache<FamilyMember>('members', (prev) =>
+        prev.filter((m) => m.id !== member.id)
+      );
       void recordAuditLog(
         auditActor,
         'DELETE_MEMBER',
@@ -2372,27 +2490,24 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     setFixingScenarioKey(key);
     setScenarioFeedback(null);
     try {
-      const now = serverTimestamp();
-      const batch = writeBatch(db);
-      if (canManageAll || match.child.createdBy === currentUid || match.child.linkedUid === currentUid) {
-        batch.update(doc(db, 'members', match.child.id), {
-          ...(match.role === 'Pai'
-            ? {
-                fatherId: match.matchedParent.id,
-                fatherName: match.matchedParent.fullName,
-                ...(match.matchedParent.familyName ? { fatherFamilyName: match.matchedParent.familyName } : {}),
-                ...(match.matchedParent.originVillage ? { fatherVillage: match.matchedParent.originVillage } : {}),
-              }
-            : {
-                motherId: match.matchedParent.id,
-                motherName: match.matchedParent.fullName,
-                ...(match.matchedParent.familyName ? { motherFamilyName: match.matchedParent.familyName } : {}),
-                ...(match.matchedParent.originVillage ? { motherVillage: match.matchedParent.originVillage } : {}),
-              }),
-          updatedAt: now,
-        });
-      }
-      batch.set(doc(collection(db, 'kinshipAssertions')), {
+      const canUpdateChild =
+        canManageAll || match.child.createdBy === currentUid || match.child.linkedUid === currentUid;
+      const memberPatch =
+        match.role === 'Pai'
+          ? {
+              fatherId: match.matchedParent.id,
+              fatherName: match.matchedParent.fullName,
+              ...(match.matchedParent.familyName ? { fatherFamilyName: match.matchedParent.familyName } : {}),
+              ...(match.matchedParent.originVillage ? { fatherVillage: match.matchedParent.originVillage } : {}),
+            }
+          : {
+              motherId: match.matchedParent.id,
+              motherName: match.matchedParent.fullName,
+              ...(match.matchedParent.familyName ? { motherFamilyName: match.matchedParent.familyName } : {}),
+              ...(match.matchedParent.originVillage ? { motherVillage: match.matchedParent.originVillage } : {}),
+            };
+      const kinId = `kin_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const kinPayload = {
         familyId: FAMILY_ID,
         fromMemberId: match.child.id,
         fromMemberName: sanitizeField(match.child.fullName, FIELD_LIMITS.fullName),
@@ -2401,11 +2516,64 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         relationLabel: match.role,
         reverseRelationLabel: 'Filho(a)',
         notes: 'Ligação corrigida pelo Motor de Inteligência Familiar.',
-        createdByUid: currentUid,
-        createdByName: sanitizeField(currentUser?.displayName || 'Membro Familiar', 120),
-        createdAt: now,
-      });
-      await batch.commit();
+        createdByUid: auth.currentUser?.uid || currentUid,
+        createdByName: sanitizeField(currentUser?.displayName || 'Membro Familiar', 120) || 'Membro Familiar',
+      };
+
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        if (canUpdateChild) {
+          enqueueOfflineReplay({
+            label: `Ligar ${match.role} de ${match.child.fullName}`,
+            collectionName: 'members',
+            docId: match.child.id,
+            opType: 'update',
+            payload: memberPatch,
+            timestampFields: ['updatedAt'],
+          });
+        }
+        enqueueOfflineReplay({
+          label: `Vínculo ${match.role}: ${match.matchedParent.fullName}`,
+          collectionName: 'kinshipAssertions',
+          docId: kinId,
+          opType: 'set',
+          payload: kinPayload,
+          timestampFields: ['createdAt'],
+        });
+      } else {
+        const now = serverTimestamp();
+        const batch = writeBatch(db);
+        if (canUpdateChild) {
+          batch.update(doc(db, 'members', match.child.id), {
+            ...memberPatch,
+            updatedAt: now,
+          });
+        }
+        batch.set(doc(db, 'kinshipAssertions', kinId), {
+          ...kinPayload,
+          createdAt: now,
+        });
+        await fastCommit(
+          `Ligar ${match.role} de ${match.child.fullName}`,
+          `members/${match.child.id}`,
+          batch.commit()
+        );
+      }
+
+      if (canUpdateChild) {
+        applyOptimisticCollectionCache<FamilyMember>('members', (prev) =>
+          prev.map((m) => (m.id === match.child.id ? { ...m, ...memberPatch } : m))
+        );
+      }
+      applyOptimisticCollectionCache<KinshipAssertion>('kinshipAssertions', (prev) => [
+        {
+          id: kinId,
+          ...kinPayload,
+          createdAt: { seconds: Math.floor(Date.now() / 1000) },
+        },
+        ...prev.filter((k) => k.id !== kinId),
+      ]);
       void recordAuditLog(
         auditActor,
         'FIX_KINSHIP',
@@ -2427,41 +2595,38 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     setFixingScenarioKey(key);
     setScenarioFeedback(null);
     try {
-      const now = serverTimestamp();
-      const batch = writeBatch(db);
-      if (canManageAll || match.member.createdBy === currentUid || match.member.linkedUid === currentUid) {
-        const nextIdsA = Array.from(
-          new Set([...getMemberSpouseIds(match.member), match.matchedSpouse.id])
-        ).slice(0, 10);
-        const nextNamesA = Array.from(
-          new Set([...(match.member.spouseNames || []), match.matchedSpouse.fullName])
-        ).slice(0, 10);
-        batch.update(doc(db, 'members', match.member.id), {
-          spouseIds: nextIdsA,
-          spouseNames: nextNamesA,
-          ...(nextIdsA[0] ? { spouseId: nextIdsA[0] } : {}),
-          updatedAt: now,
-        });
-      }
-      if (
+      const canUpdateA =
+        canManageAll || match.member.createdBy === currentUid || match.member.linkedUid === currentUid;
+      const canUpdateB =
         canManageAll ||
         match.matchedSpouse.createdBy === currentUid ||
-        match.matchedSpouse.linkedUid === currentUid
-      ) {
-        const nextIdsB = Array.from(
-          new Set([...getMemberSpouseIds(match.matchedSpouse), match.member.id])
-        ).slice(0, 10);
-        const nextNamesB = Array.from(
-          new Set([...(match.matchedSpouse.spouseNames || []), match.member.fullName])
-        ).slice(0, 10);
-        batch.update(doc(db, 'members', match.matchedSpouse.id), {
-          spouseIds: nextIdsB,
-          spouseNames: nextNamesB,
-          ...(nextIdsB[0] ? { spouseId: nextIdsB[0] } : {}),
-          updatedAt: now,
-        });
-      }
-      batch.set(doc(collection(db, 'kinshipAssertions')), {
+        match.matchedSpouse.linkedUid === currentUid;
+      const nextIdsA = Array.from(
+        new Set([...getMemberSpouseIds(match.member), match.matchedSpouse.id])
+      ).slice(0, 10);
+      const nextNamesA = Array.from(
+        new Set([...(match.member.spouseNames || []), match.matchedSpouse.fullName])
+      ).slice(0, 10);
+      const patchA = {
+        spouseIds: nextIdsA,
+        spouseNames: nextNamesA,
+        ...(nextIdsA[0] ? { spouseId: nextIdsA[0] } : {}),
+      };
+
+      const nextIdsB = Array.from(
+        new Set([...getMemberSpouseIds(match.matchedSpouse), match.member.id])
+      ).slice(0, 10);
+      const nextNamesB = Array.from(
+        new Set([...(match.matchedSpouse.spouseNames || []), match.member.fullName])
+      ).slice(0, 10);
+      const patchB = {
+        spouseIds: nextIdsB,
+        spouseNames: nextNamesB,
+        ...(nextIdsB[0] ? { spouseId: nextIdsB[0] } : {}),
+      };
+
+      const kinId = `kin_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const kinPayload = {
         familyId: FAMILY_ID,
         fromMemberId: match.member.id,
         fromMemberName: sanitizeField(match.member.fullName, FIELD_LIMITS.fullName),
@@ -2470,11 +2635,84 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         relationLabel: 'Cônjuge (Esposo/Esposa)',
         reverseRelationLabel: 'Cônjuge (Esposo/Esposa)',
         notes: 'Vínculo conjugal sincronizado pelo Motor Familiar.',
-        createdByUid: currentUid,
+        createdByUid: auth.currentUser?.uid || currentUid,
         createdByName: sanitizeField(currentUser?.displayName || 'Membro Familiar', 120) || 'Membro Familiar',
-        createdAt: now,
-      });
-      await batch.commit();
+      };
+
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        if (canUpdateA) {
+          enqueueOfflineReplay({
+            label: `Sincronizar cônjuge (${match.member.fullName})`,
+            collectionName: 'members',
+            docId: match.member.id,
+            opType: 'update',
+            payload: patchA,
+            timestampFields: ['updatedAt'],
+          });
+        }
+        if (canUpdateB) {
+          enqueueOfflineReplay({
+            label: `Sincronizar cônjuge (${match.matchedSpouse.fullName})`,
+            collectionName: 'members',
+            docId: match.matchedSpouse.id,
+            opType: 'update',
+            payload: patchB,
+            timestampFields: ['updatedAt'],
+          });
+        }
+        enqueueOfflineReplay({
+          label: `Vínculo conjugal: ${match.member.fullName}`,
+          collectionName: 'kinshipAssertions',
+          docId: kinId,
+          opType: 'set',
+          payload: kinPayload,
+          timestampFields: ['createdAt'],
+        });
+      } else {
+        const now = serverTimestamp();
+        const batch = writeBatch(db);
+        if (canUpdateA) {
+          batch.update(doc(db, 'members', match.member.id), {
+            ...patchA,
+            updatedAt: now,
+          });
+        }
+        if (canUpdateB) {
+          batch.update(doc(db, 'members', match.matchedSpouse.id), {
+            ...patchB,
+            updatedAt: now,
+          });
+        }
+        batch.set(doc(db, 'kinshipAssertions', kinId), {
+          ...kinPayload,
+          createdAt: now,
+        });
+        await fastCommit(
+          `União conjugal: ${match.member.fullName}`,
+          `members/${match.member.id}`,
+          batch.commit()
+        );
+      }
+
+      if (canUpdateA || canUpdateB) {
+        applyOptimisticCollectionCache<FamilyMember>('members', (prev) =>
+          prev.map((m) => {
+            if (canUpdateA && m.id === match.member.id) return { ...m, ...patchA };
+            if (canUpdateB && m.id === match.matchedSpouse.id) return { ...m, ...patchB };
+            return m;
+          })
+        );
+      }
+      applyOptimisticCollectionCache<KinshipAssertion>('kinshipAssertions', (prev) => [
+        {
+          id: kinId,
+          ...kinPayload,
+          createdAt: { seconds: Math.floor(Date.now() / 1000) },
+        },
+        ...prev.filter((k) => k.id !== kinId),
+      ]);
       void recordAuditLog(
         auditActor,
         'FIX_SPOUSE',
@@ -2497,10 +2735,32 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     setFixingScenarioKey(key);
     setScenarioFeedback(null);
     try {
-      await updateDoc(doc(db, 'members', conflict.child.id), {
-        generation: conflict.suggestedGeneration,
-        updatedAt: serverTimestamp(),
-      });
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Ajuste de geração (${conflict.child.fullName})`,
+          collectionName: 'members',
+          docId: conflict.child.id,
+          opType: 'update',
+          payload: { generation: conflict.suggestedGeneration },
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          `Ajuste de geração (${conflict.child.fullName})`,
+          `members/${conflict.child.id}`,
+          updateDoc(doc(db, 'members', conflict.child.id), {
+            generation: conflict.suggestedGeneration,
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+      applyOptimisticCollectionCache<FamilyMember>('members', (prev) =>
+        prev.map((m) =>
+          m.id === conflict.child.id ? { ...m, generation: conflict.suggestedGeneration } : m
+        )
+      );
       void recordAuditLog(
         auditActor,
         'FIX_GENERATION',
@@ -2523,10 +2783,32 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     setFixingScenarioKey(key);
     setScenarioFeedback(null);
     try {
-      await updateDoc(doc(db, 'members', item.member.id), {
-        lineageType: item.suggestedLineage,
-        updatedAt: serverTimestamp(),
-      });
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Ajuste de linhagem (${item.member.fullName})`,
+          collectionName: 'members',
+          docId: item.member.id,
+          opType: 'update',
+          payload: { lineageType: item.suggestedLineage },
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          `Ajuste de linhagem (${item.member.fullName})`,
+          `members/${item.member.id}`,
+          updateDoc(doc(db, 'members', item.member.id), {
+            lineageType: item.suggestedLineage,
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+      applyOptimisticCollectionCache<FamilyMember>('members', (prev) =>
+        prev.map((m) =>
+          m.id === item.member.id ? { ...m, lineageType: item.suggestedLineage } : m
+        )
+      );
       void recordAuditLog(
         auditActor,
         'FIX_LINEAGE',
@@ -5150,7 +5432,15 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                         onChange={(e) => setEditUsername(normalizeUsernameInput(e.target.value))}
                         maxLength={FIELD_LIMITS.username}
                         placeholder="Ex: manuel.kiala"
-                        className="w-full px-2.5 py-2 border border-slate-300 rounded-lg font-mono"
+                        disabled={
+                          !(
+                            canManageAll ||
+                            selectedMember.createdBy === currentUid ||
+                            selectedMember.linkedUid === currentUid ||
+                            currentUser?.linkedMemberId === selectedMember.id
+                          )
+                        }
+                        className="w-full px-2.5 py-2 border border-slate-300 rounded-lg font-mono disabled:bg-slate-100 disabled:text-slate-500"
                       />
                     </div>
                     <div>
@@ -5361,7 +5651,8 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       <select
                         value={editVitalStatus}
                         onChange={(e) => setEditVitalStatus(e.target.value as VitalStatus)}
-                        className="w-full px-2.5 py-2 border border-slate-300 rounded-lg bg-white"
+                        disabled={!(canManageAll || selectedMember.createdBy === currentUid)}
+                        className="w-full px-2.5 py-2 border border-slate-300 rounded-lg bg-white disabled:bg-slate-100 disabled:text-slate-500"
                       >
                         <option value="alive">Vivo</option>
                         <option value="deceased">Em Memória</option>
@@ -6164,10 +6455,35 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                     type="button"
                     onClick={async () => {
                       const nextVal = selectedMember.approvedForOfficialDoc === false;
-                      await updateDoc(doc(db, 'members', selectedMember.id), {
-                        approvedForOfficialDoc: nextVal,
-                        updatedAt: serverTimestamp(),
-                      });
+                      const isOnline =
+                        (typeof navigator === 'undefined' || navigator.onLine) &&
+                        Boolean(auth.currentUser);
+                      if (!isOnline) {
+                        enqueueOfflineReplay({
+                          label: `Documento oficial (${selectedMember.fullName})`,
+                          collectionName: 'members',
+                          docId: selectedMember.id,
+                          opType: 'update',
+                          payload: { approvedForOfficialDoc: nextVal },
+                          timestampFields: ['updatedAt'],
+                        });
+                      } else {
+                        await fastCommit(
+                          `Documento oficial (${selectedMember.fullName})`,
+                          `members/${selectedMember.id}`,
+                          updateDoc(doc(db, 'members', selectedMember.id), {
+                            approvedForOfficialDoc: nextVal,
+                            updatedAt: serverTimestamp(),
+                          })
+                        );
+                      }
+                      applyOptimisticCollectionCache<FamilyMember>('members', (prev) =>
+                        prev.map((m) =>
+                          m.id === selectedMember.id
+                            ? { ...m, approvedForOfficialDoc: nextVal }
+                            : m
+                        )
+                      );
                       setSelectedMember({
                         ...selectedMember,
                         approvedForOfficialDoc: nextVal,

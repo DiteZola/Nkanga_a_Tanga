@@ -943,49 +943,101 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
     const existing = myReactions[post.id];
     const reactionRef = doc(db, 'posts', post.id, 'reactions', currentUser.uid);
     const postRef = doc(db, 'posts', post.id);
+    const isRemoving = Boolean(existing && existing.reactionType === reactionType);
+    const nextCount = isRemoving
+      ? Math.max(0, (post.reactionsCount || 1) - 1)
+      : !existing
+      ? (post.reactionsCount || 0) + 1
+      : post.reactionsCount || 0;
 
     try {
-      const batch = writeBatch(db);
-      if (existing && existing.reactionType === reactionType) {
-        batch.delete(reactionRef);
-        batch.update(postRef, {
-          reactionsCount: increment(-1),
-          updatedAt: serverTimestamp(),
+      const reactionPayload = {
+        familyId: FAMILY_ID,
+        postId: post.id,
+        uid: currentUser.uid,
+        authorName: safeCurrentAuthorName,
+        reactionType,
+      };
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+
+      if (!isOnline) {
+        if (isRemoving) {
+          enqueueOfflineReplay(
+            {
+              label: 'Remover reação',
+              collectionName: `posts/${post.id}/reactions`,
+              docId: currentUser.uid,
+              opType: 'delete',
+            },
+            { silentToast: true }
+          );
+        } else {
+          enqueueOfflineReplay(
+            {
+              label: 'Reação na publicação',
+              collectionName: `posts/${post.id}/reactions`,
+              docId: currentUser.uid,
+              opType: 'set',
+              payload: reactionPayload,
+              timestampFields: ['createdAt'],
+            },
+            { silentToast: true }
+          );
+        }
+        enqueueOfflineReplay(
+          {
+            label: 'Atualizar contagem de reações',
+            collectionName: 'posts',
+            docId: post.id,
+            opType: 'update',
+            payload: { reactionsCount: nextCount },
+            timestampFields: ['updatedAt'],
+          },
+          { silentToast: true }
+        );
+      } else {
+        const batch = writeBatch(db);
+        if (isRemoving) {
+          batch.delete(reactionRef);
+          batch.update(postRef, {
+            reactionsCount: increment(-1),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(reactionRef, {
+            ...reactionPayload,
+            createdAt: serverTimestamp(),
+          });
+          if (!existing) {
+            batch.update(postRef, {
+              reactionsCount: increment(1),
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.update(postRef, {
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+        await fastCommit('Reação na publicação', `posts/${post.id}/reactions`, batch.commit(), {
+          silentToast: true,
         });
+      }
+
+      if (isRemoving) {
         setMyReactions((prev) => ({ ...prev, [post.id]: null }));
       } else {
         const nextReaction: PostReaction = {
           id: currentUser.uid,
-          familyId: FAMILY_ID,
-          postId: post.id,
-          uid: currentUser.uid,
-          authorName: safeCurrentAuthorName,
-          reactionType,
-          createdAt: serverTimestamp(),
+          ...reactionPayload,
+          createdAt: { seconds: Math.floor(Date.now() / 1000) },
         };
-        batch.set(reactionRef, {
-          familyId: FAMILY_ID,
-          postId: post.id,
-          uid: currentUser.uid,
-          authorName: safeCurrentAuthorName,
-          reactionType,
-          createdAt: serverTimestamp(),
-        });
-        if (!existing) {
-          batch.update(postRef, {
-            reactionsCount: increment(1),
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          batch.update(postRef, {
-            updatedAt: serverTimestamp(),
-          });
-        }
         setMyReactions((prev) => ({ ...prev, [post.id]: nextReaction }));
       }
-      await fastCommit('Reação na publicação', `posts/${post.id}/reactions`, batch.commit(), {
-        silentToast: true,
-      });
+      applyOptimisticCollectionCache<SocialPost>('posts', (prev) =>
+        prev.map((p) => (p.id === post.id ? { ...p, reactionsCount: nextCount } : p))
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `posts/${post.id}/reactions`);
     }
@@ -1000,9 +1052,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       const cleanComment = sanitizeField(text, FIELD_LIMITS.commentText);
       const { mentionedNames, mentionedMemberIds, mentionedUids } =
         extractMentionsFromText(cleanComment);
-
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'posts', post.id, 'comments', commentId), {
+      const commentPayload = {
         familyId: FAMILY_ID,
         postId: post.id,
         authorUid: currentUser.uid,
@@ -1013,13 +1063,56 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         ...(mentionedMemberIds.length > 0 ? { mentionedMemberIds } : {}),
         ...(mentionedUids.length > 0 ? { mentionedUids } : {}),
         approvedForHome: true,
-        createdAt: serverTimestamp(),
-      });
-      batch.update(doc(db, 'posts', post.id), {
-        commentsCount: increment(1),
-        updatedAt: serverTimestamp(),
-      });
-      await fastCommit('Novo comentário', `posts/${post.id}/comments/${commentId}`, batch.commit());
+      };
+      const nextCount = (post.commentsCount || 0) + 1;
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: 'Novo comentário',
+          collectionName: `posts/${post.id}/comments`,
+          docId: commentId,
+          opType: 'set',
+          payload: commentPayload,
+          timestampFields: ['createdAt'],
+        });
+        enqueueOfflineReplay(
+          {
+            label: 'Atualizar contador de comentários',
+            collectionName: 'posts',
+            docId: post.id,
+            opType: 'update',
+            payload: { commentsCount: nextCount },
+            timestampFields: ['updatedAt'],
+          },
+          { silentToast: true }
+        );
+      } else {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'posts', post.id, 'comments', commentId), {
+          ...commentPayload,
+          createdAt: serverTimestamp(),
+        });
+        batch.update(doc(db, 'posts', post.id), {
+          commentsCount: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+        await fastCommit('Novo comentário', `posts/${post.id}/comments/${commentId}`, batch.commit());
+      }
+
+      const optimisticComment: PostComment = {
+        id: commentId,
+        ...commentPayload,
+        createdAt: { seconds: Math.floor(Date.now() / 1000) },
+      };
+      setCommentsByPost((prev) => ({
+        ...prev,
+        [post.id]: [...(prev[post.id] || []), optimisticComment],
+      }));
+      applyOptimisticCollectionCache<SocialPost>('posts', (prev) =>
+        prev.map((p) => (p.id === post.id ? { ...p, commentsCount: nextCount } : p))
+      );
       setCommentInputs((prev) => ({ ...prev, [post.id]: '' }));
       setActiveCommentPostId(null);
     } catch (error) {
@@ -1291,9 +1384,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
     setProcessingPendingId(pp.id);
     setPostError(null);
     try {
-      const now = serverTimestamp();
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'posts', pp.id), {
+      const postPayload = {
         familyId: FAMILY_ID,
         authorUid: pp.authorUid,
         authorName: pp.authorName,
@@ -1317,15 +1408,55 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         approvedForHome: false,
         approvedForOfficialDoc: false,
         approvedBy: currentUser.uid,
-        moderationStatus: 'approved',
-        createdAt: now,
-        updatedAt: now,
-      });
-      batch.delete(doc(db, 'pendingPosts', pp.id));
-      await fastCommit(
-        'Aprovação de publicação pendente',
-        `posts/${pp.id}`,
-        batch.commit()
+        moderationStatus: 'approved' as const,
+      };
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Aprovar publicação de ${pp.authorName}`,
+          collectionName: 'posts',
+          docId: pp.id,
+          opType: 'set',
+          payload: postPayload,
+          timestampFields: ['createdAt', 'updatedAt'],
+        });
+        enqueueOfflineReplay(
+          {
+            label: 'Limpar fila de moderação',
+            collectionName: 'pendingPosts',
+            docId: pp.id,
+            opType: 'delete',
+          },
+          { silentToast: true }
+        );
+      } else {
+        const now = serverTimestamp();
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'posts', pp.id), {
+          ...postPayload,
+          createdAt: now,
+          updatedAt: now,
+        });
+        batch.delete(doc(db, 'pendingPosts', pp.id));
+        await fastCommit(
+          'Aprovação de publicação pendente',
+          `posts/${pp.id}`,
+          batch.commit()
+        );
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
+      applyOptimisticCollectionCache<SocialPost>('posts', (prev) => [
+        {
+          id: pp.id,
+          ...postPayload,
+          createdAt: { seconds: nowSec },
+          updatedAt: { seconds: nowSec },
+        },
+        ...prev.filter((p) => p.id !== pp.id),
+      ]);
+      applyOptimisticCollectionCache<PendingPost>('pendingPosts', (prev) =>
+        prev.filter((item) => item.id !== pp.id)
       );
       void recordAuditLog(
         { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
@@ -1333,7 +1464,11 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         `Publicação pendente de ${pp.authorName} aprovada no mural.`,
         pp.id
       );
-      setPostFeedback(`Publicação de ${pp.authorName} aprovada e publicada no mural.`);
+      setPostFeedback(
+        !isOnline
+          ? `Publicação de ${pp.authorName} aprovada offline e pronta para sincronizar.`
+          : `Publicação de ${pp.authorName} aprovada e publicada no mural.`
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `posts/${pp.id}`);
     } finally {
@@ -1345,10 +1480,24 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
     if (!canModerate && pp.authorUid !== currentUser.uid) return;
     setProcessingPendingId(pp.id);
     try {
-      await fastCommit(
-        'Remoção de publicação pendente',
-        `pendingPosts/${pp.id}`,
-        deleteDoc(doc(db, 'pendingPosts', pp.id))
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: 'Remoção de publicação pendente',
+          collectionName: 'pendingPosts',
+          docId: pp.id,
+          opType: 'delete',
+        });
+      } else {
+        await fastCommit(
+          'Remoção de publicação pendente',
+          `pendingPosts/${pp.id}`,
+          deleteDoc(doc(db, 'pendingPosts', pp.id))
+        );
+      }
+      applyOptimisticCollectionCache<PendingPost>('pendingPosts', (prev) =>
+        prev.filter((item) => item.id !== pp.id)
       );
       void recordAuditLog(
         { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
@@ -1379,7 +1528,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
 
       const convRef = doc(db, 'conversations', activeConvId);
       let convExists = activeConvExistsInCache;
-      if (!convExists && navigator.onLine) {
+      if (!convExists && navigator.onLine && auth.currentUser) {
         try {
           const convSnap = await getDoc(convRef);
           convExists = convSnap.exists();
@@ -1388,47 +1537,133 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         }
       }
 
-      const now = serverTimestamp();
       const summaryText = sanitizeField(
         chatText.trim() || 'Imagem partilhada',
         400
       );
-
-      const batch = writeBatch(db);
-      if (!convExists) {
-        batch.set(convRef, {
-          familyId: FAMILY_ID,
-          participants: [currentUser.uid, selectedPeer.uid].sort(),
-          lastMessage: summaryText,
-          lastSenderUid: currentUser.uid,
-          createdAt: now,
-          updatedAt: now,
-        });
-      } else {
-        batch.update(convRef, {
-          lastMessage: summaryText,
-          lastSenderUid: currentUser.uid,
-          updatedAt: now,
-        });
-      }
-
+      const participants = [currentUser.uid, selectedPeer.uid].sort();
       const msgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      batch.set(doc(db, 'conversations', activeConvId, 'messages', msgId), {
+      const msgPayload = {
         familyId: FAMILY_ID,
         convId: activeConvId,
         senderUid: currentUser.uid,
         senderName: safeCurrentAuthorName,
         text: sanitizeField(chatText.trim() || 'Fotografia enviada', 1500),
         ...(imageUrl ? { imageUrl } : {}),
-        createdAt: now,
-      });
+      };
 
-      await fastCommit(
-        `Mensagem para ${selectedPeer.displayName}`,
-        `conversations/${activeConvId}/messages/${msgId}`,
-        batch.commit(),
-        { silentToast: navigator.onLine }
-      );
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        if (!convExists) {
+          enqueueOfflineReplay(
+            {
+              label: `Conversa com ${selectedPeer.displayName}`,
+              collectionName: 'conversations',
+              docId: activeConvId,
+              opType: 'set',
+              payload: {
+                familyId: FAMILY_ID,
+                participants,
+                lastMessage: summaryText,
+                lastSenderUid: currentUser.uid,
+              },
+              merge: true,
+              timestampFields: ['createdAt', 'updatedAt'],
+            },
+            { silentToast: true }
+          );
+        } else {
+          enqueueOfflineReplay(
+            {
+              label: `Atualizar conversa com ${selectedPeer.displayName}`,
+              collectionName: 'conversations',
+              docId: activeConvId,
+              opType: 'update',
+              payload: {
+                lastMessage: summaryText,
+                lastSenderUid: currentUser.uid,
+              },
+              timestampFields: ['updatedAt'],
+            },
+            { silentToast: true }
+          );
+        }
+        enqueueOfflineReplay({
+          label: `Mensagem para ${selectedPeer.displayName}`,
+          collectionName: `conversations/${activeConvId}/messages`,
+          docId: msgId,
+          opType: 'set',
+          payload: msgPayload,
+          timestampFields: ['createdAt'],
+        });
+      } else {
+        const now = serverTimestamp();
+        const batch = writeBatch(db);
+        if (!convExists) {
+          batch.set(convRef, {
+            familyId: FAMILY_ID,
+            participants,
+            lastMessage: summaryText,
+            lastSenderUid: currentUser.uid,
+            createdAt: now,
+            updatedAt: now,
+          });
+        } else {
+          batch.update(convRef, {
+            lastMessage: summaryText,
+            lastSenderUid: currentUser.uid,
+            updatedAt: now,
+          });
+        }
+        batch.set(doc(db, 'conversations', activeConvId, 'messages', msgId), {
+          ...msgPayload,
+          createdAt: now,
+        });
+        await fastCommit(
+          `Mensagem para ${selectedPeer.displayName}`,
+          `conversations/${activeConvId}/messages/${msgId}`,
+          batch.commit(),
+          { silentToast: navigator.onLine }
+        );
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      setMessages((prev) => [
+        ...prev.filter((m) => m.id !== msgId),
+        {
+          id: msgId,
+          ...msgPayload,
+          createdAt: { seconds: nowSec },
+        },
+      ]);
+      setConversations((prev) => {
+        const exists = prev.some((c) => c.id === activeConvId);
+        if (exists) {
+          return prev.map((c) =>
+            c.id === activeConvId
+              ? {
+                  ...c,
+                  lastMessage: summaryText,
+                  lastSenderUid: currentUser.uid,
+                  updatedAt: { seconds: nowSec },
+                }
+              : c
+          );
+        }
+        return [
+          {
+            id: activeConvId,
+            familyId: FAMILY_ID,
+            participants,
+            lastMessage: summaryText,
+            lastSenderUid: currentUser.uid,
+            createdAt: { seconds: nowSec },
+            updatedAt: { seconds: nowSec },
+          },
+          ...prev,
+        ];
+      });
 
       setChatText('');
       setChatFile(null);

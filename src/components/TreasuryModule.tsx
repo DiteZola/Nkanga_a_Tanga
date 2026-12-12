@@ -896,16 +896,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
     setSaving(true);
     try {
-      const now = serverTimestamp();
       const loanId = makeSafeId('loan');
       const linkedEvent = lEventId ? events.find((ev) => ev.id === lEventId) : undefined;
       const selectedMember = lMemberId ? members.find((m) => m.id === lMemberId) : undefined;
       const effectiveDebtorUid = lDebtorUid || selectedMember?.linkedUid || '';
 
-      const batch = writeBatch(db);
-      const loanRef = doc(db, 'loans', loanId);
-
-      batch.set(loanRef, {
+      const loanPayload = {
         familyId: FAMILY_ID,
         loanType: lType,
         partyName: cleanParty,
@@ -927,23 +923,20 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         ...(cleanFundOrigin ? { fundOrigin: cleanFundOrigin } : {}),
         purpose: cleanPurpose,
         ...(cleanNotes ? { notes: cleanNotes } : {}),
-        status: 'active',
+        status: 'active' as const,
         recordedBy: currentUid,
-        createdAt: now,
-        updatedAt: now,
-      });
+      };
 
-      if (lPostToTreasury) {
-        if (lType === 'emprestimo_concedido') {
-          const expId = makeSafeId('exp');
-          batch.set(doc(db, 'expenses', expId), {
+      const expId = lPostToTreasury && lType === 'emprestimo_concedido' ? makeSafeId('exp') : null;
+      const expensePayload = expId
+        ? {
             familyId: FAMILY_ID,
             title: sanitizeField(`Empréstimo: ${cleanParty}`, 140),
-            category: 'Concessao Emprestimo',
+            category: 'Concessao Emprestimo' as const,
             amountAOA: principal,
             date: lDate,
             beneficiary: cleanParty,
-            status: 'paid',
+            status: 'paid' as const,
             ...(cleanNotes ? { notes: cleanNotes } : {}),
             ...(linkedEvent
               ? {
@@ -953,29 +946,29 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               : {}),
             loanId,
             recordedBy: currentUid,
-            createdAt: now,
-            updatedAt: now,
-          });
-        } else {
-          const cntId = makeSafeId('cnt');
-          batch.set(doc(db, 'contributions', cntId), {
+          }
+        : null;
+
+      const cntId = lPostToTreasury && lType !== 'emprestimo_concedido' ? makeSafeId('cnt') : null;
+      const contribPayload = cntId
+        ? {
             familyId: FAMILY_ID,
             ...(selectedMember ? { memberId: selectedMember.id } : {}),
             memberName: cleanParty,
-            originRegion: selectedMember
+            originRegion: (selectedMember
               ? selectedMember.residesInAngola
                 ? 'Angola'
                 : 'Diaspora'
-              : 'Angola',
+              : 'Angola') as 'Angola' | 'Diaspora',
             country: selectedMember?.country || 'Angola',
-            category: 'Emprestimo Recebido',
+            category: 'Emprestimo Recebido' as const,
             amount: principal,
-            currency: 'AOA',
+            currency: 'AOA' as const,
             amountAOA: principal,
             date: lDate,
             reference: sanitizeField(`DIV-${loanId.slice(-6).toUpperCase()}`, 80),
             ...(cleanFundOrigin ? { fundOrigin: cleanFundOrigin } : {}),
-            status: 'confirmed',
+            status: 'confirmed' as const,
             ...(cleanNotes ? { notes: cleanNotes } : {}),
             ...(linkedEvent
               ? {
@@ -985,13 +978,108 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               : {}),
             loanId,
             recordedBy: currentUid,
+          }
+        : null;
+
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Empréstimo (${cleanParty})`,
+          collectionName: 'loans',
+          docId: loanId,
+          opType: 'set',
+          payload: loanPayload,
+          timestampFields: ['createdAt', 'updatedAt'],
+        });
+        if (expId && expensePayload) {
+          enqueueOfflineReplay(
+            {
+              label: `Despesa empréstimo (${cleanParty})`,
+              collectionName: 'expenses',
+              docId: expId,
+              opType: 'set',
+              payload: expensePayload,
+              timestampFields: ['createdAt', 'updatedAt'],
+            },
+            { silentToast: true }
+          );
+        }
+        if (cntId && contribPayload) {
+          enqueueOfflineReplay(
+            {
+              label: `Entrada dívida (${cleanParty})`,
+              collectionName: 'contributions',
+              docId: cntId,
+              opType: 'set',
+              payload: contribPayload,
+              timestampFields: ['createdAt', 'updatedAt'],
+            },
+            { silentToast: true }
+          );
+        }
+      } else {
+        const now = serverTimestamp();
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'loans', loanId), {
+          ...loanPayload,
+          createdAt: now,
+          updatedAt: now,
+        });
+        if (expId && expensePayload) {
+          batch.set(doc(db, 'expenses', expId), {
+            ...expensePayload,
             createdAt: now,
             updatedAt: now,
           });
         }
+        if (cntId && contribPayload) {
+          batch.set(doc(db, 'contributions', cntId), {
+            ...contribPayload,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+        await fastCommit(
+          `Empréstimo (${cleanParty})`,
+          `loans/${loanId}`,
+          batch.commit()
+        );
       }
 
-      await batch.commit();
+      const nowSec = Math.floor(Date.now() / 1000);
+      applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) => [
+        {
+          id: loanId,
+          ...loanPayload,
+          createdAt: { seconds: nowSec },
+          updatedAt: { seconds: nowSec },
+        },
+        ...prev.filter((l) => l.id !== loanId),
+      ]);
+      if (expId && expensePayload) {
+        applyOptimisticCollectionCache<Expense>('expenses', (prev) => [
+          {
+            id: expId,
+            ...expensePayload,
+            createdAt: { seconds: nowSec },
+            updatedAt: { seconds: nowSec },
+          },
+          ...prev.filter((ex) => ex.id !== expId),
+        ]);
+      }
+      if (cntId && contribPayload) {
+        applyOptimisticCollectionCache<Contribution>('contributions', (prev) => [
+          {
+            id: cntId,
+            ...contribPayload,
+            createdAt: { seconds: nowSec },
+            updatedAt: { seconds: nowSec },
+          },
+          ...prev.filter((c) => c.id !== cntId),
+        ]);
+      }
+
       setShowLoanForm(false);
       setLMemberId('');
       setLDebtorUid('');
@@ -1005,7 +1093,9 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       setLPurpose('');
       setLNotes('');
       setActionSuccess(
-        lType === 'emprestimo_concedido'
+        !isOnline
+          ? 'Registo guardado offline no dispositivo. Será sincronizado automaticamente quando ficar online.'
+          : lType === 'emprestimo_concedido'
           ? 'Empréstimo concedido registado com sucesso.'
           : 'Dívida contraída registada com sucesso.'
       );
@@ -1109,7 +1199,6 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
     setSaving(true);
     try {
-      const now = serverTimestamp();
       const stlId = makeSafeId('stl');
 
       const unpaidInterest = Math.max(
@@ -1132,10 +1221,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       const rawRecorder = sanitizeField(currentUserName || 'Tesouraria', 120);
       const recorderName = rawRecorder.length >= 2 ? rawRecorder : 'Tesouraria';
 
-      const batch = writeBatch(db);
-
-      // 1. Settlement subcollection record
-      batch.set(doc(db, 'loans', settlingLoan.id, 'settlements', stlId), {
+      const settlementPayload = {
         familyId: FAMILY_ID,
         loanId: settlingLoan.id,
         amountAOA: numericAmount,
@@ -1148,40 +1234,37 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         ...(cleanNotes ? { notes: cleanNotes } : {}),
         recordedBy: currentUid,
         recordedByName: recorderName,
-        createdAt: now,
-      });
-
-      // 2. Parent loan update (only fields permitted for non-admin treasurers)
-      batch.update(doc(db, 'loans', settlingLoan.id), {
+      };
+      const loanUpdatePayload = {
         paidAmountAOA: nextPaid,
         remainingAmountAOA: nextRemaining,
         status: nextStatus,
         ...(nextStatus === 'settled' ? { settledDate: sDate } : {}),
-        updatedAt: now,
-      });
+      };
 
-      // 3. Optional synchronized treasury entry
-      if (sPostToTreasury) {
-        const linkedMember = settlingLoan.memberId
-          ? members.find((m) => m.id === settlingLoan.memberId)
-          : undefined;
-        const cleanParty = sanitizeField(settlingLoan.partyName, 140);
+      const linkedMember = settlingLoan.memberId
+        ? members.find((m) => m.id === settlingLoan.memberId)
+        : undefined;
+      const cleanParty = sanitizeField(settlingLoan.partyName, 140);
 
-        if (settlingLoan.loanType === 'emprestimo_concedido') {
-          const cntId = makeSafeId('cnt');
-          batch.set(doc(db, 'contributions', cntId), {
+      const cntId =
+        sPostToTreasury && settlingLoan.loanType === 'emprestimo_concedido'
+          ? makeSafeId('cnt')
+          : null;
+      const contribPayload = cntId
+        ? {
             familyId: FAMILY_ID,
             ...(linkedMember ? { memberId: linkedMember.id } : {}),
             memberName: cleanParty,
-            originRegion: linkedMember
+            originRegion: (linkedMember
               ? linkedMember.residesInAngola
                 ? 'Angola'
                 : 'Diaspora'
-              : 'Angola',
+              : 'Angola') as 'Angola' | 'Diaspora',
             country: linkedMember?.country || 'Angola',
-            category: 'Liquidacao Emprestimo',
+            category: 'Liquidacao Emprestimo' as const,
             amount: numericAmount,
-            currency: 'AOA',
+            currency: 'AOA' as const,
             amountAOA: numericAmount,
             date: sDate,
             reference: sanitizeField(
@@ -1189,7 +1272,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               80
             ),
             fundOrigin: cleanFundOrigin,
-            status: 'confirmed',
+            status: 'confirmed' as const,
             ...(cleanNotes ? { notes: cleanNotes } : {}),
             ...(settlingLoan.eventId
               ? {
@@ -1199,19 +1282,22 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               : {}),
             loanId: settlingLoan.id,
             recordedBy: currentUid,
-            createdAt: now,
-            updatedAt: now,
-          });
-        } else {
-          const expId = makeSafeId('exp');
-          batch.set(doc(db, 'expenses', expId), {
+          }
+        : null;
+
+      const expId =
+        sPostToTreasury && settlingLoan.loanType !== 'emprestimo_concedido'
+          ? makeSafeId('exp')
+          : null;
+      const expensePayload = expId
+        ? {
             familyId: FAMILY_ID,
             title: sanitizeField(`Liquidação Dívida: ${cleanParty}`, 140),
-            category: 'Liquidacao Divida',
+            category: 'Liquidacao Divida' as const,
             amountAOA: numericAmount,
             date: sDate,
             beneficiary: cleanParty,
-            status: 'paid',
+            status: 'paid' as const,
             ...(cleanNotes ? { notes: cleanNotes } : {}),
             ...(settlingLoan.eventId
               ? {
@@ -1221,13 +1307,131 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               : {}),
             loanId: settlingLoan.id,
             recordedBy: currentUid,
+          }
+        : null;
+
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Liquidação (${settlingLoan.partyName})`,
+          collectionName: `loans/${settlingLoan.id}/settlements`,
+          docId: stlId,
+          opType: 'set',
+          payload: settlementPayload,
+          timestampFields: ['createdAt'],
+        });
+        enqueueOfflineReplay(
+          {
+            label: `Atualizar empréstimo (${settlingLoan.partyName})`,
+            collectionName: 'loans',
+            docId: settlingLoan.id,
+            opType: 'update',
+            payload: loanUpdatePayload,
+            timestampFields: ['updatedAt'],
+          },
+          { silentToast: true }
+        );
+        if (cntId && contribPayload) {
+          enqueueOfflineReplay(
+            {
+              label: `Entrada liquidação (${cleanParty})`,
+              collectionName: 'contributions',
+              docId: cntId,
+              opType: 'set',
+              payload: contribPayload,
+              timestampFields: ['createdAt', 'updatedAt'],
+            },
+            { silentToast: true }
+          );
+        }
+        if (expId && expensePayload) {
+          enqueueOfflineReplay(
+            {
+              label: `Saída liquidação (${cleanParty})`,
+              collectionName: 'expenses',
+              docId: expId,
+              opType: 'set',
+              payload: expensePayload,
+              timestampFields: ['createdAt', 'updatedAt'],
+            },
+            { silentToast: true }
+          );
+        }
+      } else {
+        const now = serverTimestamp();
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'loans', settlingLoan.id, 'settlements', stlId), {
+          ...settlementPayload,
+          createdAt: now,
+        });
+        batch.update(doc(db, 'loans', settlingLoan.id), {
+          ...loanUpdatePayload,
+          updatedAt: now,
+        });
+        if (cntId && contribPayload) {
+          batch.set(doc(db, 'contributions', cntId), {
+            ...contribPayload,
             createdAt: now,
             updatedAt: now,
           });
         }
+        if (expId && expensePayload) {
+          batch.set(doc(db, 'expenses', expId), {
+            ...expensePayload,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+        await fastCommit(
+          `Liquidação (${settlingLoan.partyName})`,
+          `loans/${settlingLoan.id}/settlements/${stlId}`,
+          batch.commit()
+        );
       }
 
-      await batch.commit();
+      const nowSec = Math.floor(Date.now() / 1000);
+      applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
+        prev.map((l) =>
+          l.id === settlingLoan.id
+            ? { ...l, ...loanUpdatePayload, updatedAt: { seconds: nowSec } }
+            : l
+        )
+      );
+      if (cntId && contribPayload) {
+        applyOptimisticCollectionCache<Contribution>('contributions', (prev) => [
+          {
+            id: cntId,
+            ...contribPayload,
+            createdAt: { seconds: nowSec },
+            updatedAt: { seconds: nowSec },
+          },
+          ...prev.filter((c) => c.id !== cntId),
+        ]);
+      }
+      if (expId && expensePayload) {
+        applyOptimisticCollectionCache<Expense>('expenses', (prev) => [
+          {
+            id: expId,
+            ...expensePayload,
+            createdAt: { seconds: nowSec },
+            updatedAt: { seconds: nowSec },
+          },
+          ...prev.filter((ex) => ex.id !== expId),
+        ]);
+      }
+      setSettlementsByLoan((prev) => ({
+        ...prev,
+        [settlingLoan.id]: [
+          {
+            id: stlId,
+            ...settlementPayload,
+            createdAt: { seconds: nowSec },
+          },
+          ...(prev[settlingLoan.id] || []),
+        ],
+      }));
+
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'LIQUIDACAO_EMPRESTIMO',
@@ -1237,11 +1441,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       const closedLoanId = settlingLoan.id;
       setSettlingLoan(null);
       setActionSuccess(
-        nextStatus === 'settled'
+        !isOnline
+          ? 'Liquidação guardada offline no dispositivo. Será sincronizada automaticamente quando ficar online.'
+          : nextStatus === 'settled'
           ? 'Liquidação total concluída e registada.'
           : 'Liquidação parcial registada com sucesso.'
       );
-      if (expandedLoanId === closedLoanId || settlementsByLoan[closedLoanId]) {
+      if (isOnline && (expandedLoanId === closedLoanId || settlementsByLoan[closedLoanId])) {
         void fetchSettlementsForLoan(closedLoanId);
       }
     } catch (error) {

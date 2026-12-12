@@ -4,7 +4,6 @@ import {
   browserSessionPersistence,
   createUserWithEmailAndPassword,
   getRedirectResult,
-  sendEmailVerification,
   sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
@@ -118,10 +117,6 @@ interface AuthScreenProps {
   logoImageUrl?: string;
   onBackToHome?: () => void;
   onOfflineLoginSuccess?: (account: UserAccount) => void;
-  pendingVerificationEmail?: string | null;
-  onResendVerification?: () => Promise<void>;
-  onCheckVerified?: () => Promise<boolean>;
-  onSignOutPending?: () => Promise<void>;
 }
 
 const ORIGIN_OPTIONS: { value: OriginLinkInput; title: string; hint: string }[] = [
@@ -189,10 +184,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   initialMode = 'login',
   logoImageUrl,
   onBackToHome,
-  pendingVerificationEmail,
-  onResendVerification,
-  onCheckVerified,
-  onSignOutPending,
   onOfflineLoginSuccess,
 }) => {
   const [mode, setMode] = useState<'login' | 'register'>(initialMode);
@@ -256,11 +247,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [showGoogleRedirectFallback, setShowGoogleRedirectFallback] = useState(false);
   const [unauthorizedHost, setUnauthorizedHost] = useState<string | null>(null);
   const [copiedHost, setCopiedHost] = useState(false);
-  const [verifyingPending, setVerifyingPending] = useState(false);
-  const [pendingFeedback, setPendingFeedback] = useState<{
-    type: 'error' | 'info';
-    text: string;
-  } | null>(null);
 
   const mapAuthErrorMessage = (err: unknown, context: 'google' | 'email_login' | 'email_register') => {
     const code = (err as { code?: string })?.code || '';
@@ -652,6 +638,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setErrorMsg(
+        'Para criar uma nova conta pela primeira vez é necessária ligação à internet para gravar no Firebase. Depois de criada, poderá usar o aplicativo offline.'
+      );
+      return;
+    }
+
     setLoading(true);
     try {
       const available = await isUsernameAvailable(cleanUser);
@@ -669,13 +662,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       );
       persistPendingProfileDraft(email.trim());
       const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-      await saveOfflineAuthCredential(email.trim(), password, cleanUser, cred.user.uid);
       await updateProfile(cred.user, {
         displayName: fullName.trim(),
       });
-      await sendEmailVerification(cred.user);
+      await saveOfflineAuthCredential(email.trim(), password, cleanUser, cred.user.uid);
       setInfoMsg(
-        'Conta criada! Enviámos um link de verificação para o seu e-mail antes da aprovação pela administração.'
+        'Cadastro guardado diretamente no Firebase Firestore! A carregar a sua conta...'
       );
     } catch (err: unknown) {
       setErrorMsg(mapAuthErrorMessage(err, 'email_register'));
@@ -766,100 +758,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
         {/* Right Authentication / Rich Registration Form */}
         <div className="lg:col-span-8 p-6 sm:p-8 md:p-10 flex flex-col justify-center bg-white">
-          {pendingVerificationEmail ? (
-            <div className="max-w-md mx-auto w-full space-y-5">
-              <div className="flex items-center gap-3 text-[#155EEF]">
-                <Mail className="w-6 h-6 shrink-0" />
-                <h2 className="text-xl font-bold text-[#0A2E6E]">
-                  Verifique o seu E-mail
-                </h2>
-              </div>
-              <p className="text-sm text-slate-600 leading-relaxed">
-                Enviámos um link de confirmação para <strong>{pendingVerificationEmail}</strong>.
-                Confirme o seu e-mail para concluir o envio do seu perfil para aprovação.
-              </p>
-
-              {pendingFeedback && (
-                <div
-                  className={`p-3 rounded-lg border text-xs font-medium ${
-                    pendingFeedback.type === 'error'
-                      ? 'bg-red-50 border-red-200 text-red-800'
-                      : 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                  }`}
-                >
-                  {pendingFeedback.text}
-                </div>
-              )}
-
-              <div className="flex flex-wrap gap-3">
-                <button
-                  type="button"
-                  disabled={verifyingPending}
-                  onClick={async () => {
-                    if (!onResendVerification) return;
-                    setVerifyingPending(true);
-                    setPendingFeedback(null);
-                    try {
-                      await onResendVerification();
-                      setPendingFeedback({
-                        type: 'info',
-                        text: 'Novo e-mail de confirmação enviado. Verifique a sua caixa de entrada e a pasta Spam.',
-                      });
-                    } catch (err) {
-                      setPendingFeedback({
-                        type: 'error',
-                        text: mapAuthErrorMessage(err, 'email_login'),
-                      });
-                    } finally {
-                      setVerifyingPending(false);
-                    }
-                  }}
-                  className="px-4 py-2.5 rounded-lg bg-[#155EEF] text-white text-sm font-semibold hover:bg-[#0A2E6E] disabled:opacity-60 transition-colors whitespace-nowrap"
-                >
-                  Reenviar E-mail
-                </button>
-                <button
-                  type="button"
-                  disabled={verifyingPending}
-                  onClick={async () => {
-                    if (!onCheckVerified) {
-                      window.location.reload();
-                      return;
-                    }
-                    setVerifyingPending(true);
-                    setPendingFeedback(null);
-                    try {
-                      const ok = await onCheckVerified();
-                      if (!ok) {
-                        setPendingFeedback({
-                          type: 'error',
-                          text: 'O e-mail ainda não aparece confirmado. Abra a ligação no seu e-mail e clique novamente.',
-                        });
-                      }
-                    } catch {
-                      setPendingFeedback({
-                        type: 'error',
-                        text: 'Não foi possível validar agora. Verifique a ligação à internet e tente novamente.',
-                      });
-                    } finally {
-                      setVerifyingPending(false);
-                    }
-                  }}
-                  className="px-4 py-2.5 rounded-lg border border-slate-300 text-slate-700 text-sm font-medium hover:bg-slate-50 disabled:opacity-60 transition-colors whitespace-nowrap"
-                >
-                  {verifyingPending ? 'A verificar...' : 'Já confirmei'}
-                </button>
-                <button
-                  type="button"
-                  onClick={onSignOutPending}
-                  className="px-4 py-2.5 rounded-lg text-sm font-medium text-slate-500 hover:text-slate-800 whitespace-nowrap"
-                >
-                  Trocar conta
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="max-w-2xl mx-auto w-full">
+          <div className="max-w-2xl mx-auto w-full">
               <div className="flex items-center p-1 bg-[#F2F6FC] rounded-lg mb-6 border border-[#DCE6F5]">
                 <button
                   type="button"
@@ -1553,7 +1452,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 </button>
               )}
             </div>
-          )}
         </div>
       </div>
     </div>

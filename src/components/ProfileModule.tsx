@@ -983,16 +983,6 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
     const effectiveActorUid = auth.currentUser?.uid || currentUser.uid;
     setSavingRelative(true);
     try {
-      if (isLiveOnline && auth.currentUser) {
-        try {
-          const tokenRes = await auth.currentUser.getIdTokenResult();
-          if (!tokenRes.claims.email_verified) {
-            await auth.currentUser.getIdToken(true);
-          }
-        } catch {
-          // Proceed normally if offline
-        }
-      }
 
       // 1. Ensure current user has a linked FamilyMember document
       let myMemberId = linkedMember?.id || currentUser.linkedMemberId || null;
@@ -1714,19 +1704,55 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
 
     setSendingAdminHelp(true);
     try {
-      await addDoc(collection(db, 'passwordSupportRequests'), {
+      const reqId = `pwreq_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const safeName = sanitizeField(currentUser.displayName, 120);
+      const basePayload = {
         familyId: FAMILY_ID,
         requesterUid: currentUser.uid,
-        requesterName: currentUser.displayName,
+        requesterName: safeName.length >= 2 ? safeName : 'Membro Familiar',
         requesterEmail: currentUser.email,
         ...(currentUser.username ? { username: currentUser.username } : {}),
         reason: cleanReason,
-        status: 'pending',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+        status: 'pending' as const,
+      };
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: 'Pedido de apoio de palavra-passe',
+          collectionName: 'passwordSupportRequests',
+          docId: reqId,
+          opType: 'set',
+          payload: basePayload,
+          timestampFields: ['createdAt', 'updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          'Pedido de apoio de palavra-passe',
+          `passwordSupportRequests/${reqId}`,
+          setDoc(doc(db, 'passwordSupportRequests', reqId), {
+            ...basePayload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
+      applyOptimisticCollectionCache<PasswordSupportRequest>('passwordSupportRequests', (prev) => [
+        {
+          id: reqId,
+          ...basePayload,
+          createdAt: { seconds: nowSec },
+          updatedAt: { seconds: nowSec },
+        },
+        ...prev.filter((r) => r.id !== reqId),
+      ]);
       setAdminHelpReason('');
-      setSecSuccess('Pedido enviado ao Administrador Geral!');
+      setSecSuccess(
+        !isOnline
+          ? 'Pedido guardado offline no dispositivo. Será enviado ao Administrador assim que ficar online.'
+          : 'Pedido enviado ao Administrador Geral!'
+      );
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'passwordSupportRequests');
     } finally {
@@ -2995,7 +3021,37 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
                       {(k.createdByUid === currentUser.uid || isPrivilegedManager) && (
                         <button
                           type="button"
-                          onClick={() => void deleteDoc(doc(db, 'kinshipAssertions', k.id))}
+                          onClick={async () => {
+                            try {
+                              const isOnline =
+                                (typeof navigator === 'undefined' || navigator.onLine) &&
+                                Boolean(auth.currentUser);
+                              if (!isOnline) {
+                                enqueueOfflineReplay({
+                                  label: 'Remover ligação de parentesco',
+                                  collectionName: 'kinshipAssertions',
+                                  docId: k.id,
+                                  opType: 'delete',
+                                });
+                              } else {
+                                await fastCommit(
+                                  'Remover ligação de parentesco',
+                                  `kinshipAssertions/${k.id}`,
+                                  deleteDoc(doc(db, 'kinshipAssertions', k.id))
+                                );
+                              }
+                              applyOptimisticCollectionCache<KinshipAssertion>(
+                                'kinshipAssertions',
+                                (prev) => prev.filter((item) => item.id !== k.id)
+                              );
+                            } catch (err) {
+                              handleFirestoreError(
+                                err,
+                                OperationType.DELETE,
+                                `kinshipAssertions/${k.id}`
+                              );
+                            }
+                          }}
                           aria-label="Remover ligação"
                           className="text-slate-400 hover:text-red-600 shrink-0"
                         >

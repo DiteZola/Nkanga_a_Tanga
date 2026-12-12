@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  addDoc,
   collection,
   doc,
   getDocs,
@@ -880,10 +879,30 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
         0,
         MAX_POST_IMAGES
       );
-      await updateDoc(doc(db, 'events', ev.id), {
-        imageUrls: nextUrls,
-        updatedAt: serverTimestamp(),
-      });
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Fotos no evento (${ev.title})`,
+          collectionName: 'events',
+          docId: ev.id,
+          opType: 'update',
+          payload: { imageUrls: nextUrls },
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          `Fotos no evento (${ev.title})`,
+          `events/${ev.id}`,
+          updateDoc(doc(db, 'events', ev.id), {
+            imageUrls: nextUrls,
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+      applyOptimisticCollectionCache<FamilyEvent>('events', (prev) =>
+        prev.map((item) => (item.id === ev.id ? { ...item, imageUrls: nextUrls } : item))
+      );
     } catch (error) {
       if (error instanceof Error && !error.message.includes('Firestore')) {
         setEventActionError(error.message);
@@ -899,12 +918,35 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
     const existingUrls = ev.imageUrls || [];
     const nextUrls = existingUrls.filter((_, i) => i !== idx);
     const nextCaptions = (ev.photoCaptions || []).filter((_, i) => i !== idx);
+    const patchPayload = {
+      imageUrls: nextUrls,
+      ...(ev.photoCaptions ? { photoCaptions: nextCaptions } : {}),
+    };
     try {
-      await updateDoc(doc(db, 'events', ev.id), {
-        imageUrls: nextUrls,
-        ...(ev.photoCaptions ? { photoCaptions: nextCaptions } : {}),
-        updatedAt: serverTimestamp(),
-      });
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Remover foto do evento (${ev.title})`,
+          collectionName: 'events',
+          docId: ev.id,
+          opType: 'update',
+          payload: patchPayload,
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          `Remover foto do evento (${ev.title})`,
+          `events/${ev.id}`,
+          updateDoc(doc(db, 'events', ev.id), {
+            ...patchPayload,
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+      applyOptimisticCollectionCache<FamilyEvent>('events', (prev) =>
+        prev.map((item) => (item.id === ev.id ? { ...item, ...patchPayload } : item))
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `events/${ev.id}`);
     }
@@ -918,24 +960,67 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
     setSavingEventComment(true);
     try {
       const commentId = `ecmt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'events', commentsEvent.id, 'comments', commentId), {
+      const safeAuthor = sanitizeField(authorName || 'Familiar', 120) || 'Familiar';
+      const commentPayload = {
         familyId: FAMILY_ID,
         eventId: commentsEvent.id,
         authorUid: currentUid,
-        authorName: authorName || 'Familiar',
+        authorName: safeAuthor,
         authorRole: userRole,
         text: cleanText,
-        createdAt: serverTimestamp(),
-      });
-      batch.update(doc(db, 'events', commentsEvent.id), {
-        commentsCount: increment(1),
-        updatedAt: serverTimestamp(),
-      });
-      await fastCommit(
-        'Comentário no evento',
-        `events/${commentsEvent.id}/comments/${commentId}`,
-        batch.commit()
+      };
+      const nextCount = (commentsEvent.commentsCount || 0) + 1;
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: 'Comentário no evento',
+          collectionName: `events/${commentsEvent.id}/comments`,
+          docId: commentId,
+          opType: 'set',
+          payload: commentPayload,
+          timestampFields: ['createdAt'],
+        });
+        enqueueOfflineReplay(
+          {
+            label: 'Atualizar contador de comentários',
+            collectionName: 'events',
+            docId: commentsEvent.id,
+            opType: 'update',
+            payload: { commentsCount: nextCount },
+            timestampFields: ['updatedAt'],
+          },
+          { silentToast: true }
+        );
+      } else {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'events', commentsEvent.id, 'comments', commentId), {
+          ...commentPayload,
+          createdAt: serverTimestamp(),
+        });
+        batch.update(doc(db, 'events', commentsEvent.id), {
+          commentsCount: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+        await fastCommit(
+          'Comentário no evento',
+          `events/${commentsEvent.id}/comments/${commentId}`,
+          batch.commit()
+        );
+      }
+      const optimisticComment: EventComment = {
+        id: commentId,
+        ...commentPayload,
+        createdAt: { seconds: Math.floor(Date.now() / 1000) },
+      };
+      setPreviewCommentsByEvent((prev) => ({
+        ...prev,
+        [commentsEvent.id]: [...(prev[commentsEvent.id] || []), optimisticComment],
+      }));
+      applyOptimisticCollectionCache<FamilyEvent>('events', (prev) =>
+        prev.map((item) =>
+          item.id === commentsEvent.id ? { ...item, commentsCount: nextCount } : item
+        )
       );
       setEventCommentInput('');
     } catch (error) {
@@ -951,17 +1036,50 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
 
   const handleDeleteEventComment = async (evId: string, commentId: string) => {
     try {
-      const batch = writeBatch(db);
-      batch.delete(doc(db, 'events', evId, 'comments', commentId));
-      batch.update(doc(db, 'events', evId), {
-        commentsCount: increment(-1),
-        updatedAt: serverTimestamp(),
-      });
-      await fastCommit(
-        'Remoção de comentário no evento',
-        `events/${evId}/comments/${commentId}`,
-        batch.commit(),
-        { silentToast: true }
+      const targetEv = events.find((item) => item.id === evId);
+      const nextCount = Math.max(0, (targetEv?.commentsCount || 1) - 1);
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: 'Remoção de comentário no evento',
+          collectionName: `events/${evId}/comments`,
+          docId: commentId,
+          opType: 'delete',
+        });
+        enqueueOfflineReplay(
+          {
+            label: 'Atualizar contador de comentários',
+            collectionName: 'events',
+            docId: evId,
+            opType: 'update',
+            payload: { commentsCount: nextCount },
+            timestampFields: ['updatedAt'],
+          },
+          { silentToast: true }
+        );
+      } else {
+        const batch = writeBatch(db);
+        batch.delete(doc(db, 'events', evId, 'comments', commentId));
+        batch.update(doc(db, 'events', evId), {
+          commentsCount: increment(-1),
+          updatedAt: serverTimestamp(),
+        });
+        await fastCommit(
+          'Remoção de comentário no evento',
+          `events/${evId}/comments/${commentId}`,
+          batch.commit(),
+          { silentToast: true }
+        );
+      }
+      setPreviewCommentsByEvent((prev) => ({
+        ...prev,
+        [evId]: (prev[evId] || []).filter((c) => c.id !== commentId),
+      }));
+      applyOptimisticCollectionCache<FamilyEvent>('events', (prev) =>
+        prev.map((item) =>
+          item.id === evId ? { ...item, commentsCount: nextCount } : item
+        )
       );
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `events/${evId}/comments/${commentId}`);
@@ -974,8 +1092,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
     setSavingAttendance(true);
     try {
       const attId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'events', attendanceEvent.id, 'attendances', attId), {
+      const attPayload = {
         familyId: FAMILY_ID,
         eventId: attendanceEvent.id,
         ...(opt.memberId ? { memberId: opt.memberId } : {}),
@@ -986,13 +1103,58 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
         ...(opt.village ? { village: sanitizeField(opt.village, 80) } : {}),
         ...(opt.lineageLabel ? { lineageLabel: sanitizeField(opt.lineageLabel, 80) } : {}),
         markedByUid: currentUid,
-        createdAt: serverTimestamp(),
-      });
-      batch.update(doc(db, 'events', attendanceEvent.id), {
-        attendeesCount: increment(1),
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
+      };
+      const nextCount = (attendanceEvent.attendeesCount || 0) + 1;
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Presença: ${attPayload.fullName}`,
+          collectionName: `events/${attendanceEvent.id}/attendances`,
+          docId: attId,
+          opType: 'set',
+          payload: attPayload,
+          timestampFields: ['createdAt'],
+        });
+        enqueueOfflineReplay(
+          {
+            label: 'Atualizar contador de presenças',
+            collectionName: 'events',
+            docId: attendanceEvent.id,
+            opType: 'update',
+            payload: { attendeesCount: nextCount },
+            timestampFields: ['updatedAt'],
+          },
+          { silentToast: true }
+        );
+      } else {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'events', attendanceEvent.id, 'attendances', attId), {
+          ...attPayload,
+          createdAt: serverTimestamp(),
+        });
+        batch.update(doc(db, 'events', attendanceEvent.id), {
+          attendeesCount: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+        await fastCommit(
+          `Presença: ${attPayload.fullName}`,
+          `events/${attendanceEvent.id}/attendances/${attId}`,
+          batch.commit()
+        );
+      }
+      const optimisticAtt: EventAttendance = {
+        id: attId,
+        ...attPayload,
+        createdAt: { seconds: Math.floor(Date.now() / 1000) },
+      };
+      setAttendances((prev) => [...prev.filter((a) => a.id !== attId), optimisticAtt]);
+      setAttendanceEvent((prev) => (prev ? { ...prev, attendeesCount: nextCount } : prev));
+      applyOptimisticCollectionCache<FamilyEvent>('events', (prev) =>
+        prev.map((item) =>
+          item.id === attendanceEvent.id ? { ...item, attendeesCount: nextCount } : item
+        )
+      );
     } catch (error) {
       handleFirestoreError(
         error,
@@ -1032,8 +1194,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
       }
 
       const attId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'events', attendanceEvent.id, 'attendances', attId), {
+      const attPayload = {
         familyId: FAMILY_ID,
         eventId: attendanceEvent.id,
         fullName: cleanName,
@@ -1044,13 +1205,58 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
           : {}),
         ...(manualNotes.trim() ? { notes: sanitizeField(manualNotes, 300) } : {}),
         markedByUid: currentUid,
-        createdAt: serverTimestamp(),
-      });
-      batch.update(doc(db, 'events', attendanceEvent.id), {
-        attendeesCount: increment(1),
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
+      };
+      const nextCount = (attendanceEvent.attendeesCount || 0) + 1;
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Presença manual: ${cleanName}`,
+          collectionName: `events/${attendanceEvent.id}/attendances`,
+          docId: attId,
+          opType: 'set',
+          payload: attPayload,
+          timestampFields: ['createdAt'],
+        });
+        enqueueOfflineReplay(
+          {
+            label: 'Atualizar contador de presenças',
+            collectionName: 'events',
+            docId: attendanceEvent.id,
+            opType: 'update',
+            payload: { attendeesCount: nextCount },
+            timestampFields: ['updatedAt'],
+          },
+          { silentToast: true }
+        );
+      } else {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'events', attendanceEvent.id, 'attendances', attId), {
+          ...attPayload,
+          createdAt: serverTimestamp(),
+        });
+        batch.update(doc(db, 'events', attendanceEvent.id), {
+          attendeesCount: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+        await fastCommit(
+          `Presença manual: ${cleanName}`,
+          `events/${attendanceEvent.id}/attendances/${attId}`,
+          batch.commit()
+        );
+      }
+      const optimisticAtt: EventAttendance = {
+        id: attId,
+        ...attPayload,
+        createdAt: { seconds: Math.floor(Date.now() / 1000) },
+      };
+      setAttendances((prev) => [...prev.filter((a) => a.id !== attId), optimisticAtt]);
+      setAttendanceEvent((prev) => (prev ? { ...prev, attendeesCount: nextCount } : prev));
+      applyOptimisticCollectionCache<FamilyEvent>('events', (prev) =>
+        prev.map((item) =>
+          item.id === attendanceEvent.id ? { ...item, attendeesCount: nextCount } : item
+        )
+      );
 
       setManualFullName('');
       setManualNotes('');
@@ -1075,13 +1281,47 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
     if (!attendanceEvent) return;
     if (!canModerate && att.markedByUid !== currentUid) return;
     try {
-      const batch = writeBatch(db);
-      batch.delete(doc(db, 'events', attendanceEvent.id, 'attendances', att.id));
-      batch.update(doc(db, 'events', attendanceEvent.id), {
-        attendeesCount: increment(-1),
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
+      const nextCount = Math.max(0, (attendanceEvent.attendeesCount || 1) - 1);
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Remover presença (${att.fullName})`,
+          collectionName: `events/${attendanceEvent.id}/attendances`,
+          docId: att.id,
+          opType: 'delete',
+        });
+        enqueueOfflineReplay(
+          {
+            label: 'Atualizar contador de presenças',
+            collectionName: 'events',
+            docId: attendanceEvent.id,
+            opType: 'update',
+            payload: { attendeesCount: nextCount },
+            timestampFields: ['updatedAt'],
+          },
+          { silentToast: true }
+        );
+      } else {
+        const batch = writeBatch(db);
+        batch.delete(doc(db, 'events', attendanceEvent.id, 'attendances', att.id));
+        batch.update(doc(db, 'events', attendanceEvent.id), {
+          attendeesCount: increment(-1),
+          updatedAt: serverTimestamp(),
+        });
+        await fastCommit(
+          `Remover presença (${att.fullName})`,
+          `events/${attendanceEvent.id}/attendances/${att.id}`,
+          batch.commit()
+        );
+      }
+      setAttendances((prev) => prev.filter((item) => item.id !== att.id));
+      setAttendanceEvent((prev) => (prev ? { ...prev, attendeesCount: nextCount } : prev));
+      applyOptimisticCollectionCache<FamilyEvent>('events', (prev) =>
+        prev.map((item) =>
+          item.id === attendanceEvent.id ? { ...item, attendeesCount: nextCount } : item
+        )
+      );
     } catch (error) {
       handleFirestoreError(
         error,
@@ -1127,11 +1367,12 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
     setSavingFinance(true);
     try {
       const amountAOA = Math.round(numeric * EVENT_RATES_TO_AOA[evContribCurrency]);
-      const now = serverTimestamp();
-      await addDoc(collection(db, 'contributions'), {
+      const contribId = `cnt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const safeName = sanitizeField(evContribMemberName, FIELD_LIMITS.fullName);
+      const contribPayload = {
         familyId: FAMILY_ID,
         ...(evContribMemberId ? { memberId: evContribMemberId } : {}),
-        memberName: sanitizeField(evContribMemberName, FIELD_LIMITS.fullName),
+        memberName: safeName,
         originRegion: evContribRegion,
         country: sanitizeField(evContribCountry, FIELD_LIMITS.country) || 'Angola',
         category: evContribCategory,
@@ -1141,13 +1382,44 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
         date: evContribDate,
         fundOrigin: cleanOrigin,
         ...(evContribNotes.trim() ? { notes: sanitizeField(evContribNotes, 300) } : {}),
-        status: isTreasurer ? 'confirmed' : 'pending',
+        status: (isTreasurer ? 'confirmed' : 'pending') as 'confirmed' | 'pending',
         eventId: financeEvent.id,
         eventTitle: sanitizeField(financeEvent.title, 160),
         recordedBy: currentUid,
-        createdAt: now,
-        updatedAt: now,
-      });
+      };
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Receita do evento (${safeName})`,
+          collectionName: 'contributions',
+          docId: contribId,
+          opType: 'set',
+          payload: contribPayload,
+          timestampFields: ['createdAt', 'updatedAt'],
+        });
+      } else {
+        const now = serverTimestamp();
+        await fastCommit(
+          `Receita do evento (${safeName})`,
+          `contributions/${contribId}`,
+          setDoc(doc(db, 'contributions', contribId), {
+            ...contribPayload,
+            createdAt: now,
+            updatedAt: now,
+          })
+        );
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
+      applyOptimisticCollectionCache<Contribution>('contributions', (prev) => [
+        {
+          id: contribId,
+          ...contribPayload,
+          createdAt: { seconds: nowSec },
+          updatedAt: { seconds: nowSec },
+        },
+        ...prev.filter((c) => c.id !== contribId),
+      ]);
       setEvContribAmount('');
       setEvContribNotes('');
     } catch (error) {
@@ -1168,22 +1440,54 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
     }
     setSavingFinance(true);
     try {
-      const now = serverTimestamp();
-      await addDoc(collection(db, 'expenses'), {
+      const expenseId = `exp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const cleanExpTitle = sanitizeField(evExpTitle, 140);
+      const expensePayload = {
         familyId: FAMILY_ID,
-        title: sanitizeField(evExpTitle, 140),
+        title: cleanExpTitle,
         category: evExpCategory,
         amountAOA: numeric,
         date: evExpDate,
         beneficiary: sanitizeField(evExpBeneficiary, 140),
-        status: 'paid',
+        status: 'paid' as const,
         ...(evExpNotes.trim() ? { notes: sanitizeField(evExpNotes, FIELD_LIMITS.notes) } : {}),
         eventId: financeEvent.id,
         eventTitle: sanitizeField(financeEvent.title, 160),
         recordedBy: currentUid,
-        createdAt: now,
-        updatedAt: now,
-      });
+      };
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Despesa do evento (${cleanExpTitle})`,
+          collectionName: 'expenses',
+          docId: expenseId,
+          opType: 'set',
+          payload: expensePayload,
+          timestampFields: ['createdAt', 'updatedAt'],
+        });
+      } else {
+        const now = serverTimestamp();
+        await fastCommit(
+          `Despesa do evento (${cleanExpTitle})`,
+          `expenses/${expenseId}`,
+          setDoc(doc(db, 'expenses', expenseId), {
+            ...expensePayload,
+            createdAt: now,
+            updatedAt: now,
+          })
+        );
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
+      applyOptimisticCollectionCache<Expense>('expenses', (prev) => [
+        {
+          id: expenseId,
+          ...expensePayload,
+          createdAt: { seconds: nowSec },
+          updatedAt: { seconds: nowSec },
+        },
+        ...prev.filter((ex) => ex.id !== expenseId),
+      ]);
       setEvExpTitle('');
       setEvExpAmount('');
       setEvExpBeneficiary('');
@@ -1250,30 +1554,73 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
     if (!canModerate) return;
     try {
       const next = !ev.approvedForPublic;
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'events', ev.id), {
-        approvedForPublic: next,
-        updatedAt: serverTimestamp(),
-      });
-      if (next) {
-        batch.set(doc(db, 'publicEvents', ev.id), {
-          familyId: FAMILY_ID,
-          sourceEventId: ev.id,
-          title: ev.title,
-          eventType: ev.eventType,
-          date: ev.date,
-          ...(ev.plannedTime ? { plannedTime: ev.plannedTime } : {}),
-          ...(ev.eventStatus ? { eventStatus: ev.eventStatus } : {}),
-          location: ev.location,
-          summary: ev.summary.slice(0, 580),
-          approvedForPublic: true,
-          approvedByUid: currentUid,
-          publishedAt: serverTimestamp(),
+      const publicPayload = {
+        familyId: FAMILY_ID,
+        sourceEventId: ev.id,
+        title: ev.title,
+        eventType: ev.eventType,
+        date: ev.date,
+        ...(ev.plannedTime ? { plannedTime: ev.plannedTime } : {}),
+        ...(ev.eventStatus ? { eventStatus: ev.eventStatus } : {}),
+        location: ev.location,
+        summary: ev.summary.slice(0, 580),
+        approvedForPublic: true,
+        approvedByUid: currentUid,
+      };
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `${next ? 'Publicar' : 'Remover'} evento público (${ev.title})`,
+          collectionName: 'events',
+          docId: ev.id,
+          opType: 'update',
+          payload: { approvedForPublic: next },
+          timestampFields: ['updatedAt'],
         });
+        enqueueOfflineReplay(
+          next
+            ? {
+                label: `Destaque público (${ev.title})`,
+                collectionName: 'publicEvents',
+                docId: ev.id,
+                opType: 'set',
+                payload: publicPayload,
+                timestampFields: ['publishedAt'],
+              }
+            : {
+                label: `Remover destaque público (${ev.title})`,
+                collectionName: 'publicEvents',
+                docId: ev.id,
+                opType: 'delete',
+              },
+          { silentToast: true }
+        );
       } else {
-        batch.delete(doc(db, 'publicEvents', ev.id));
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'events', ev.id), {
+          approvedForPublic: next,
+          updatedAt: serverTimestamp(),
+        });
+        if (next) {
+          batch.set(doc(db, 'publicEvents', ev.id), {
+            ...publicPayload,
+            publishedAt: serverTimestamp(),
+          });
+        } else {
+          batch.delete(doc(db, 'publicEvents', ev.id));
+        }
+        await fastCommit(
+          `${next ? 'Publicar' : 'Remover'} evento público (${ev.title})`,
+          `events/${ev.id}`,
+          batch.commit()
+        );
       }
-      await batch.commit();
+      applyOptimisticCollectionCache<FamilyEvent>('events', (prev) =>
+        prev.map((item) =>
+          item.id === ev.id ? { ...item, approvedForPublic: next } : item
+        )
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `publicEvents/${ev.id}`);
     }
@@ -1282,10 +1629,39 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
   const handleDelete = async (ev: FamilyEvent) => {
     if (!canModerate) return;
     try {
-      await deleteDoc(doc(db, 'events', ev.id));
-      if (ev.approvedForPublic) {
-        await deleteDoc(doc(db, 'publicEvents', ev.id)).catch(() => undefined);
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: `Remover evento (${ev.title})`,
+          collectionName: 'events',
+          docId: ev.id,
+          opType: 'delete',
+        });
+        if (ev.approvedForPublic) {
+          enqueueOfflineReplay(
+            {
+              label: `Remover evento público (${ev.title})`,
+              collectionName: 'publicEvents',
+              docId: ev.id,
+              opType: 'delete',
+            },
+            { silentToast: true }
+          );
+        }
+      } else {
+        await fastCommit(
+          `Remover evento (${ev.title})`,
+          `events/${ev.id}`,
+          deleteDoc(doc(db, 'events', ev.id))
+        );
+        if (ev.approvedForPublic) {
+          await deleteDoc(doc(db, 'publicEvents', ev.id)).catch(() => undefined);
+        }
       }
+      applyOptimisticCollectionCache<FamilyEvent>('events', (prev) =>
+        prev.filter((item) => item.id !== ev.id)
+      );
       void recordAuditLog(
         { uid: currentUid, displayName: authorName || 'Membro', role: userRole },
         'ELIMINAR_EVENTO',

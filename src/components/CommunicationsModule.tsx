@@ -1,8 +1,13 @@
 import React, { useMemo, useState } from 'react';
-import { addDoc, collection, deleteDoc, doc, serverTimestamp } from 'firebase/firestore';
-import { AlertCircle, MessageSquare, Send, Trash2 } from 'lucide-react';
+import { deleteDoc, doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { AlertCircle, Lock, MessageSquare, Send, Trash2 } from 'lucide-react';
 import { sanitizeField } from '../lib/antiDuplication';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  applyOptimisticCollectionCache,
+  enqueueOfflineReplay,
+  fastCommit,
+} from '../lib/offlineSyncQueue';
 import {
   CommunicationChannel,
   FAMILY_ID,
@@ -15,6 +20,7 @@ interface CommunicationsModuleProps {
   currentUid: string;
   authorName: string;
   userRole: UserRole;
+  isCoreFamilyMember?: boolean;
 }
 
 export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
@@ -22,6 +28,7 @@ export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
   currentUid,
   authorName,
   userRole,
+  isCoreFamilyMember = true,
 }) => {
   const [channelFilter, setChannelFilter] = useState<'all' | CommunicationChannel>('all');
   const [title, setTitle] = useState('');
@@ -34,6 +41,7 @@ export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
 
   const isSecretaryOrAdmin =
     userRole === 'super_admin' || userRole === 'elder' || userRole === 'secretary';
+  const canPublish = isCoreFamilyMember;
 
   const filtered = useMemo(() => {
     if (channelFilter === 'all') return communications;
@@ -42,6 +50,10 @@ export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canPublish) {
+      setFormError('Apenas membros da família têm permissão para publicar comunicados.');
+      return;
+    }
     setFormError(null);
     const cleanTitle = sanitizeField(title, 160);
     const cleanBody = sanitizeField(body, 1500);
@@ -51,11 +63,13 @@ export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
     }
     const rawAuthor = sanitizeField(authorName, 120);
     const safeAuthor = rawAuthor.length >= 2 ? rawAuthor : 'Membro Familiar';
+    const cleanLocation = location.trim() ? sanitizeField(location, 100) : '';
     setSending(true);
     try {
       const safeChannel =
         channel === 'Comunicado Oficial' && !isSecretaryOrAdmin ? 'Geral' : channel;
-      await addDoc(collection(db, 'communications'), {
+      const commId = `comm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const basePayload = {
         familyId: FAMILY_ID,
         title: cleanTitle,
         body: cleanBody,
@@ -63,9 +77,40 @@ export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
         priority,
         authorUid: currentUid,
         authorName: safeAuthor,
-        ...(location.trim() ? { authorLocation: sanitizeField(location, 100) } : {}),
-        createdAt: serverTimestamp(),
-      });
+        ...(cleanLocation ? { authorLocation: cleanLocation } : {}),
+      };
+
+      const isLiveOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `Comunicado: ${cleanTitle}`,
+          collectionName: 'communications',
+          docId: commId,
+          opType: 'set',
+          payload: basePayload,
+          timestampFields: ['createdAt'],
+        });
+      } else {
+        await fastCommit(
+          `Comunicado: ${cleanTitle}`,
+          `communications/${commId}`,
+          setDoc(doc(db, 'communications', commId), {
+            ...basePayload,
+            createdAt: serverTimestamp(),
+          })
+        );
+      }
+
+      applyOptimisticCollectionCache<FamilyCommunication>('communications', (prev) => [
+        {
+          id: commId,
+          ...basePayload,
+          createdAt: { seconds: Math.floor(Date.now() / 1000) },
+        },
+        ...prev.filter((item) => item.id !== commId),
+      ]);
+
       setTitle('');
       setBody('');
       setPriority('normal');
@@ -83,7 +128,25 @@ export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
 
   const handleDelete = async (id: string) => {
     try {
-      await deleteDoc(doc(db, 'communications', id));
+      const isLiveOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: 'Remover comunicado',
+          collectionName: 'communications',
+          docId: id,
+          opType: 'delete',
+        });
+      } else {
+        await fastCommit(
+          'Remover comunicado',
+          `communications/${id}`,
+          deleteDoc(doc(db, 'communications', id))
+        );
+      }
+      applyOptimisticCollectionCache<FamilyCommunication>('communications', (prev) =>
+        prev.filter((item) => item.id !== id)
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `communications/${id}`);
     }
@@ -102,6 +165,7 @@ export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Compose Message */}
+        {canPublish ? (
         <form
           onSubmit={handleSend}
           className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-4"
@@ -204,6 +268,17 @@ export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
             <span>{sending ? 'A enviar...' : 'Publicar no Mural Familiar'}</span>
           </button>
         </form>
+        ) : (
+          <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-2 text-sm text-slate-600">
+            <div className="flex items-center gap-2 text-[#0A2E6E] font-bold">
+              <Lock className="w-4 h-4" />
+              <span>Leitura de Comunicados</span>
+            </div>
+            <p className="text-xs leading-relaxed">
+              Contas de Amigo ou Convidado podem acompanhar os avisos publicados pela família, mas não publicam comunicados neste mural.
+            </p>
+          </div>
+        )}
 
         {/* Feed */}
         <div className="lg:col-span-7 space-y-4">

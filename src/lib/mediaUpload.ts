@@ -143,6 +143,8 @@ async function uploadImageToFirestore(
     { maxSide: 1360, quality: 0.82 },
     { maxSide: 1080, quality: 0.74 },
     { maxSide: 840, quality: 0.62 },
+    { maxSide: 680, quality: 0.55 },
+    { maxSide: 520, quality: 0.5 },
   ];
 
   let finalDataUrl = '';
@@ -314,31 +316,50 @@ export async function uploadFamilyDocument(
   }
 
   const currentUser = auth.currentUser;
-  if (!currentUser) {
+  const offlineUser = currentUser ? null : readOfflineSession();
+  const effectiveUid = currentUser?.uid || offlineUser?.uid;
+  if (!effectiveUid) {
     throw new Error('Precisa de iniciar sessão para enviar documentos.');
   }
 
   const dataUrl = await blobToDataUrl(file, 'application/pdf');
 
-  // Primary for <= ~640 KB binary PDFs: persistent Firestore mediaAssets
+  // Primary for <= ~640 KB binary PDFs: persistent Firestore mediaAssets (or offline queue)
   if (dataUrl.length <= 890000) {
     const mediaId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const url = `fsmedia://${mediaId}`;
     cacheResolvedMedia(url, dataUrl);
-    await fastCommit(
-      'Envio de documento PDF',
-      `mediaAssets/${mediaId}`,
-      setDoc(doc(db, 'mediaAssets', mediaId), {
-        familyId: FAMILY_ID,
-        uploaderUid: currentUser.uid,
-        mimeType: 'application/pdf',
-        dataUrl,
-        sizeBytes: dataUrl.length,
-        isPublic: Boolean(options?.isPublic),
-        createdAt: serverTimestamp(),
-      }),
-      { timeoutMs: 400, silentToast: true }
-    );
+    const mediaPayload = {
+      familyId: FAMILY_ID,
+      uploaderUid: effectiveUid,
+      mimeType: 'application/pdf',
+      dataUrl,
+      sizeBytes: dataUrl.length,
+      isPublic: Boolean(options?.isPublic),
+    };
+    if (!currentUser || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      enqueueOfflineReplay(
+        {
+          label: 'Documento PDF guardado offline',
+          collectionName: 'mediaAssets',
+          docId: mediaId,
+          opType: 'set',
+          payload: mediaPayload,
+          timestampFields: ['createdAt'],
+        },
+        { silentToast: true }
+      );
+    } else {
+      await fastCommit(
+        'Envio de documento PDF',
+        `mediaAssets/${mediaId}`,
+        setDoc(doc(db, 'mediaAssets', mediaId), {
+          ...mediaPayload,
+          createdAt: serverTimestamp(),
+        }),
+        { timeoutMs: 400, silentToast: true }
+      );
+    }
     return {
       url,
       sizeBytes: file.size,
@@ -347,63 +368,7 @@ export async function uploadFamilyDocument(
     };
   }
 
-  const token = await currentUser.getIdToken();
-
-  // Express fallback for larger PDFs (> 640 KB)
-  try {
-    const formData = new FormData();
-    formData.append('file', file);
-    const response = await fetch('/api/media/upload', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-      body: formData,
-    });
-    if (response.ok) {
-      const payload = (await response.json()) as { url?: string; sizeBytes?: number };
-      if (payload?.url) {
-        return {
-          url: payload.url,
-          sizeBytes: payload.sizeBytes || file.size,
-          mimeType: 'application/pdf',
-          fileType: 'pdf',
-        };
-      }
-    } else if (response.status === 413) {
-      throw new Error('O PDF excede o limite de 15 MB.');
-    }
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('15 MB')) throw err;
-  }
-
-  try {
-    const fallbackRes = await fetch('/api/media/upload-base64', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ dataUrl }),
-    });
-    if (fallbackRes.ok) {
-      const payload = (await fallbackRes.json()) as { url?: string; sizeBytes?: number };
-      if (payload?.url) {
-        return {
-          url: payload.url,
-          sizeBytes: payload.sizeBytes || file.size,
-          mimeType: 'application/pdf',
-          fileType: 'pdf',
-        };
-      }
-    }
-  } catch {
-    // Fall through to size error
-  }
-
   throw new Error(
-    'Para PDFs acima de 640 KB sem servidor de ficheiros ativo, comprima o PDF ou envie o documento por imagem.'
+    'Para guardar diretamente no Firestore, o PDF deve ter até ~640 KB. Comprima o PDF ou envie as páginas como imagem (comprimida automaticamente).'
   );
 }
