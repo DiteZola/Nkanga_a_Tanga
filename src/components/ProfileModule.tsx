@@ -538,6 +538,19 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         );
       }
 
+      void recordAuditLog(
+        auditActor,
+        'ATUALIZAR_FOTO_PERFIL',
+        `Fotografia de perfil atualizada (${currentUser.displayName}).`,
+        currentUser.uid,
+        {
+          category: 'membros',
+          severity: 'info',
+          targetType: 'user',
+          targetName: currentUser.displayName,
+        }
+      );
+
       const updated: UserAccount = {
         ...currentUser,
         photoUrl: uploaded.url,
@@ -908,7 +921,19 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         auditActor,
         'UPDATE_PROFILE',
         `Perfil pessoal, filiação e biografia de ${cleanName} atualizados.`,
-        currentUser.uid
+        currentUser.uid,
+        {
+          category: 'membros',
+          severity: 'warning',
+          targetType: 'user',
+          targetName: cleanName,
+          metadata: {
+            village: cleanVillage,
+            country: cleanCountry,
+            residesInAngola: cleanCountry.toLowerCase() === 'angola',
+            hasBiography: Boolean(biography.trim() || autobiography.trim()),
+          },
+        }
       );
       setSuccess(
         isLiveOnline
@@ -1741,6 +1766,19 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         ...prev.filter((r) => r.id !== reqId),
       ]);
       setAdminHelpReason('');
+      void recordAuditLog(
+        auditActor,
+        'SOLICITAR_APOIO_SENHA',
+        `Pedido de apoio de palavra-passe enviado ao Administrador: ${cleanReason}`,
+        reqId,
+        {
+          category: 'seguranca',
+          severity: 'critical',
+          targetType: 'user',
+          targetName: currentUser.email,
+          metadata: { requesterEmail: currentUser.email },
+        }
+      );
       setSecSuccess(
         !isOnline
           ? 'Pedido guardado offline no dispositivo. Será enviado ao Administrador assim que ficar online.'

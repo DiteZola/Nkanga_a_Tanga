@@ -90,7 +90,8 @@ import {
   saveOfflineSession,
 } from './lib/offlineAuth';
 import { readOfflineSnapshot, writeOfflineSnapshot } from './lib/offlineCache';
-import { syncPendingWritesNow } from './lib/offlineSyncQueue';
+import { getSyncSnapshot, syncPendingWritesNow } from './lib/offlineSyncQueue';
+import { recordAuditLog } from './lib/auditLogger';
 import {
   claimOrUpdateUsernameIndex,
   isUsernameAvailable,
@@ -262,6 +263,7 @@ function FamilyPlatformApp() {
     () => (readOfflineSnapshot<FamilyMember[]>('members')?.length ?? 0) > 0
   );
   const autoLinkedUidRef = useRef<string | null>(null);
+  const sessionAuditLoggedUidRef = useRef<string | null>(null);
   const [directory, setDirectory] = useState<MemberDirectoryEntry[]>(
     () => readOfflineSnapshot<MemberDirectoryEntry[]>('memberDirectory') ?? []
   );
@@ -1008,7 +1010,26 @@ function FamilyPlatformApp() {
         if (cancelled) return;
         await hydrateAuthenticatedUser(firebaseUser);
         if (cancelled) return;
-        await syncPendingWritesNow();
+        const pendingBefore = getSyncSnapshot().replayCount;
+        const syncedOk = await syncPendingWritesNow();
+        const pendingAfter = getSyncSnapshot().replayCount;
+        const syncedNowCount = Math.max(0, pendingBefore - pendingAfter);
+        const actor = userAccount || offlineAccount;
+        if (syncedOk && syncedNowCount > 0 && actor && actor.status === 'active') {
+          void recordAuditLog(
+            { uid: actor.uid, displayName: actor.displayName, role: actor.role },
+            'SINCRONIZACAO_OFFLINE',
+            `${syncedNowCount} alteração(ões) guardada(s) offline sincronizada(s) automaticamente com o Firebase.`,
+            actor.uid,
+            {
+              category: 'sincronizacao',
+              severity: 'info',
+              targetType: 'sync_queue',
+              targetName: 'Fila Offline',
+              metadata: { syncedCount: syncedNowCount, remainingCount: pendingAfter },
+            }
+          );
+        }
       })();
     }, 500);
 
@@ -1017,6 +1038,38 @@ function FamilyPlatformApp() {
       clearTimeout(timer);
     };
   }, [authReady, firebaseUser, isDeviceOnline]);
+
+  // Log authenticated session start (online or offline vault) once per active user
+  useEffect(() => {
+    if (!authReady || !effectiveAccount || effectiveAccount.status !== 'active') return;
+    if (sessionAuditLoggedUidRef.current === effectiveAccount.uid) return;
+    sessionAuditLoggedUidRef.current = effectiveAccount.uid;
+    const isOfflineMode = !firebaseUser || !isDeviceOnline;
+    void recordAuditLog(
+      {
+        uid: effectiveAccount.uid,
+        displayName: effectiveAccount.displayName,
+        role: effectiveAccount.role,
+      },
+      isOfflineMode ? 'LOGIN_OFFLINE' : 'LOGIN_SESSAO',
+      isOfflineMode
+        ? `Sessão iniciada em modo offline (${effectiveAccount.email}).`
+        : `Sessão autenticada na plataforma (${effectiveAccount.email}).`,
+      effectiveAccount.uid,
+      {
+        category: 'autenticacao',
+        severity: 'info',
+        targetType: 'session',
+        targetName: effectiveAccount.email,
+        metadata: {
+          email: effectiveAccount.email,
+          username: effectiveAccount.username,
+          lineageType: effectiveAccount.lineageType,
+          authMode: firebaseUser ? 'firebase' : 'offline_vault',
+        },
+      }
+    );
+  }, [authReady, effectiveAccount?.uid, effectiveAccount?.status, firebaseUser, isDeviceOnline]);
 
   // 3. Online Presence Synchronization for Chat & Active Directory
   useEffect(() => {
@@ -1666,6 +1719,25 @@ function FamilyPlatformApp() {
   };
 
   const handleBackToPublicHome = async () => {
+    if (effectiveAccount && effectiveAccount.status === 'active') {
+      void recordAuditLog(
+        {
+          uid: effectiveAccount.uid,
+          displayName: effectiveAccount.displayName,
+          role: effectiveAccount.role,
+        },
+        'LOGOUT_SESSAO',
+        `Sessão encerrada voluntariamente pelo utilizador (${effectiveAccount.email}).`,
+        effectiveAccount.uid,
+        {
+          category: 'autenticacao',
+          severity: 'info',
+          targetType: 'session',
+          targetName: effectiveAccount.email,
+        }
+      );
+    }
+    sessionAuditLoggedUidRef.current = null;
     clearOfflineSession();
     setOfflineAccount(null);
     if (activeUid && firebaseUser) {

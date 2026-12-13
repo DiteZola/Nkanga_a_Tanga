@@ -1494,19 +1494,23 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
 
       await batch.commit();
 
-      await addDoc(collection(db, 'securityAuditLogs'), {
-        familyId: FAMILY_ID,
-        actorUid: currentUid,
-        actorName: currentUser?.displayName || 'Liderança Familiar',
-        actorRole: userRole,
-        action: 'CONFIRM_DEATH',
-        targetId: report.memberId,
-        details: sanitizeField(
-          `Falecimento confirmado para ${report.memberName}. Conta associada desativada e registo integrado na história da família.`,
-          400
-        ),
-        createdAt: serverTimestamp(),
-      }).catch(() => undefined);
+      void recordAuditLog(
+        auditActor,
+        'CONFIRM_DEATH',
+        `Falecimento confirmado para ${report.memberName}. Conta associada desativada e registo integrado na história da família.`,
+        report.memberId,
+        {
+          category: 'membros',
+          severity: 'critical',
+          targetType: 'member',
+          targetName: report.memberName,
+          metadata: {
+            deathDate: report.deathDate,
+            deathPlace: report.deathPlace || '',
+            reportId: report.id,
+          },
+        }
+      );
 
       setDeathActionNotice(
         `Falecimento de "${report.memberName}" confirmado. O registo entrou na História da Família e a conta associada foi inativada.`
@@ -2255,7 +2259,20 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         auditActor,
         'CREATE_MEMBER',
         `Membro "${cleanName}" (${memberCode}, ${vitalStatus === 'deceased' ? 'Em Memória' : 'Vivo'}, ${recognizedLineage.label}) registado.`,
-        memberId
+        memberId,
+        {
+          category: 'membros',
+          severity: 'info',
+          targetType: 'member',
+          targetName: cleanName,
+          metadata: {
+            memberCode,
+            vitalStatus,
+            lineage: recognizedLineage.label,
+            country: cleanCountry,
+            village: cleanVillage,
+          },
+        }
       );
 
       const linkedSummaryParts: string[] = [];

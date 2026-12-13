@@ -711,6 +711,22 @@ export interface FileDownloadRequest {
   updatedAt?: unknown;
 }
 
+export type AuditCategory =
+  | 'autenticacao'
+  | 'membros'
+  | 'parentesco'
+  | 'rede_social'
+  | 'financas'
+  | 'documentos'
+  | 'historias'
+  | 'eventos'
+  | 'remedios'
+  | 'administracao'
+  | 'seguranca'
+  | 'sincronizacao';
+
+export type AuditSeverity = 'info' | 'warning' | 'critical';
+
 export interface SecurityAuditLog {
   id: string;
   familyId: typeof FAMILY_ID;
@@ -718,8 +734,16 @@ export interface SecurityAuditLog {
   actorName: string;
   actorRole: UserRole;
   action: string;
+  category?: AuditCategory;
+  severity?: AuditSeverity;
+  targetType?: string;
+  targetName?: string;
   targetId?: string;
   details: string;
+  connectivity?: 'online' | 'offline';
+  clientInfo?: string;
+  clientTimestampMs?: number;
+  metadata?: Record<string, string | number | boolean>;
   createdAt?: unknown;
 }
 

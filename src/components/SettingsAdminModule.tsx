@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { sendPasswordResetEmail } from 'firebase/auth';
 import {
-  addDoc,
   collection,
   deleteDoc,
   doc,
@@ -27,10 +26,13 @@ import {
   Clock,
   Database,
   Download,
+  Eye,
   FileJson,
   FileLock2,
   FileSpreadsheet,
+  Filter,
   KeyRound,
+  Laptop,
   MailCheck,
   MapPin,
   Phone,
@@ -46,6 +48,8 @@ import {
   Upload,
   UserCheck,
   Users,
+  WifiOff,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
@@ -54,6 +58,12 @@ import {
   normalizeText,
   sanitizeField,
 } from '../lib/antiDuplication';
+import {
+  AuditLogOptions,
+  inferAuditCategory,
+  inferAuditSeverity,
+  recordAuditLog,
+} from '../lib/auditLogger';
 import {
   exportAuditLogsExcel,
   exportAuditLogsJson,
@@ -70,10 +80,13 @@ import {
   getLineageShortLabel,
   LINEAGE_DEFINITIONS,
 } from '../lib/lineage';
+import { readOfflineSnapshot, writeOfflineSnapshot } from '../lib/offlineCache';
 import { FamilyImage } from './FamilyImage';
 import { cloneFileListToMemory, cloneFileToMemory, uploadFamilyImage } from '../lib/mediaUpload';
 import {
   AccountStatus,
+  AuditCategory,
+  AuditSeverity,
   FAMILY_ID,
   FamilyMember,
   FamilySettings,
@@ -104,6 +117,48 @@ const ROLE_LABELS: Record<UserRole, string> = {
   secretary: 'Secretário(a) / Cronista',
   member: 'Membro Familiar',
 };
+
+const AUDIT_CATEGORY_LABELS: Record<AuditCategory, string> = {
+  autenticacao: 'Autenticação & Sessão',
+  membros: 'Membros & Perfis',
+  parentesco: 'Parentesco & Linhagem',
+  rede_social: 'Rede Social & Chat',
+  financas: 'Tesouraria & Finanças',
+  documentos: 'Documentos & Ficheiros',
+  historias: 'Histórias Familiares',
+  eventos: 'Eventos & Presenças',
+  remedios: 'Medicina Tradicional',
+  administracao: 'Configurações Gerais',
+  seguranca: 'Segurança, Cargos & Backup',
+  sincronizacao: 'Sincronização Offline',
+};
+
+const AUDIT_SEVERITY_META: Record<
+  AuditSeverity,
+  { label: string; badgeClass: string }
+> = {
+  info: {
+    label: 'Informativo',
+    badgeClass: 'bg-blue-50 text-blue-800 border-blue-200',
+  },
+  warning: {
+    label: 'Alteração / Atenção',
+    badgeClass: 'bg-amber-50 text-amber-900 border-amber-200',
+  },
+  critical: {
+    label: 'Crítico / Segurança',
+    badgeClass: 'bg-red-50 text-red-800 border-red-200',
+  },
+};
+
+function getAuditTimestampMs(log: SecurityAuditLog): number {
+  const sec = (log.createdAt as { seconds?: number } | undefined)?.seconds;
+  if (typeof sec === 'number' && Number.isFinite(sec)) return sec * 1000;
+  if (typeof log.clientTimestampMs === 'number' && Number.isFinite(log.clientTimestampMs)) {
+    return log.clientTimestampMs;
+  }
+  return 0;
+}
 
 function computeAgeYears(birthDate?: string): number | null {
   if (!birthDate) return null;
@@ -179,10 +234,18 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
   const [usersList, setUsersList] = useState<UserAccount[]>([]);
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [lineageOverrides, setLineageOverrides] = useState<Record<string, LineageType>>({});
-  const [auditLogs, setAuditLogs] = useState<SecurityAuditLog[]>([]);
+  const [auditLogs, setAuditLogs] = useState<SecurityAuditLog[]>(
+    () => readOfflineSnapshot<SecurityAuditLog[]>('securityAuditLogs') ?? []
+  );
   const [auditSearch, setAuditSearch] = useState('');
   const [auditActionFilter, setAuditActionFilter] = useState<string>('all');
   const [auditRoleFilter, setAuditRoleFilter] = useState<string>('all');
+  const [auditCategoryFilter, setAuditCategoryFilter] = useState<string>('all');
+  const [auditSeverityFilter, setAuditSeverityFilter] = useState<string>('all');
+  const [auditConnectivityFilter, setAuditConnectivityFilter] = useState<string>('all');
+  const [auditDateFrom, setAuditDateFrom] = useState('');
+  const [auditDateTo, setAuditDateTo] = useState('');
+  const [selectedAuditLog, setSelectedAuditLog] = useState<SecurityAuditLog | null>(null);
   const [refreshingAudit, setRefreshingAudit] = useState(false);
 
   const [exportingBackup, setExportingBackup] = useState<'excel' | 'json' | null>(null);
@@ -223,6 +286,39 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
     setDefaultLoanInterestPeriod(settings.defaultLoanInterestPeriod || 'monthly');
   }, [settings]);
 
+  const mergeAuditLogs = (remoteLogs: SecurityAuditLog[]) => {
+    const localCached = readOfflineSnapshot<SecurityAuditLog[]>('securityAuditLogs') ?? [];
+    const byId = new Map<string, SecurityAuditLog>();
+    for (const item of localCached) {
+      byId.set(item.id, item);
+    }
+    for (const item of remoteLogs) {
+      byId.set(item.id, item);
+    }
+    const merged = Array.from(byId.values())
+      .sort((a, b) => getAuditTimestampMs(b) - getAuditTimestampMs(a))
+      .slice(0, 500);
+    setAuditLogs(merged);
+    writeOfflineSnapshot('securityAuditLogs', merged);
+  };
+
+  useEffect(() => {
+    if (!isElderOrAdmin) return;
+    const onCacheUpdate = (ev: Event) => {
+      const key = (ev as CustomEvent<{ key?: string }>).detail?.key;
+      if (key === 'securityAuditLogs') {
+        const next = readOfflineSnapshot<SecurityAuditLog[]>('securityAuditLogs');
+        if (next) {
+          setAuditLogs(
+            [...next].sort((a, b) => getAuditTimestampMs(b) - getAuditTimestampMs(a))
+          );
+        }
+      }
+    };
+    window.addEventListener('nkanga-offline-cache-updated', onCacheUpdate);
+    return () => window.removeEventListener('nkanga-offline-cache-updated', onCacheUpdate);
+  }, [isElderOrAdmin]);
+
   const fetchLatestAuditLogs = async () => {
     setRefreshingAudit(true);
     try {
@@ -231,30 +327,24 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
           collection(db, 'securityAuditLogs'),
           where('familyId', '==', FAMILY_ID),
           orderBy('createdAt', 'desc'),
-          limit(250)
+          limit(500)
         )
       ).catch(() =>
         getDocs(
           query(
             collection(db, 'securityAuditLogs'),
             where('familyId', '==', FAMILY_ID),
-            limit(250)
+            limit(500)
           )
         )
       );
-      const list = auditSnap.docs
-        .map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<SecurityAuditLog, 'id'>),
-        }))
-        .sort((a, b) => {
-          const sa = (a.createdAt as { seconds?: number } | undefined)?.seconds || 0;
-          const sb = (b.createdAt as { seconds?: number } | undefined)?.seconds || 0;
-          return sb - sa;
-        });
-      setAuditLogs(list);
+      const list = auditSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<SecurityAuditLog, 'id'>),
+      }));
+      mergeAuditLogs(list);
     } catch {
-      // Non-blocking
+      // Non-blocking: keep local offline snapshot
     } finally {
       setRefreshingAudit(false);
     }
@@ -273,31 +363,25 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
               collection(db, 'securityAuditLogs'),
               where('familyId', '==', FAMILY_ID),
               orderBy('createdAt', 'desc'),
-              limit(250)
+              limit(500)
             )
           ).catch(() =>
             getDocs(
               query(
                 collection(db, 'securityAuditLogs'),
                 where('familyId', '==', FAMILY_ID),
-                limit(250)
+                limit(500)
               )
             )
           ),
         ]);
         if (!cancelled) {
           setUsersList(usersSnap.docs.slice(0, 150).map((d) => d.data() as UserAccount));
-          const sortedLogs = auditSnap.docs
-            .map((d) => ({
-              id: d.id,
-              ...(d.data() as Omit<SecurityAuditLog, 'id'>),
-            }))
-            .sort((a, b) => {
-              const sa = (a.createdAt as { seconds?: number } | undefined)?.seconds || 0;
-              const sb = (b.createdAt as { seconds?: number } | undefined)?.seconds || 0;
-              return sb - sa;
-            });
-          setAuditLogs(sortedLogs);
+          const list = auditSnap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<SecurityAuditLog, 'id'>),
+          }));
+          mergeAuditLogs(list);
         }
       } catch (error) {
         handleFirestoreError(error, OperationType.LIST, 'users');
@@ -311,34 +395,23 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
     };
   }, [isElderOrAdmin]);
 
-  const appendAuditLog = async (action: string, details: string, targetId?: string) => {
-    try {
-      const ref = await addDoc(collection(db, 'securityAuditLogs'), {
-        familyId: FAMILY_ID,
-        actorUid: currentUserAccount.uid,
-        actorName: currentUserAccount.displayName,
-        actorRole: currentUserAccount.role,
-        action,
-        ...(targetId ? { targetId } : {}),
-        details: sanitizeField(details, 400),
-        createdAt: serverTimestamp(),
-      });
-      setAuditLogs((prev) => [
-        {
-          id: ref.id,
-          familyId: FAMILY_ID,
-          actorUid: currentUserAccount.uid,
-          actorName: currentUserAccount.displayName,
-          actorRole: currentUserAccount.role,
-          action,
-          targetId,
-          details,
-        },
-        ...prev.slice(0, 249),
-      ]);
-    } catch {
-      // Non-blocking log
-    }
+  const appendAuditLog = async (
+    action: string,
+    details: string,
+    targetId?: string,
+    options?: AuditLogOptions
+  ) => {
+    await recordAuditLog(
+      {
+        uid: currentUserAccount.uid,
+        displayName: currentUserAccount.displayName,
+        role: currentUserAccount.role,
+      },
+      action,
+      details,
+      targetId,
+      options
+    );
   };
 
   const handleExportBackup = async (format: 'excel' | 'json') => {
@@ -1177,6 +1250,11 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
         updatedAt: serverTimestamp(),
       });
       setActionNotice(`Pedido de ${req.requesterName} marcado como resolvido.`);
+      await appendAuditLog(
+        'RESOLVE_PASSWORD_REQUEST',
+        `Pedido de apoio de palavra-passe de ${req.requesterName} (${req.requesterEmail}) marcado como resolvido.`,
+        req.requesterUid || req.id
+      );
     } catch (error) {
       handleFirestoreError(
         error,
@@ -1330,16 +1408,63 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
     [auditLogs]
   );
 
+  const auditStats = useMemo(() => {
+    let criticalCount = 0;
+    let warningCount = 0;
+    let offlineCount = 0;
+    const actors = new Set<string>();
+    for (const log of auditLogs) {
+      const sev = log.severity || inferAuditSeverity(log.action);
+      if (sev === 'critical') criticalCount += 1;
+      else if (sev === 'warning') warningCount += 1;
+      if (log.connectivity === 'offline') offlineCount += 1;
+      if (log.actorUid) actors.add(log.actorUid);
+    }
+    return {
+      total: auditLogs.length,
+      criticalCount,
+      warningCount,
+      offlineCount,
+      uniqueActors: actors.size,
+    };
+  }, [auditLogs]);
+
   const filteredAuditLogs = useMemo(() => {
     const q = normalizeText(auditSearch);
+    const fromMs = auditDateFrom ? new Date(`${auditDateFrom}T00:00:00`).getTime() : 0;
+    const toMs = auditDateTo ? new Date(`${auditDateTo}T23:59:59`).getTime() : 0;
     return auditLogs.filter((l) => {
+      const cat = l.category || inferAuditCategory(l.action);
+      const sev = l.severity || inferAuditSeverity(l.action);
+      const conn = l.connectivity || 'online';
       if (auditActionFilter !== 'all' && l.action !== auditActionFilter) return false;
       if (auditRoleFilter !== 'all' && l.actorRole !== auditRoleFilter) return false;
+      if (auditCategoryFilter !== 'all' && cat !== auditCategoryFilter) return false;
+      if (auditSeverityFilter !== 'all' && sev !== auditSeverityFilter) return false;
+      if (auditConnectivityFilter !== 'all' && conn !== auditConnectivityFilter) return false;
+      if (fromMs || toMs) {
+        const ms = getAuditTimestampMs(l);
+        if (fromMs && (!ms || ms < fromMs)) return false;
+        if (toMs && (!ms || ms > toMs)) return false;
+      }
       if (!q) return true;
-      const hay = normalizeText(`${l.action} ${l.details} ${l.actorName} ${l.actorRole} ${l.targetId || ''}`);
+      const metaText = l.metadata ? Object.entries(l.metadata).map(([k, v]) => `${k} ${v}`).join(' ') : '';
+      const hay = normalizeText(
+        `${l.id} ${l.action} ${cat} ${sev} ${l.details} ${l.actorName} ${l.actorRole} ${l.actorUid} ${l.targetName || ''} ${l.targetType || ''} ${l.targetId || ''} ${l.clientInfo || ''} ${metaText}`
+      );
       return hay.includes(q);
     });
-  }, [auditLogs, auditSearch, auditActionFilter, auditRoleFilter]);
+  }, [
+    auditLogs,
+    auditSearch,
+    auditActionFilter,
+    auditRoleFilter,
+    auditCategoryFilter,
+    auditSeverityFilter,
+    auditConnectivityFilter,
+    auditDateFrom,
+    auditDateTo,
+  ]);
 
   return (
     <div className="space-y-6">
@@ -2320,14 +2445,14 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
       {isElderOrAdmin && (
         <div className="bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden">
           <div className="px-5 py-4 bg-[#F2F6FC] border-b border-[#DCE6F5] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <ShieldAlert className="w-4 h-4 text-[#0A2E6E]" />
+            <div className="flex items-center gap-2.5">
+              <ShieldAlert className="w-5 h-5 text-[#0A2E6E] shrink-0" />
               <div>
                 <h2 className="text-sm font-bold text-[#0A2E6E]">
-                  Auditoria Completa de Ações do Sistema (Admin & Mais Velhos)
+                  Auditoria Completa & Rastreabilidade do Sistema (Admin & Mais Velhos)
                 </h2>
                 <p className="text-[11px] text-slate-600">
-                  Registo imutável de cadastros, aprovações, finanças, documentos, histórias, eventos e exportações ({filteredAuditLogs.length} de {auditLogs.length}).
+                  Registo detalhado de sessões, cadastros, aprovações, finanças, documentos, histórias, eventos, sincronizações offline e segurança ({filteredAuditLogs.length} de {auditLogs.length}).
                 </p>
               </div>
             </div>
@@ -2360,43 +2485,140 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
             </div>
           </div>
 
-          <div className="p-4 border-b border-slate-100 bg-slate-50/70 grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={auditSearch}
-                onChange={(e) => setAuditSearch(e.target.value)}
-                placeholder="Pesquisar ação, utilizador ou detalhe..."
-                className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
-              />
+          {/* Audit Summary KPIs */}
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 p-4 border-b border-slate-100 bg-white">
+            <div className="p-2.5 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5]">
+              <p className="text-[10px] font-bold uppercase text-slate-500">Total Auditado</p>
+              <p className="text-lg font-extrabold text-[#0A2E6E] mt-0.5">{auditStats.total}</p>
             </div>
-            <select
-              value={auditActionFilter}
-              onChange={(e) => setAuditActionFilter(e.target.value)}
-              aria-label="Filtrar por tipo de ação"
-              className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
-            >
-              <option value="all">Todas as Ações ({auditActionTypes.length})</option>
-              {auditActionTypes.map((act) => (
-                <option key={act} value={act}>
-                  {act}
-                </option>
-              ))}
-            </select>
-            <select
-              value={auditRoleFilter}
-              onChange={(e) => setAuditRoleFilter(e.target.value)}
-              aria-label="Filtrar por cargo"
-              className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
-            >
-              <option value="all">Todos os Perfis / Cargos</option>
-              <option value="super_admin">Administrador Geral</option>
-              <option value="elder">Mais Velhos da Família</option>
-              <option value="treasurer">Tesouraria</option>
-              <option value="secretary">Secretariado</option>
-              <option value="member">Membro Familiar</option>
-            </select>
+            <div className="p-2.5 rounded-xl bg-red-50/70 border border-red-200">
+              <p className="text-[10px] font-bold uppercase text-red-700">Ações Críticas</p>
+              <p className="text-lg font-extrabold text-red-800 mt-0.5">{auditStats.criticalCount}</p>
+            </div>
+            <div className="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200">
+              <p className="text-[10px] font-bold uppercase text-amber-800">Alterações / Avisos</p>
+              <p className="text-lg font-extrabold text-amber-900 mt-0.5">{auditStats.warningCount}</p>
+            </div>
+            <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+              <p className="text-[10px] font-bold uppercase text-slate-600">Registos Offline</p>
+              <p className="text-lg font-extrabold text-slate-900 mt-0.5">{auditStats.offlineCount}</p>
+            </div>
+            <div className="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200 col-span-2 sm:col-span-1">
+              <p className="text-[10px] font-bold uppercase text-emerald-800">Utilizadores Ativos</p>
+              <p className="text-lg font-extrabold text-emerald-900 mt-0.5">{auditStats.uniqueActors}</p>
+            </div>
+          </div>
+
+          {/* Rich Multi-Criteria Filters */}
+          <div className="p-4 border-b border-slate-100 bg-slate-50/70 space-y-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={auditSearch}
+                  onChange={(e) => setAuditSearch(e.target.value)}
+                  placeholder="Pesquisar ação, utilizador, alvo ou detalhe..."
+                  className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                />
+              </div>
+              <select
+                value={auditCategoryFilter}
+                onChange={(e) => setAuditCategoryFilter(e.target.value)}
+                aria-label="Filtrar por módulo ou categoria"
+                className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+              >
+                <option value="all">Todas as Categorias / Módulos</option>
+                {(Object.keys(AUDIT_CATEGORY_LABELS) as AuditCategory[]).map((cat) => (
+                  <option key={cat} value={cat}>
+                    {AUDIT_CATEGORY_LABELS[cat]}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={auditSeverityFilter}
+                onChange={(e) => setAuditSeverityFilter(e.target.value)}
+                aria-label="Filtrar por severidade"
+                className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+              >
+                <option value="all">Todas as Severidades</option>
+                <option value="critical">Crítico / Segurança</option>
+                <option value="warning">Alteração / Atenção</option>
+                <option value="info">Informativo</option>
+              </select>
+              <select
+                value={auditActionFilter}
+                onChange={(e) => setAuditActionFilter(e.target.value)}
+                aria-label="Filtrar por tipo de ação"
+                className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+              >
+                <option value="all">Todas as Ações ({auditActionTypes.length})</option>
+                {auditActionTypes.map((act) => (
+                  <option key={act} value={act}>
+                    {act}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 items-center">
+              <select
+                value={auditRoleFilter}
+                onChange={(e) => setAuditRoleFilter(e.target.value)}
+                aria-label="Filtrar por cargo"
+                className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+              >
+                <option value="all">Todos os Perfis / Cargos</option>
+                <option value="super_admin">Administrador Geral</option>
+                <option value="elder">Mais Velhos da Família</option>
+                <option value="treasurer">Tesouraria</option>
+                <option value="secretary">Secretariado</option>
+                <option value="member">Membro Familiar</option>
+              </select>
+              <select
+                value={auditConnectivityFilter}
+                onChange={(e) => setAuditConnectivityFilter(e.target.value)}
+                aria-label="Filtrar por modo de ligação"
+                className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+              >
+                <option value="all">Online & Offline</option>
+                <option value="online">Apenas Online</option>
+                <option value="offline">Apenas Offline</option>
+              </select>
+              <input
+                type="date"
+                value={auditDateFrom}
+                onChange={(e) => setAuditDateFrom(e.target.value)}
+                aria-label="Data inicial"
+                title="Data inicial"
+                className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+              />
+              <input
+                type="date"
+                value={auditDateTo}
+                onChange={(e) => setAuditDateTo(e.target.value)}
+                aria-label="Data final"
+                title="Data final"
+                className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setAuditSearch('');
+                  setAuditActionFilter('all');
+                  setAuditRoleFilter('all');
+                  setAuditCategoryFilter('all');
+                  setAuditSeverityFilter('all');
+                  setAuditConnectivityFilter('all');
+                  setAuditDateFrom('');
+                  setAuditDateTo('');
+                }}
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100"
+              >
+                <Filter className="w-3.5 h-3.5" />
+                <span>Limpar Filtros</span>
+              </button>
+            </div>
           </div>
 
           {filteredAuditLogs.length === 0 ? (
@@ -2404,46 +2626,249 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
               Nenhuma ação encontrada para os filtros selecionados.
             </div>
           ) : (
-            <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+            <div className="divide-y divide-slate-100 max-h-[28rem] overflow-y-auto">
               {filteredAuditLogs.map((log) => {
-                const sec = (log.createdAt as { seconds?: number } | undefined)?.seconds;
-                const timeStr = sec
-                  ? new Date(sec * 1000).toLocaleString('pt-PT', {
+                const tsMs = getAuditTimestampMs(log);
+                const timeStr = tsMs
+                  ? new Date(tsMs).toLocaleString('pt-PT', {
                       day: '2-digit',
                       month: '2-digit',
                       year: 'numeric',
                       hour: '2-digit',
                       minute: '2-digit',
+                      second: '2-digit',
                     })
                   : 'Sessão atual';
+                const cat = log.category || inferAuditCategory(log.action);
+                const sev = log.severity || inferAuditSeverity(log.action);
+                const sevMeta = AUDIT_SEVERITY_META[sev];
+                const isOfflineLog = log.connectivity === 'offline';
+
                 return (
                   <div
                     key={log.id}
-                    className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs hover:bg-slate-50"
+                    className="px-5 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 text-xs hover:bg-slate-50/90"
                   >
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      <Activity className="w-3.5 h-3.5 text-[#155EEF] mt-0.5 shrink-0" />
-                      <div className="min-w-0">
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                      <Activity
+                        className={`w-4 h-4 mt-0.5 shrink-0 ${
+                          sev === 'critical'
+                            ? 'text-red-600'
+                            : sev === 'warning'
+                            ? 'text-amber-600'
+                            : 'text-[#155EEF]'
+                        }`}
+                      />
+                      <div className="min-w-0 space-y-1 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="px-1.5 py-0.5 rounded bg-[#DCEEFF] text-[#0A2E6E] font-bold text-[10px]">
                             {log.action}
                           </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded border font-semibold text-[10px] ${sevMeta.badgeClass}`}
+                          >
+                            {sevMeta.label}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium text-[10px]">
+                            {AUDIT_CATEGORY_LABELS[cat] || cat}
+                          </span>
+                          {isOfflineLog && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-semibold text-[10px]">
+                              <WifiOff className="w-2.5 h-2.5" />
+                              Offline
+                            </span>
+                          )}
                           <span className="text-[11px] text-slate-400 font-mono">{timeStr}</span>
                         </div>
-                        <p className="text-slate-700 mt-0.5 break-words">{log.details}</p>
+                        <p className="text-slate-800 break-words leading-snug">{log.details}</p>
+                        {(log.targetName || log.targetId || log.clientInfo) && (
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500">
+                            {log.targetName && (
+                              <span>
+                                Alvo: <strong className="text-slate-700">{log.targetName}</strong>
+                              </span>
+                            )}
+                            {log.targetId && (
+                              <span className="font-mono text-[10px] text-slate-400">
+                                ID: {log.targetId}
+                              </span>
+                            )}
+                            {log.clientInfo && (
+                              <span className="inline-flex items-center gap-1 text-slate-500">
+                                <Laptop className="w-3 h-3" />
+                                {log.clientInfo}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0 text-[11px] text-slate-500 pl-6 sm:pl-0">
-                      <span className="font-semibold text-[#0A2E6E]">{log.actorName}</span>
-                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
-                        {ROLE_LABELS[log.actorRole] || log.actorRole}
-                      </span>
+
+                    <div className="flex items-center justify-between lg:justify-end gap-2 shrink-0 text-[11px] text-slate-500 pl-6 lg:pl-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-semibold text-[#0A2E6E]">{log.actorName}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                          {ROLE_LABELS[log.actorRole] || log.actorRole}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedAuditLog(log)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#DCE6F5] bg-white text-[#0A2E6E] font-semibold hover:bg-blue-50"
+                      >
+                        <Eye className="w-3 h-3" />
+                        <span>Detalhes</span>
+                      </button>
                     </div>
                   </div>
                 );
               })}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Detailed Audit Inspection Modal */}
+      {selectedAuditLog && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setSelectedAuditLog(null)}
+        >
+          <div
+            className="bg-white border border-[#DCE6F5] rounded-2xl max-w-2xl w-full shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-[#F2F6FC] border-b border-[#DCE6F5] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldAlert className="w-5 h-5 text-[#0A2E6E] shrink-0" />
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-[#0A2E6E] truncate">
+                    Detalhes Completos da Auditoria
+                  </h3>
+                  <p className="text-[11px] text-slate-500 font-mono truncate">
+                    {selectedAuditLog.id}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedAuditLog(null)}
+                aria-label="Fechar detalhes da auditoria"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs max-h-[75vh] overflow-y-auto">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-1 rounded bg-[#DCEEFF] text-[#0A2E6E] font-bold">
+                  {selectedAuditLog.action}
+                </span>
+                <span
+                  className={`px-2 py-1 rounded border font-semibold ${
+                    AUDIT_SEVERITY_META[
+                      selectedAuditLog.severity || inferAuditSeverity(selectedAuditLog.action)
+                    ].badgeClass
+                  }`}
+                >
+                  {
+                    AUDIT_SEVERITY_META[
+                      selectedAuditLog.severity || inferAuditSeverity(selectedAuditLog.action)
+                    ].label
+                  }
+                </span>
+                <span className="px-2 py-1 rounded bg-slate-100 text-slate-700 font-medium">
+                  {AUDIT_CATEGORY_LABELS[
+                    selectedAuditLog.category || inferAuditCategory(selectedAuditLog.action)
+                  ] || selectedAuditLog.category}
+                </span>
+                <span
+                  className={`px-2 py-1 rounded font-semibold ${
+                    selectedAuditLog.connectivity === 'offline'
+                      ? 'bg-amber-100 text-amber-900'
+                      : 'bg-emerald-50 text-emerald-800'
+                  }`}
+                >
+                  {selectedAuditLog.connectivity === 'offline' ? 'Registado Offline' : 'Registado Online'}
+                </span>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                <p className="text-[11px] font-bold uppercase text-slate-500">Descrição da Operação</p>
+                <p className="text-sm text-slate-800 leading-relaxed">{selectedAuditLog.details}</p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="p-3 rounded-xl border border-slate-200 space-y-1">
+                  <p className="text-[10px] font-bold uppercase text-slate-500">Responsável</p>
+                  <p className="font-bold text-[#0A2E6E]">{selectedAuditLog.actorName}</p>
+                  <p className="text-slate-600">
+                    Cargo: {ROLE_LABELS[selectedAuditLog.actorRole] || selectedAuditLog.actorRole}
+                  </p>
+                  <p className="font-mono text-[11px] text-slate-400 break-all">
+                    UID: {selectedAuditLog.actorUid}
+                  </p>
+                </div>
+                <div className="p-3 rounded-xl border border-slate-200 space-y-1">
+                  <p className="text-[10px] font-bold uppercase text-slate-500">Data, Hora & Dispositivo</p>
+                  <p className="font-bold text-slate-800">
+                    {getAuditTimestampMs(selectedAuditLog)
+                      ? new Date(getAuditTimestampMs(selectedAuditLog)).toLocaleString('pt-PT', {
+                          dateStyle: 'full',
+                          timeStyle: 'medium',
+                        })
+                      : 'Sessão atual'}
+                  </p>
+                  <p className="text-slate-600">
+                    Origem: {selectedAuditLog.clientInfo || 'Não registada'}
+                  </p>
+                </div>
+              </div>
+
+              {(selectedAuditLog.targetName || selectedAuditLog.targetType || selectedAuditLog.targetId) && (
+                <div className="p-3 rounded-xl border border-slate-200 space-y-1">
+                  <p className="text-[10px] font-bold uppercase text-slate-500">Entidade / Registo Alvo</p>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-700">
+                    {selectedAuditLog.targetType && (
+                      <span>
+                        Tipo: <strong>{selectedAuditLog.targetType}</strong>
+                      </span>
+                    )}
+                    {selectedAuditLog.targetName && (
+                      <span>
+                        Nome: <strong>{selectedAuditLog.targetName}</strong>
+                      </span>
+                    )}
+                    {selectedAuditLog.targetId && (
+                      <span className="font-mono text-[11px] text-slate-500">
+                        ID: {selectedAuditLog.targetId}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {selectedAuditLog.metadata && Object.keys(selectedAuditLog.metadata).length > 0 && (
+                <div className="p-3 rounded-xl border border-slate-200 space-y-2">
+                  <p className="text-[10px] font-bold uppercase text-slate-500">
+                    Metadados Técnicos e Parâmetros
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {Object.entries(selectedAuditLog.metadata).map(([k, v]) => (
+                      <div
+                        key={k}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-100 flex items-center justify-between gap-2"
+                      >
+                        <span className="font-semibold text-slate-600">{k}</span>
+                        <span className="font-mono text-slate-800 truncate">{String(v)}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
 

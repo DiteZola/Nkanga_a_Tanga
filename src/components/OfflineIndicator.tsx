@@ -1,15 +1,24 @@
-import React from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
   CloudUpload,
   DownloadCloud,
+  GripVertical,
   RefreshCw,
+  RotateCcw,
   WifiOff,
   X,
 } from 'lucide-react';
 import { usePWAUpdate } from '../hooks/usePWAUpdate';
 import { useSyncQueue } from '../lib/offlineSyncQueue';
+
+const WIDGET_POS_KEY = 'nkanga_offline_widget_pos_v1';
+
+interface WidgetPosition {
+  x: number;
+  y: number;
+}
 
 function formatSyncTime(ts: number | null): string {
   if (!ts) return '';
@@ -21,6 +30,31 @@ function formatSyncTime(ts: number | null): string {
   } catch {
     return '';
   }
+}
+
+function readSavedPosition(): WidgetPosition | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(WIDGET_POS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<WidgetPosition>;
+    if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
+      return { x: parsed.x, y: parsed.y };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function clampToViewport(pos: WidgetPosition, width: number, height: number): WidgetPosition {
+  if (typeof window === 'undefined') return pos;
+  const maxX = Math.max(8, window.innerWidth - width - 8);
+  const maxY = Math.max(8, window.innerHeight - height - 8);
+  return {
+    x: Math.min(Math.max(8, pos.x), maxX),
+    y: Math.min(Math.max(8, pos.y), maxY),
+  };
 }
 
 export const OfflineIndicator: React.FC = () => {
@@ -35,23 +69,167 @@ export const OfflineIndicator: React.FC = () => {
   } = useSyncQueue();
   const { needRefresh, updating, remoteVersion, applyUpdate } = usePWAUpdate();
 
-  const showOfflineBar = !isOnline || pendingCount > 0 || syncState === 'syncing';
+  const [offlineBarDismissed, setOfflineBarDismissed] = useState(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [position, setPosition] = useState<WidgetPosition | null>(() => readSavedPosition());
+  const [isDragging, setIsDragging] = useState(false);
 
-  if (!showOfflineBar && !needRefresh && !toast) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const dragStateRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const prevOnlineRef = useRef(isOnline);
+  const prevPendingRef = useRef(pendingCount);
+
+  // Re-open offline notice if connectivity drops again or new pending items arrive while offline
+  useEffect(() => {
+    if (prevOnlineRef.current && !isOnline) {
+      setOfflineBarDismissed(false);
+    }
+    if (!isOnline && pendingCount > prevPendingRef.current) {
+      setOfflineBarDismissed(false);
+    }
+    if (isOnline && pendingCount === 0 && syncState !== 'syncing') {
+      setOfflineBarDismissed(false);
+    }
+    prevOnlineRef.current = isOnline;
+    prevPendingRef.current = pendingCount;
+  }, [isOnline, pendingCount, syncState]);
+
+  useEffect(() => {
+    if (!needRefresh) {
+      setUpdateBannerDismissed(false);
+    }
+  }, [needRefresh]);
+
+  // Keep custom position clamped inside viewport on window resize
+  useEffect(() => {
+    if (!position || typeof window === 'undefined') return;
+    const handleResize = () => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      const width = rect?.width || 340;
+      const height = rect?.height || 80;
+      setPosition((prev) => (prev ? clampToViewport(prev, width, height) : null));
+    };
+    handleResize();
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [position !== null]);
+
+  const handleDragPointerDown = useCallback((e: React.PointerEvent<HTMLElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, input')) return;
+
+    const el = containerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    e.preventDefault();
+    dragStateRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: rect.left,
+      originY: rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+    setIsDragging(true);
+  }, []);
+
+  useEffect(() => {
+    if (!isDragging) return;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const drag = dragStateRef.current;
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      const dx = e.clientX - drag.startX;
+      const dy = e.clientY - drag.startY;
+      const next = clampToViewport(
+        { x: drag.originX + dx, y: drag.originY + dy },
+        drag.width,
+        drag.height
+      );
+      setPosition(next);
+    };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      const drag = dragStateRef.current;
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      dragStateRef.current = null;
+      setIsDragging(false);
+      setPosition((current) => {
+        if (current) {
+          try {
+            localStorage.setItem(WIDGET_POS_KEY, JSON.stringify(current));
+          } catch {
+            // Ignore storage errors
+          }
+        }
+        return current;
+      });
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+    };
+  }, [isDragging]);
+
+  const resetPosition = () => {
+    setPosition(null);
+    try {
+      localStorage.removeItem(WIDGET_POS_KEY);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const showOfflineBar =
+    !offlineBarDismissed && (!isOnline || pendingCount > 0 || syncState === 'syncing');
+  const showUpdateBanner = needRefresh && !updateBannerDismissed;
+
+  if (!showOfflineBar && !showUpdateBanner && !toast) {
     return null;
   }
 
   const timeLabel = formatSyncTime(lastSyncedAt);
 
   return (
-    <div className="fixed bottom-4 right-4 z-[60] flex flex-col gap-2 max-w-sm">
-      {needRefresh && (
+    <div
+      ref={containerRef}
+      style={
+        position
+          ? {
+              left: `${position.x}px`,
+              top: `${position.y}px`,
+              right: 'auto',
+              bottom: 'auto',
+            }
+          : undefined
+      }
+      className={`fixed z-[60] flex flex-col gap-2 w-[calc(100vw-1.5rem)] max-w-sm select-none ${
+        position ? '' : 'bottom-4 right-4'
+      } ${isDragging ? 'cursor-grabbing' : ''}`}
+    >
+      {showUpdateBanner && (
         <div
           role="alert"
-          className="rounded-xl border-2 border-[#F4B400] bg-[#0A2E6E] px-3.5 py-3 text-xs font-medium text-white shadow-2xl backdrop-blur-md"
+          onPointerDown={handleDragPointerDown}
+          className="rounded-xl border-2 border-[#F4B400] bg-[#0A2E6E] px-3 py-2.5 text-xs font-medium text-white shadow-2xl backdrop-blur-md cursor-grab active:cursor-grabbing touch-none"
         >
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex items-start justify-between gap-2">
             <div className="flex items-start gap-2 min-w-0">
+              <GripVertical className="h-4 w-4 shrink-0 text-blue-200/70 mt-0.5" />
               <DownloadCloud className="h-4 w-4 shrink-0 text-[#F4B400] mt-0.5" />
               <div className="min-w-0">
                 <p className="font-bold text-white leading-tight">
@@ -63,14 +241,25 @@ export const OfflineIndicator: React.FC = () => {
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              disabled={updating}
-              onClick={() => void applyUpdate()}
-              className="shrink-0 rounded-lg bg-[#F4B400] px-2.5 py-1.5 text-[11px] font-bold text-[#0A2E6E] hover:bg-amber-300 disabled:opacity-60"
-            >
-              {updating ? 'A atualizar...' : 'Atualizar'}
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                disabled={updating}
+                onClick={() => void applyUpdate()}
+                className="rounded-lg bg-[#F4B400] px-2.5 py-1.5 text-[11px] font-bold text-[#0A2E6E] hover:bg-amber-300 disabled:opacity-60"
+              >
+                {updating ? 'A atualizar...' : 'Atualizar'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setUpdateBannerDismissed(true)}
+                aria-label="Fechar aviso de atualização"
+                title="Fechar aviso"
+                className="p-1 rounded text-blue-200 hover:text-white hover:bg-white/10"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -79,7 +268,8 @@ export const OfflineIndicator: React.FC = () => {
         <div
           role="status"
           aria-live="polite"
-          className={`rounded-xl border px-3.5 py-2.5 shadow-xl backdrop-blur-md text-xs text-white flex items-start justify-between gap-2.5 ${
+          onPointerDown={handleDragPointerDown}
+          className={`rounded-xl border px-3 py-2.5 shadow-xl backdrop-blur-md text-xs text-white flex items-start justify-between gap-2 cursor-grab active:cursor-grabbing touch-none ${
             toast.variant === 'synced'
               ? 'bg-emerald-900/95 border-emerald-400/50'
               : toast.variant === 'error'
@@ -89,7 +279,8 @@ export const OfflineIndicator: React.FC = () => {
               : 'bg-[#0A2E6E]/95 border-blue-400/50'
           }`}
         >
-          <div className="flex items-start gap-2.5 min-w-0">
+          <div className="flex items-start gap-2 min-w-0">
+            <GripVertical className="w-3.5 h-3.5 text-white/50 shrink-0 mt-0.5" />
             {toast.variant === 'synced' ? (
               <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0 mt-0.5" />
             ) : toast.variant === 'error' ? (
@@ -108,7 +299,8 @@ export const OfflineIndicator: React.FC = () => {
             type="button"
             onClick={dismissToast}
             aria-label="Fechar aviso"
-            className="p-0.5 rounded text-white/70 hover:text-white shrink-0"
+            title="Fechar aviso"
+            className="p-1 rounded text-white/70 hover:text-white hover:bg-white/10 shrink-0"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -119,7 +311,9 @@ export const OfflineIndicator: React.FC = () => {
         <div
           role="status"
           aria-live="polite"
-          className="rounded-xl border px-3.5 py-2.5 shadow-lg backdrop-blur-md transition-all"
+          onPointerDown={handleDragPointerDown}
+          title="Arraste para mover esta mensagem para qualquer parte do ecrã"
+          className="rounded-xl border px-3 py-2.5 shadow-lg backdrop-blur-md transition-shadow cursor-grab active:cursor-grabbing touch-none"
           style={{
             backgroundColor: !isOnline
               ? 'rgba(15, 23, 42, 0.94)'
@@ -129,12 +323,13 @@ export const OfflineIndicator: React.FC = () => {
               : 'rgba(96, 165, 250, 0.5)',
           }}
         >
-          <div className="flex items-center justify-between gap-2.5 text-xs font-medium text-white">
-            <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs font-medium text-white">
+            <div className="flex items-center gap-2 min-w-0">
+              <GripVertical className="h-4 w-4 shrink-0 text-white/55" />
               {!isOnline ? (
                 <>
                   <WifiOff className="h-4 w-4 shrink-0 text-amber-400" />
-                  <span>
+                  <span className="leading-snug">
                     Modo offline ativo ·{' '}
                     {pendingCount > 0
                       ? `${pendingCount} na fila de sincronização`
@@ -145,23 +340,45 @@ export const OfflineIndicator: React.FC = () => {
               ) : (
                 <>
                   <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-blue-300" />
-                  <span>
+                  <span className="leading-snug">
                     A sincronizar {pendingCount > 0 ? `${pendingCount} registo(s)` : 'dados'} com a nuvem...
                   </span>
                 </>
               )}
             </div>
 
-            {isOnline && syncState !== 'syncing' && (
+            <div className="flex items-center gap-1 shrink-0">
+              {isOnline && syncState !== 'syncing' && (
+                <button
+                  type="button"
+                  onClick={() => void syncNow()}
+                  title="Forçar sincronização agora"
+                  className="rounded-md bg-white/15 px-2 py-1 text-[11px] font-bold text-white hover:bg-white/25 transition-colors"
+                >
+                  Sincronizar
+                </button>
+              )}
+              {position && (
+                <button
+                  type="button"
+                  onClick={resetPosition}
+                  aria-label="Repor posição original"
+                  title="Repor posição original"
+                  className="p-1 rounded text-white/65 hover:text-white hover:bg-white/10 transition-colors"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => void syncNow()}
-                title="Forçar sincronização agora"
-                className="shrink-0 rounded-md bg-white/15 px-2 py-1 text-[11px] font-bold text-white hover:bg-white/25 transition-colors"
+                onClick={() => setOfflineBarDismissed(true)}
+                aria-label="Fechar mensagem offline"
+                title="Fechar mensagem"
+                className="p-1 rounded text-white/75 hover:text-white hover:bg-white/10 transition-colors"
               >
-                Sincronizar
+                <X className="w-3.5 h-3.5" />
               </button>
-            )}
+            </div>
           </div>
         </div>
       )}

@@ -239,12 +239,24 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
             : decision === 'revoked'
             ? 'REVOGAR_FICHEIRO_PDF'
             : 'RECUSAR_FICHEIRO_PDF',
+        category: 'documentos' as const,
+        severity: decision === 'approved' ? ('warning' as const) : ('critical' as const),
+        targetType: 'file_request',
+        targetName: req.requesterName,
         targetId: req.requesterUid,
+        connectivity: isOnlineSession() ? ('online' as const) : ('offline' as const),
+        clientTimestampMs: Date.now(),
+        metadata: {
+          requestId: req.id,
+          decision,
+          durationHours: decision === 'approved' ? durationHours : 0,
+          scope: req.fileScope,
+        },
         details: sanitizeField(
           `${req.requesterName} — ${req.reason} (${
             decision === 'approved' ? `${durationHours}h` : decision
           })`,
-          400
+          600
         ),
       };
 

@@ -325,15 +325,24 @@ export function exportAuditLogsExcel(logs: SecurityAuditLog[]) {
   const wb = XLSX.utils.book_new();
   const rows = logs.map((l) => {
     const sec = (l.createdAt as { seconds?: number } | undefined)?.seconds;
-    const dateStr = sec ? new Date(sec * 1000).toLocaleString('pt-PT') : 'Recente';
+    const tsMs = sec ? sec * 1000 : l.clientTimestampMs;
+    const dateStr = tsMs ? new Date(tsMs).toLocaleString('pt-PT') : 'Recente';
     return {
+      ID_Registo: l.id,
       Data_Hora: dateStr,
+      Categoria: l.category || 'geral',
+      Severidade: l.severity || 'info',
       Acao: l.action,
       Detalhes: l.details,
+      Tipo_Alvo: l.targetType || '',
+      Nome_Alvo: l.targetName || '',
+      Alvo_ID: l.targetId || '',
       Responsavel: l.actorName,
       Cargo: l.actorRole,
       UID_Responsavel: l.actorUid,
-      Alvo_ID: l.targetId || '',
+      Modo_Ligacao: l.connectivity || 'online',
+      Dispositivo: l.clientInfo || '',
+      Metadados: l.metadata ? JSON.stringify(l.metadata) : '',
     };
   });
   const ws = XLSX.utils.json_to_sheet(rows.length > 0 ? rows : [{ Acao: 'Sem registos' }]);
