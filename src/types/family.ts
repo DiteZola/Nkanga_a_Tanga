@@ -126,6 +126,9 @@ export interface UserAccount {
   photoUrl?: string;
   linkedMemberId?: string;
   approvedBy?: string;
+  treasuryAccessRevoked?: boolean;
+  treasuryAccessRevokedBy?: string;
+  treasuryAccessRevokedAt?: unknown;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -146,6 +149,9 @@ export interface MemberDirectoryEntry {
   isOnline?: boolean;
   lastSeenAt?: unknown;
   status: 'active' | 'suspended';
+  treasuryAccessRevoked?: boolean;
+  treasuryAccessRevokedBy?: string;
+  treasuryAccessRevokedAt?: unknown;
   updatedAt?: unknown;
 }
 

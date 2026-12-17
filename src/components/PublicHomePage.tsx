@@ -2,11 +2,9 @@ import React, { useState } from 'react';
 import {
   Calendar,
   DownloadCloud,
-  Heart,
   Image as ImageIcon,
   LogIn,
   MapPin,
-  MessageCircle,
   ShieldCheck,
   UserPlus,
   X,
@@ -215,56 +213,30 @@ export const PublicHomePage: React.FC<PublicHomePageProps> = ({
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
               {highlights.map((item) => {
-                const gallery =
+                const rawGallery =
                   item.imageUrls && item.imageUrls.length > 0
                     ? item.imageUrls
-                    : [item.imageUrl];
+                    : item.imageUrl
+                      ? [item.imageUrl]
+                      : [];
+                const gallery = Array.from(
+                  new Set(rawGallery.map((u) => (u || '').trim()).filter(Boolean))
+                );
+                if (gallery.length === 0) return null;
                 return (
                   <article
                     key={item.id}
-                    className="bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden flex flex-col justify-between"
+                    className="bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden p-2 shadow-xs"
                   >
-                    <div>
-                      <div className="p-2 pb-0">
-                        <PhotoGalleryGrid
-                          photos={gallery}
-                          altPrefix={item.title}
-                          compact
-                          onPhotoClick={(idx) => {
-                            setLightboxImages(gallery);
-                            setLightboxIdx(idx);
-                          }}
-                        />
-                      </div>
-
-                      <div className="p-5 space-y-2">
-                        <h3 className="font-bold text-[#0A2E6E] text-base">
-                          {item.title}
-                        </h3>
-                        <p className="text-sm text-slate-600 leading-relaxed">
-                          {item.caption}
-                        </p>
-                        {item.featuredComment && (
-                          <div className="pt-2 border-t border-slate-100 text-xs text-slate-600 italic">
-                            “{item.featuredComment}”
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="px-5 py-3 bg-[#F2F6FC] border-t border-[#DCE6F5] flex items-center justify-between text-xs text-slate-600">
-                      <div className="flex items-center gap-4 tabular-nums">
-                        <span className="inline-flex items-center gap-1 font-semibold text-[#0A2E6E]">
-                          <Heart className="w-3.5 h-3.5 text-[#F4B400]" />
-                          {item.reactionsCount} reações
-                        </span>
-                        <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
-                          <MessageCircle className="w-3.5 h-3.5 text-[#155EEF]" />
-                          {item.commentsCount} comentários
-                        </span>
-                      </div>
-                      <span className="text-slate-500">Por {item.authorName}</span>
-                    </div>
+                    <PhotoGalleryGrid
+                      photos={gallery}
+                      altPrefix="Fotografia familiar"
+                      compact
+                      onPhotoClick={(idx) => {
+                        setLightboxImages(gallery);
+                        setLightboxIdx(idx);
+                      }}
+                    />
                   </article>
                 );
               })}

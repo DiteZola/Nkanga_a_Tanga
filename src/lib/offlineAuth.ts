@@ -292,10 +292,19 @@ export async function verifyOfflineAuthCredential(
   };
 }
 
+function compactUrlForLocalStorage(url?: string): string | undefined {
+  if (!url) return undefined;
+  if (url.startsWith('data:') && url.length > 1500) return undefined;
+  return url;
+}
+
 function sanitizeAccountForStorage(account: UserAccount): UserAccount {
   const copy = { ...account };
   delete copy.createdAt;
   delete copy.updatedAt;
+  copy.photoUrl = compactUrlForLocalStorage(copy.photoUrl);
+  copy.fatherPhotoUrl = compactUrlForLocalStorage(copy.fatherPhotoUrl);
+  copy.motherPhotoUrl = compactUrlForLocalStorage(copy.motherPhotoUrl);
   return copy;
 }
 

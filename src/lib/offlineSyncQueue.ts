@@ -12,9 +12,12 @@ import {
 } from 'firebase/firestore';
 import { auth, db, ensureFreshAuthToken, isPermissionDeniedError } from './firebase';
 import {
+  openOfflineIDB,
+  REPLAY_STORE,
   readLastSyncedTimestamp,
   readOfflineSnapshot,
   recordLastSyncedNow,
+  serializeOfflineValue,
   writeOfflineSnapshot,
 } from './offlineCache';
 
@@ -61,8 +64,8 @@ export interface SyncSnapshot {
 }
 
 const STORAGE_KEY = 'nkanga_sync_queue_v1';
-const REPLAY_STORAGE_KEY = 'nkanga_offline_replay_v1';
-const MAX_STORED_ITEMS = 30;
+const LEGACY_REPLAY_STORAGE_KEY = 'nkanga_offline_replay_v1';
+const MAX_STORED_ITEMS = 15;
 const MAX_REPLAY_ITEMS = 80;
 const FAMILY_ID_CONST = 'ne-nkanga';
 
@@ -84,7 +87,9 @@ const OWNER_UID_FIELDS_ON_SET = [
 ] as const;
 
 let queueItems: SyncQueueItem[] = loadStoredQueue();
-let replayOps: OfflineReplayOperation[] = loadStoredReplayOps();
+let replayOps: OfflineReplayOperation[] = [];
+let replayHydrated = false;
+let replayHydrationPromise: Promise<void> | null = null;
 let isOnlineState = typeof navigator !== 'undefined' ? navigator.onLine : true;
 let syncStateValue: 'idle' | 'syncing' | 'synced' = 'idle';
 let lastSyncedAtValue: number | null = readLastSyncedTimestamp();
@@ -98,6 +103,7 @@ let replayingInFlight = false;
 const listeners = new Set<() => void>();
 
 function loadStoredQueue(): SyncQueueItem[] {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return [];
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return [];
@@ -110,31 +116,115 @@ function loadStoredQueue(): SyncQueueItem[] {
 }
 
 function persistQueue() {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(queueItems.slice(0, MAX_STORED_ITEMS)));
+    const compact = queueItems.slice(0, MAX_STORED_ITEMS).map((item) => ({
+      id: item.id,
+      label: String(item.label || '').slice(0, 80),
+      target: String(item.target || '').slice(0, 80),
+      status: item.status,
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+      ...(item.error ? { error: String(item.error).slice(0, 120) } : {}),
+    }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(compact));
   } catch {
     // Ignore quota errors
   }
 }
 
-function loadStoredReplayOps(): OfflineReplayOperation[] {
+async function persistReplayOpsToIDB(ops: OfflineReplayOperation[]): Promise<void> {
+  const db = await openOfflineIDB();
+  if (!db) return;
   try {
-    const raw = localStorage.getItem(REPLAY_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.slice(0, MAX_REPLAY_ITEMS);
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(REPLAY_STORE, 'readwrite');
+      const store = tx.objectStore(REPLAY_STORE);
+      store.clear();
+      for (const op of ops.slice(-MAX_REPLAY_ITEMS)) {
+        const cleanOp = serializeOfflineValue(op);
+        if (cleanOp && typeof cleanOp === 'object') {
+          store.put(cleanOp);
+        }
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
   } catch {
-    return [];
+    // Ignore IDB errors
   }
 }
 
 function persistReplayOps() {
-  try {
-    localStorage.setItem(REPLAY_STORAGE_KEY, JSON.stringify(replayOps.slice(0, MAX_REPLAY_ITEMS)));
-  } catch {
-    // Ignore quota errors
+  if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+    try {
+      localStorage.removeItem(LEGACY_REPLAY_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
   }
+  void persistReplayOpsToIDB(replayOps);
+}
+
+export async function hydrateReplayQueueFromIDB(): Promise<void> {
+  if (replayHydrated) return;
+  if (replayHydrationPromise) return replayHydrationPromise;
+
+  replayHydrationPromise = (async () => {
+    let legacyOps: OfflineReplayOperation[] = [];
+    if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+      try {
+        const raw = localStorage.getItem(LEGACY_REPLAY_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            legacyOps = parsed.slice(-MAX_REPLAY_ITEMS);
+          }
+          localStorage.removeItem(LEGACY_REPLAY_STORAGE_KEY);
+        }
+      } catch {
+        try {
+          localStorage.removeItem(LEGACY_REPLAY_STORAGE_KEY);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+
+    const idb = await openOfflineIDB();
+    let storedOps: OfflineReplayOperation[] = [];
+    if (idb) {
+      try {
+        storedOps = await new Promise<OfflineReplayOperation[]>((resolve) => {
+          const tx = idb.transaction(REPLAY_STORE, 'readonly');
+          const req = tx.objectStore(REPLAY_STORE).getAll();
+          req.onsuccess = () =>
+            resolve(Array.isArray(req.result) ? (req.result as OfflineReplayOperation[]) : []);
+          req.onerror = () => resolve([]);
+        });
+      } catch {
+        storedOps = [];
+      }
+    }
+
+    const mergedById = new Map<string, OfflineReplayOperation>();
+    for (const op of [...storedOps, ...legacyOps, ...replayOps]) {
+      if (op && typeof op.id === 'string') {
+        mergedById.set(op.id, op);
+      }
+    }
+    replayOps = Array.from(mergedById.values())
+      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+      .slice(-MAX_REPLAY_ITEMS);
+    replayHydrated = true;
+
+    if (legacyOps.length > 0) {
+      await persistReplayOpsToIDB(replayOps);
+    }
+    notify();
+  })();
+
+  return replayHydrationPromise;
 }
 
 function notify() {
@@ -296,6 +386,7 @@ async function executeReplayOp(op: OfflineReplayOperation, currentUid: string): 
 }
 
 export async function replayOfflineMutationsNow(): Promise<number> {
+  await hydrateReplayQueueFromIDB();
   if (replayingInFlight || replayOps.length === 0) return 0;
   if (typeof navigator !== 'undefined' && !navigator.onLine) return 0;
 
@@ -493,6 +584,7 @@ export async function syncPendingWritesNow(): Promise<boolean> {
   notify();
 
   try {
+    await hydrateReplayQueueFromIDB();
     await ensureFreshAuthToken(false);
     if (auth.currentUser && replayOps.length > 0) {
       await replayOfflineMutationsNow();

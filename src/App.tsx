@@ -193,6 +193,15 @@ function cacheUserAccount(account: UserAccount | null) {
     const safeCopy = { ...account };
     delete safeCopy.createdAt;
     delete safeCopy.updatedAt;
+    if (safeCopy.photoUrl?.startsWith('data:') && safeCopy.photoUrl.length > 1500) {
+      delete safeCopy.photoUrl;
+    }
+    if (safeCopy.fatherPhotoUrl?.startsWith('data:') && safeCopy.fatherPhotoUrl.length > 1500) {
+      delete safeCopy.fatherPhotoUrl;
+    }
+    if (safeCopy.motherPhotoUrl?.startsWith('data:') && safeCopy.motherPhotoUrl.length > 1500) {
+      delete safeCopy.motherPhotoUrl;
+    }
     localStorage.setItem(`${CACHED_ACCOUNT_PREFIX}${account.uid}`, JSON.stringify(safeCopy));
     cacheUserAccountLocally(safeCopy);
     saveOfflineSession(safeCopy);
@@ -988,6 +997,51 @@ function FamilyPlatformApp() {
         case 'familySettings': {
           const next = readOfflineSnapshot<FamilySettings>('familySettings');
           if (next) setSettings(next);
+          break;
+        }
+        case '__all__': {
+          const mems = readOfflineSnapshot<FamilyMember[]>('members');
+          if (mems) setMembers(mems);
+          const dir = readOfflineSnapshot<MemberDirectoryEntry[]>('memberDirectory');
+          if (dir) setDirectory(dir);
+          const pos = readOfflineSnapshot<SocialPost[]>('posts');
+          if (pos) setPosts(pos);
+          const cons = readOfflineSnapshot<Contribution[]>('contributions');
+          if (cons) setContributions(cons);
+          const exps = readOfflineSnapshot<Expense[]>('expenses');
+          if (exps) setExpenses(exps);
+          const lns = readOfflineSnapshot<FamilyLoan[]>('loans');
+          if (lns) setLoans(lns);
+          const ents = readOfflineSnapshot<FamilyEnterprise[]>('enterprises');
+          if (ents) setEnterprises(ents);
+          const evs = readOfflineSnapshot<FamilyEvent[]>('events');
+          if (evs) setEvents(evs);
+          const sts = readOfflineSnapshot<FamilyStory[]>('stories');
+          if (sts) setStories(sts);
+          const docs = readOfflineSnapshot<FamilyDocument[]>('documents');
+          if (docs) setDocuments(docs);
+          const mDocs = readOfflineSnapshot<MemberUploadedDocument[]>('memberDocuments');
+          if (mDocs) setMemberDocuments(mDocs);
+          const kins = readOfflineSnapshot<KinshipAssertion[]>('kinshipAssertions');
+          if (kins) setKinshipAssertions(kins);
+          const comms = readOfflineSnapshot<FamilyCommunication[]>('communications');
+          if (comms) setCommunications(comms);
+          const reqs = readOfflineSnapshot<FileDownloadRequest[]>('fileDownloadRequests');
+          if (reqs) setFileRequests(reqs);
+          const dReps = readOfflineSnapshot<DeathReport[]>('deathReports');
+          if (dReps) setDeathReports(dReps);
+          const pReqs = readOfflineSnapshot<PasswordSupportRequest[]>('passwordSupportRequests');
+          if (pReqs) setPasswordRequests(pReqs);
+          const td = readOfflineSnapshot<TraditionalDisease[]>('traditionalDiseases');
+          if (td) setTraditionalDiseases(td);
+          const tr = readOfflineSnapshot<TraditionalRemedy[]>('traditionalRemedies');
+          if (tr) setTraditionalRemedies(tr);
+          const fs = readOfflineSnapshot<FamilySettings>('familySettings');
+          if (fs) setSettings(fs);
+          const pubH = readOfflineSnapshot<PublicHighlight[]>('publicHighlights');
+          if (pubH) setPublicHighlights(pubH);
+          const pubE = readOfflineSnapshot<PublicEvent[]>('publicEvents');
+          if (pubE) setPublicEvents(pubE);
           break;
         }
         default:
@@ -2276,6 +2330,7 @@ function FamilyPlatformApp() {
                 events={events}
                 enterprises={enterprises}
                 settings={settings}
+                currentUser={activeAccount}
                 currentUid={activeAccount.uid}
                 currentUserName={activeAccount.displayName}
                 userRole={activeAccount.role}

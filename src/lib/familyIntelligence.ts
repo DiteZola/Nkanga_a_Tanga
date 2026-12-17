@@ -210,9 +210,12 @@ export function cacheKnownPersonEntries(entries: CachedPersonEntry[]): void {
         });
       }
     }
-    const serialized = Array.from(dedup.values()).slice(0, 300);
+    const serialized = Array.from(dedup.values()).slice(0, 80);
     if (serialized.length > 0) {
-      window.localStorage.setItem(KNOWN_PERSONS_CACHE_KEY, JSON.stringify(serialized));
+      const json = JSON.stringify(serialized);
+      if (json.length <= 24_000) {
+        window.localStorage.setItem(KNOWN_PERSONS_CACHE_KEY, json);
+      }
     }
   } catch {
     // Ignore storage quota errors

@@ -22,19 +22,27 @@ import {
   ChevronUp,
   Download,
   Edit3,
+  Eye,
+  FileSpreadsheet,
+  Filter,
   HandCoins,
   History,
   Landmark,
   Lock,
   Percent,
   Plus,
+  RotateCcw,
+  Search,
+  ShieldAlert,
   Trash2,
   TrendingDown,
   TrendingUp,
+  UserCheck,
+  UserX,
   Wallet,
   X,
 } from 'lucide-react';
-import { sanitizeField } from '../lib/antiDuplication';
+import { sanitizeField, normalizeText } from '../lib/antiDuplication';
 import { recordAuditLog } from '../lib/auditLogger';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
@@ -49,6 +57,17 @@ import {
 } from '../lib/offlineSyncQueue';
 import { formatAOA } from '../lib/pdfGenerator';
 import { PdfPreviewSourcePayload } from '../lib/pdfPreviewTypes';
+import {
+  buildContributionsCsv,
+  buildExpenseSummaryBreakdown,
+  buildExpensesCsv,
+  buildMemberContributionSummaries,
+  buildMonthlyTreasurySummary,
+  computePersonalTreasurySummary,
+  filterContributions,
+  filterExpenses,
+  resolveContributionMemberKey,
+} from '../lib/treasuryUtils';
 import { DocumentPreviewModal } from './DocumentPreviewModal';
 import {
   Contribution,
@@ -69,6 +88,7 @@ import {
   LoanStatus,
   LoanType,
   MemberDirectoryEntry,
+  UserAccount,
   UserRole,
 } from '../types/family';
 
@@ -81,6 +101,7 @@ interface TreasuryModuleProps {
   events?: FamilyEvent[];
   enterprises: FamilyEnterprise[];
   settings: FamilySettings;
+  currentUser?: UserAccount;
   currentUid: string;
   currentUserName?: string;
   userRole: UserRole;
@@ -126,6 +147,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   events = [],
   enterprises,
   settings,
+  currentUser,
   currentUid,
   currentUserName = 'Tesouraria',
   userRole,
@@ -134,10 +156,11 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   onRequestFileAccess,
 }) => {
   const [tab, setTab] = useState<
-    'contributions' | 'expenses' | 'loans' | 'enterprises' | 'stats'
+    'contributions' | 'expenses' | 'loans' | 'enterprises' | 'stats' | 'access'
   >('contributions');
   const isSuperAdmin = userRole === 'super_admin';
   const isTreasurer = userRole === 'super_admin' || userRole === 'treasurer';
+  const isAccessRevoked = Boolean(currentUser?.treasuryAccessRevoked && !isSuperAdmin);
   const defaultInterestRate = settings.defaultLoanInterestRate ?? 0;
   const defaultInterestPeriod: LoanInterestPeriod =
     settings.defaultLoanInterestPeriod || 'monthly';
@@ -149,8 +172,27 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
   // Filters
   const [contribFilter, setContribFilter] = useState<'all' | 'events'>('all');
+  const [cMemberFilterKey, setCMemberFilterKey] = useState<string>('all');
+  const [cSearch, setCSearch] = useState('');
+  const [cCategoryFilter, setCCategoryFilter] = useState<string>('all');
+  const [cRegionFilter, setCRegionFilter] = useState<'all' | 'Angola' | 'Diaspora'>('all');
+  const [cStatusFilter, setCStatusFilter] = useState<'all' | 'confirmed' | 'pending'>('all');
+  const [cDateFrom, setCDateFrom] = useState('');
+  const [cDateTo, setCDateTo] = useState('');
+  const [showMemberSummaryPanel, setShowMemberSummaryPanel] = useState(true);
+
   const [expenseFilter, setExpenseFilter] = useState<'all' | 'events'>('all');
+  const [eSearch, setESearch] = useState('');
+  const [eCategoryFilter, setECategoryFilter] = useState<string>('all');
+  const [eStatusFilter, setEStatusFilter] = useState<'all' | 'paid' | 'approved' | 'pending'>('all');
+  const [eDateFrom, setEDateFrom] = useState('');
+  const [eDateTo, setEDateTo] = useState('');
+  const [showExpenseBreakdownPanel, setShowExpenseBreakdownPanel] = useState(true);
+
   const [loanFilter, setLoanFilter] = useState<'all' | LoanType>('all');
+  const [accessSearch, setAccessSearch] = useState('');
+  const [accessFilter, setAccessFilter] = useState<'all' | 'active' | 'revoked' | 'non_contributors'>('all');
+  const [togglingAccessUid, setTogglingAccessUid] = useState<string | null>(null);
 
   // Contribution Form
   const [showContribForm, setShowContribForm] = useState(false);
@@ -480,21 +522,238 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     };
   }, [contributions, expenses, enterprises, loans, loanMetricsById, events]);
 
+  const personalSummary = useMemo(
+    () =>
+      computePersonalTreasurySummary(
+        currentUser || { uid: currentUid, displayName: currentUserName },
+        members,
+        contributions,
+        loans
+      ),
+    [currentUser, currentUid, currentUserName, members, contributions, loans]
+  );
+
+  const memberSummaries = useMemo(
+    () => buildMemberContributionSummaries(contributions, members, directory),
+    [contributions, members, directory]
+  );
+
   const filteredContributions = useMemo(
     () =>
-      contribFilter === 'events'
-        ? contributions.filter((c) => Boolean(c.eventId))
-        : contributions,
-    [contributions, contribFilter]
+      filterContributions(contributions, members, {
+        eventOnly: contribFilter === 'events',
+        memberKey: cMemberFilterKey,
+        search: cSearch,
+        category: cCategoryFilter,
+        region: cRegionFilter,
+        status: cStatusFilter,
+        dateFrom: cDateFrom,
+        dateTo: cDateTo,
+      }),
+    [
+      contributions,
+      members,
+      contribFilter,
+      cMemberFilterKey,
+      cSearch,
+      cCategoryFilter,
+      cRegionFilter,
+      cStatusFilter,
+      cDateFrom,
+      cDateTo,
+    ]
   );
+
+  const filteredContribTotals = useMemo(() => {
+    let confirmed = 0;
+    let pending = 0;
+    for (const c of filteredContributions) {
+      if (c.status === 'confirmed') confirmed += c.amountAOA;
+      else pending += c.amountAOA;
+    }
+    return { confirmed, pending, total: confirmed + pending };
+  }, [filteredContributions]);
 
   const filteredExpenses = useMemo(
     () =>
-      expenseFilter === 'events'
-        ? expenses.filter((e) => Boolean(e.eventId))
-        : expenses,
-    [expenses, expenseFilter]
+      filterExpenses(expenses, {
+        eventOnly: expenseFilter === 'events',
+        search: eSearch,
+        category: eCategoryFilter,
+        status: eStatusFilter,
+        dateFrom: eDateFrom,
+        dateTo: eDateTo,
+      }),
+    [expenses, expenseFilter, eSearch, eCategoryFilter, eStatusFilter, eDateFrom, eDateTo]
   );
+
+  const filteredExpenseSummary = useMemo(
+    () => buildExpenseSummaryBreakdown(filteredExpenses),
+    [filteredExpenses]
+  );
+
+  const monthlyCashflow = useMemo(
+    () => buildMonthlyTreasurySummary(contributions, expenses),
+    [contributions, expenses]
+  );
+
+  const accessControlRows = useMemo(() => {
+    const coreAccounts = directory.filter(
+      (d) =>
+        d.status === 'active' &&
+        d.profileCategory !== 'amigo' &&
+        d.profileCategory !== 'convidado'
+    );
+    const byUid = new Map<string, (typeof memberSummaries)[number]>();
+    const byNormName = new Map<string, (typeof memberSummaries)[number]>();
+    for (const ms of memberSummaries) {
+      if (ms.linkedUid) byUid.set(ms.linkedUid, ms);
+      byNormName.set(normalizeText(ms.displayName), ms);
+    }
+
+    const normSearch = normalizeText(accessSearch);
+    return coreAccounts
+      .map((entry) => {
+        const contrib = byUid.get(entry.uid) || byNormName.get(normalizeText(entry.displayName));
+        return {
+          entry,
+          confirmedAOA: contrib?.confirmedAOA ?? 0,
+          pendingAOA: contrib?.pendingAOA ?? 0,
+          count: contrib?.count ?? 0,
+          lastDate: contrib?.lastDate || '',
+          revoked: Boolean(entry.treasuryAccessRevoked),
+        };
+      })
+      .filter((row) => {
+        if (accessFilter === 'revoked' && !row.revoked) return false;
+        if (accessFilter === 'active' && row.revoked) return false;
+        if (accessFilter === 'non_contributors' && row.confirmedAOA > 0) return false;
+        if (normSearch) {
+          const hay = normalizeText(
+            `${row.entry.displayName} ${row.entry.username || ''} ${row.entry.village || ''}`
+          );
+          if (!hay.includes(normSearch)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => Number(b.revoked) - Number(a.revoked) || a.entry.displayName.localeCompare(b.entry.displayName, 'pt'));
+  }, [directory, memberSummaries, accessFilter, accessSearch]);
+
+  const revokedCount = useMemo(
+    () =>
+      directory.filter(
+        (d) =>
+          d.status === 'active' &&
+          d.profileCategory !== 'amigo' &&
+          d.profileCategory !== 'convidado' &&
+          Boolean(d.treasuryAccessRevoked)
+      ).length,
+    [directory]
+  );
+
+  const downloadCsvFile = (filename: string, csvText: string) => {
+    const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleToggleTreasuryAccess = async (entry: MemberDirectoryEntry, revoke: boolean) => {
+    if (!isSuperAdmin || entry.role === 'super_admin' || entry.uid === currentUid) return;
+    setActionError(null);
+    setActionSuccess(null);
+    setTogglingAccessUid(entry.uid);
+    try {
+      const isLiveOnline =
+        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `${revoke ? 'Revogar' : 'Restaurar'} Caixa: ${entry.displayName}`,
+          collectionName: 'users',
+          docId: entry.uid,
+          opType: 'update',
+          payload: {
+            treasuryAccessRevoked: revoke,
+            treasuryAccessRevokedBy: currentUid,
+          },
+          timestampFields: ['treasuryAccessRevokedAt', 'updatedAt'],
+        });
+        enqueueOfflineReplay(
+          {
+            label: `${revoke ? 'Revogar' : 'Restaurar'} Diretório Caixa: ${entry.displayName}`,
+            collectionName: 'memberDirectory',
+            docId: entry.uid,
+            opType: 'update',
+            payload: {
+              treasuryAccessRevoked: revoke,
+              treasuryAccessRevokedBy: currentUid,
+            },
+            timestampFields: ['treasuryAccessRevokedAt', 'updatedAt'],
+          },
+          { silentToast: true }
+        );
+      } else {
+        const batch = writeBatch(db);
+        const now = serverTimestamp();
+        batch.update(doc(db, 'users', entry.uid), {
+          treasuryAccessRevoked: revoke,
+          treasuryAccessRevokedBy: currentUid,
+          treasuryAccessRevokedAt: now,
+          updatedAt: now,
+        });
+        batch.update(doc(db, 'memberDirectory', entry.uid), {
+          treasuryAccessRevoked: revoke,
+          treasuryAccessRevokedBy: currentUid,
+          treasuryAccessRevokedAt: now,
+          updatedAt: now,
+        });
+        await fastCommit(
+          `${revoke ? 'Revogar' : 'Restaurar'} Caixa: ${entry.displayName}`,
+          `users/${entry.uid}`,
+          batch.commit()
+        );
+      }
+
+      applyOptimisticCollectionCache<MemberDirectoryEntry>('memberDirectory', (prev) =>
+        prev.map((d) =>
+          d.uid === entry.uid
+            ? {
+                ...d,
+                treasuryAccessRevoked: revoke,
+                treasuryAccessRevokedBy: currentUid,
+              }
+            : d
+        )
+      );
+      void recordAuditLog(
+        { uid: currentUid, displayName: currentUserName, role: userRole },
+        revoke ? 'REVOGAR_ACESSO_CAIXA' : 'RESTAURAR_ACESSO_CAIXA',
+        `${revoke ? 'Revogada' : 'Restaurada'} a visualização das informações da Caixa para ${entry.displayName}.`,
+        entry.uid,
+        {
+          category: 'financas',
+          severity: revoke ? 'warning' : 'info',
+          targetType: 'memberDirectory',
+          targetName: entry.displayName,
+        }
+      );
+      setActionSuccess(
+        revoke
+          ? `Visualização da Caixa revogada para ${entry.displayName}.`
+          : `Visualização da Caixa restaurada para ${entry.displayName}.`
+      );
+    } catch (error) {
+      setActionError('Não foi possível atualizar a permissão de visualização da Caixa.');
+      handleFirestoreError(error, OperationType.UPDATE, `users/${entry.uid}`);
+    } finally {
+      setTogglingAccessUid(null);
+    }
+  };
 
   const filteredLoans = useMemo(
     () =>
@@ -2266,6 +2525,117 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     );
   }
 
+  if (isAccessRevoked) {
+    return (
+      <div className="space-y-6 max-w-2xl mx-auto">
+        <div className="bg-white border border-amber-200 rounded-2xl p-8 text-center space-y-4">
+          <div className="w-14 h-14 rounded-full bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center mx-auto">
+            <ShieldAlert className="w-7 h-7" />
+          </div>
+          <h2 className="text-xl font-bold text-[#0A2E6E]">
+            Visualização da Caixa Temporariamente Revogada
+          </h2>
+          <p className="text-sm text-slate-600 leading-relaxed">
+            O Administrador Geral suspendeu a visualização dos saldos gerais, dívidas e despesas da Caixa da Família para a sua conta porque não constam contribuições ativas recentes.
+          </p>
+          <p className="text-xs text-slate-500">
+            Assim que retomar as suas contribuições familiares, o Administrador Geral poderá restaurar a visualização completa. Pode enviar abaixo um novo comprovativo de contribuição.
+          </p>
+          <div className="pt-2 flex justify-center">
+            <button
+              type="button"
+              onClick={() => setShowContribForm((v) => !v)}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E]"
+            >
+              <Plus className="w-4 h-4" />
+              <span>{showContribForm ? 'Fechar Formulário' : 'Enviar Comprovativo de Contribuição'}</span>
+            </button>
+          </div>
+        </div>
+
+        {actionError && (
+          <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-xl text-xs font-medium">
+            {actionError}
+          </div>
+        )}
+        {actionSuccess && (
+          <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 px-4 py-3 rounded-xl text-xs font-medium">
+            {actionSuccess}
+          </div>
+        )}
+
+        {showContribForm && (
+          <form
+            onSubmit={handleAddContribution}
+            className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 sm:grid-cols-2 gap-4"
+          >
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Nome do Contribuinte *
+              </label>
+              <input
+                type="text"
+                value={cMemberName || currentUserName}
+                onChange={(e) => setCMemberName(e.target.value)}
+                maxLength={FIELD_LIMITS.fullName}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                required
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Valor ({cCurrency}) *
+              </label>
+              <input
+                type="number"
+                min="1"
+                step="any"
+                value={cAmount}
+                onChange={(e) => setCAmount(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+                required
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Origem / Referência
+              </label>
+              <input
+                type="text"
+                value={cFundOrigin}
+                onChange={(e) => setCFundOrigin(e.target.value)}
+                maxLength={FIELD_LIMITS.fundOrigin}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                required
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Data *
+              </label>
+              <input
+                type="date"
+                value={cDate}
+                onChange={(e) => setCDate(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                required
+              />
+            </div>
+            <div className="sm:col-span-2 flex justify-end gap-2">
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-5 py-2 text-xs font-semibold bg-[#155EEF] text-white rounded-lg hover:bg-[#0A2E6E]"
+              >
+                {saving ? 'A enviar...' : 'Enviar Comprovativo'}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -2431,6 +2801,68 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         </div>
       </div>
 
+      {/* Contributor 4-Metric Personal & Family Overview Strip */}
+      <div className="bg-[#F8FAFF] border border-[#DCE6F5] rounded-2xl p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <UserCheck className="w-4 h-4 text-[#155EEF]" />
+            <h2 className="text-xs sm:text-sm font-bold text-[#0A2E6E]">
+              Resumo do Membro Contribuinte — {currentUser?.displayName || currentUserName}
+            </h2>
+          </div>
+          <span
+            className={`px-2.5 py-0.5 rounded text-[11px] font-bold border ${
+              personalSummary.isContributor
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                : 'bg-slate-100 text-slate-600 border-slate-200'
+            }`}
+          >
+            {personalSummary.isContributor ? 'Membro Contribuinte Ativo' : 'Sem contribuições confirmadas'}
+          </span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="bg-white border border-[#DCE6F5] rounded-xl p-3.5">
+            <p className="text-[11px] font-semibold text-slate-500">Valor Geral na Caixa</p>
+            <p className="mt-1 text-lg font-extrabold text-[#0A2E6E] tabular-nums">
+              {formatAOA(stats.balance)}
+            </p>
+            <p className="text-[11px] text-slate-500 tabular-nums">
+              Entradas: {formatAOA(stats.totalIn)}
+            </p>
+          </div>
+          <div className="bg-white border border-[#DCE6F5] rounded-xl p-3.5">
+            <p className="text-[11px] font-semibold text-slate-500">Dívidas em Aberto</p>
+            <p className="mt-1 text-lg font-extrabold text-amber-800 tabular-nums">
+              {formatAOA(stats.openDebtsPayableWithInterest)}
+            </p>
+            <p className="text-[11px] text-slate-500 tabular-nums">
+              {personalSummary.myOpenDebtAOA + personalSummary.myOpenLoanAOA > 0
+                ? `Sua conta: ${formatAOA(personalSummary.myOpenDebtAOA + personalSummary.myOpenLoanAOA)}`
+                : `A receber: ${formatAOA(stats.openLoansReceivableWithInterest)}`}
+            </p>
+          </div>
+          <div className="bg-white border border-emerald-200 rounded-xl p-3.5">
+            <p className="text-[11px] font-semibold text-emerald-700">O Valor que Já Contribuiu</p>
+            <p className="mt-1 text-lg font-extrabold text-emerald-800 tabular-nums">
+              {formatAOA(personalSummary.myConfirmedAOA)}
+            </p>
+            <p className="text-[11px] text-slate-500 tabular-nums">
+              {personalSummary.myCount} lançamento(s)
+              {personalSummary.myPendingAOA > 0 ? ` · Pend.: ${formatAOA(personalSummary.myPendingAOA)}` : ''}
+            </p>
+          </div>
+          <div className="bg-white border border-[#DCE6F5] rounded-xl p-3.5">
+            <p className="text-[11px] font-semibold text-slate-500">Despesas Totais da Caixa</p>
+            <p className="mt-1 text-lg font-extrabold text-red-700 tabular-nums">
+              {formatAOA(stats.totalOut)}
+            </p>
+            <p className="text-[11px] text-slate-500 tabular-nums">
+              {expenses.length} gasto(s) registado(s)
+            </p>
+          </div>
+        </div>
+      </div>
+
       {/* Sub-navigation Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center p-1 bg-slate-100 rounded-lg border border-slate-200 overflow-x-auto">
@@ -2479,6 +2911,17 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           >
             Estatísticas
           </button>
+          {isSuperAdmin && (
+            <button
+              type="button"
+              onClick={() => setTab('access')}
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+                tab === 'access' ? 'bg-white text-[#0A2E6E] shadow-sm' : 'text-slate-600'
+              }`}
+            >
+              Acesso Contribuintes{revokedCount > 0 ? ` (${revokedCount} rev.)` : ''}
+            </button>
+          )}
         </div>
 
         {tab === 'contributions' && (
@@ -2740,29 +3183,260 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             </form>
           )}
 
-          {/* Filter Toggle */}
-          <div className="flex items-center justify-between gap-2">
-            <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200">
-              <button
-                type="button"
-                onClick={() => setContribFilter('all')}
-                className={`px-3 py-1 text-xs font-semibold rounded-md ${
-                  contribFilter === 'all' ? 'bg-white text-[#0A2E6E] shadow-sm' : 'text-slate-600'
-                }`}
+          {/* Advanced Contributions Filter Bar & Member Breakdown */}
+          <div className="bg-white border border-[#DCE6F5] rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-[#0A2E6E]">
+                <Filter className="w-4 h-4 text-[#155EEF]" />
+                <span>Filtrar Contribuições da Caixa</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowMemberSummaryPanel((v) => !v)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#DCE6F5] bg-[#F8FAFF] text-xs font-semibold text-[#0A2E6E] hover:bg-blue-50"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>
+                    {showMemberSummaryPanel ? 'Ocultar Resumo por Membro' : `Ver Totais por Membro (${memberSummaries.length})`}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadCsvFile(
+                      `Contribuicoes_Caixa_${new Date().toISOString().slice(0, 10)}.csv`,
+                      buildContributionsCsv(filteredContributions)
+                    )
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-emerald-200 bg-emerald-50 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Exportar CSV</span>
+                </button>
+                {(cMemberFilterKey !== 'all' ||
+                  cSearch ||
+                  cCategoryFilter !== 'all' ||
+                  cRegionFilter !== 'all' ||
+                  cStatusFilter !== 'all' ||
+                  cDateFrom ||
+                  cDateTo ||
+                  contribFilter !== 'all') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setContribFilter('all');
+                      setCMemberFilterKey('all');
+                      setCSearch('');
+                      setCCategoryFilter('all');
+                      setCRegionFilter('all');
+                      setCStatusFilter('all');
+                      setCDateFrom('');
+                      setCDateTo('');
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-100"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Limpar</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={cSearch}
+                  onChange={(e) => setCSearch(e.target.value)}
+                  placeholder="Pesquisar membro, origem, ref..."
+                  className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                />
+              </div>
+              <select
+                value={cMemberFilterKey}
+                onChange={(e) => setCMemberFilterKey(e.target.value)}
+                className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white font-medium"
               >
-                Todas ({contributions.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setContribFilter('events')}
-                className={`px-3 py-1 text-xs font-semibold rounded-md ${
-                  contribFilter === 'events' ? 'bg-white text-[#0A2E6E] shadow-sm' : 'text-slate-600'
-                }`}
+                <option value="all">Todos os Membros ({memberSummaries.length})</option>
+                {memberSummaries.map((ms) => (
+                  <option key={ms.memberKey} value={ms.memberKey}>
+                    {ms.displayName} ({formatAOA(ms.confirmedAOA)})
+                  </option>
+                ))}
+              </select>
+              <select
+                value={cCategoryFilter}
+                onChange={(e) => setCCategoryFilter(e.target.value)}
+                className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
               >
-                De Eventos ({contributions.filter((c) => Boolean(c.eventId)).length})
-              </button>
+                <option value="all">Todas as Categorias</option>
+                <option value="Quota Mensal">Quota Mensal</option>
+                <option value="Projeto Comunitario">Projeto Comunitário</option>
+                <option value="Fundo Emergencia">Fundo de Emergência</option>
+                <option value="Apoio Educacional">Apoio Educacional</option>
+                <option value="Contribuicao Empresa">Contribuição Empresa</option>
+                <option value="Receita de Evento">Receita de Evento</option>
+                <option value="Reembolso Emprestimo">Reembolso Empréstimo</option>
+              </select>
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={cRegionFilter}
+                  onChange={(e) => setCRegionFilter(e.target.value as 'all' | 'Angola' | 'Diaspora')}
+                  className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="all">Todas Regiões</option>
+                  <option value="Angola">Angola</option>
+                  <option value="Diaspora">Diáspora</option>
+                </select>
+                <select
+                  value={cStatusFilter}
+                  onChange={(e) => setCStatusFilter(e.target.value as 'all' | 'confirmed' | 'pending')}
+                  className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="all">Todos Estados</option>
+                  <option value="confirmed">Confirmado</option>
+                  <option value="pending">Pendente</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => setContribFilter('all')}
+                    className={`px-3 py-1 text-xs font-semibold rounded-md ${
+                      contribFilter === 'all' ? 'bg-white text-[#0A2E6E] shadow-sm' : 'text-slate-600'
+                    }`}
+                  >
+                    Todas ({contributions.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setContribFilter('events')}
+                    className={`px-3 py-1 text-xs font-semibold rounded-md ${
+                      contribFilter === 'events' ? 'bg-white text-[#0A2E6E] shadow-sm' : 'text-slate-600'
+                    }`}
+                  >
+                    De Eventos ({contributions.filter((c) => Boolean(c.eventId)).length})
+                  </button>
+                </div>
+                <div className="flex items-center gap-1.5 text-xs text-slate-600">
+                  <span>De:</span>
+                  <input
+                    type="date"
+                    value={cDateFrom}
+                    onChange={(e) => setCDateFrom(e.target.value)}
+                    className="px-2 py-1 text-xs border border-slate-300 rounded-lg"
+                  />
+                  <span>Até:</span>
+                  <input
+                    type="date"
+                    value={cDateTo}
+                    onChange={(e) => setCDateTo(e.target.value)}
+                    className="px-2 py-1 text-xs border border-slate-300 rounded-lg"
+                  />
+                </div>
+              </div>
+              <div className="text-xs font-semibold text-[#0A2E6E] tabular-nums">
+                {filteredContributions.length} registo(s) · Confirmado:{' '}
+                <span className="text-emerald-700">{formatAOA(filteredContribTotals.confirmed)}</span>
+                {filteredContribTotals.pending > 0 && (
+                  <span className="text-amber-700">
+                    {' '}· Pendente: {formatAOA(filteredContribTotals.pending)}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
+
+          {/* Per-Member Contribution Totals Table */}
+          {showMemberSummaryPanel && memberSummaries.length > 0 && (
+            <div className="bg-white border border-[#DCE6F5] rounded-xl overflow-hidden">
+              <div className="px-4 py-3 bg-[#F8FAFF] border-b border-[#DCE6F5] flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs sm:text-sm font-bold text-[#0A2E6E]">
+                    Contribuições Consolidadas por Membro ({memberSummaries.length})
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Clique em qualquer membro para filtrar instantaneamente o extrato abaixo.
+                  </p>
+                </div>
+                {cMemberFilterKey !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setCMemberFilterKey('all')}
+                    className="text-xs font-semibold text-[#155EEF] hover:underline"
+                  >
+                    Ver todos os membros
+                  </button>
+                )}
+              </div>
+              <div className="overflow-x-auto max-h-72">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                      <th className="py-2.5 px-4">Membro Contribuinte</th>
+                      <th className="py-2.5 px-3">Região</th>
+                      <th className="py-2.5 px-3">Última Data</th>
+                      <th className="py-2.5 px-3 text-right">Registos</th>
+                      <th className="py-2.5 px-4 text-right">Confirmado (Kz)</th>
+                      <th className="py-2.5 px-4 text-right">Pendente (Kz)</th>
+                      <th className="py-2.5 px-4 text-right">Filtro</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {memberSummaries.map((ms) => {
+                      const activeRow = cMemberFilterKey === ms.memberKey;
+                      return (
+                        <tr
+                          key={ms.memberKey}
+                          onClick={() =>
+                            setCMemberFilterKey(activeRow ? 'all' : ms.memberKey)
+                          }
+                          className={`cursor-pointer transition-colors ${
+                            activeRow ? 'bg-blue-50/80' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <td className="py-2.5 px-4 font-bold text-[#0A2E6E]">
+                            {ms.displayName}
+                            {ms.treasuryAccessRevoked && (
+                              <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">
+                                Acesso Revogado
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-600">
+                            {ms.regions.join(', ') || '—'}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-slate-500 tabular-nums">
+                            {ms.lastDate || '—'}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                            {ms.count}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono font-bold text-emerald-700 tabular-nums">
+                            {formatAOA(ms.confirmedAOA)}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono text-amber-700 tabular-nums">
+                            {ms.pendingAOA > 0 ? formatAOA(ms.pendingAOA) : '—'}
+                          </td>
+                          <td className="py-2.5 px-4 text-right">
+                            <span className="text-[11px] font-semibold text-[#155EEF]">
+                              {activeRow ? 'Selecionado' : 'Filtrar'}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="overflow-x-auto">
@@ -3014,29 +3688,204 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             </form>
           )}
 
-          {/* Filter Toggle */}
-          <div className="flex items-center justify-between gap-2">
-            <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200">
-              <button
-                type="button"
-                onClick={() => setExpenseFilter('all')}
-                className={`px-3 py-1 text-xs font-semibold rounded-md ${
-                  expenseFilter === 'all' ? 'bg-white text-[#0A2E6E] shadow-sm' : 'text-slate-600'
-                }`}
+          {/* Advanced Expenses Filter Bar & Spent Breakdown */}
+          <div className="bg-white border border-[#DCE6F5] rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-[#0A2E6E]">
+                <Filter className="w-4 h-4 text-[#155EEF]" />
+                <span>Filtrar Gastos Realizados</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowExpenseBreakdownPanel((v) => !v)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#DCE6F5] bg-[#F8FAFF] text-xs font-semibold text-[#0A2E6E] hover:bg-blue-50"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>
+                    {showExpenseBreakdownPanel ? 'Ocultar Resumo de Gastos' : 'Ver Resumo de Gastos'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadCsvFile(
+                      `Gastos_Caixa_${new Date().toISOString().slice(0, 10)}.csv`,
+                      buildExpensesCsv(filteredExpenses)
+                    )
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-emerald-200 bg-emerald-50 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Exportar CSV</span>
+                </button>
+                {(eSearch ||
+                  eCategoryFilter !== 'all' ||
+                  eStatusFilter !== 'all' ||
+                  eDateFrom ||
+                  eDateTo ||
+                  expenseFilter !== 'all') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExpenseFilter('all');
+                      setESearch('');
+                      setECategoryFilter('all');
+                      setEStatusFilter('all');
+                      setEDateFrom('');
+                      setEDateTo('');
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-100"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Limpar</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={eSearch}
+                  onChange={(e) => setESearch(e.target.value)}
+                  placeholder="Pesquisar gasto, beneficiário, notas..."
+                  className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                />
+              </div>
+              <select
+                value={eCategoryFilter}
+                onChange={(e) => setECategoryFilter(e.target.value)}
+                className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
               >
-                Todos ({expenses.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setExpenseFilter('events')}
-                className={`px-3 py-1 text-xs font-semibold rounded-md ${
-                  expenseFilter === 'events' ? 'bg-white text-[#0A2E6E] shadow-sm' : 'text-slate-600'
-                }`}
+                <option value="all">Todas as Categorias</option>
+                <option value="Apoio Social">Apoio Social</option>
+                <option value="Saude">Saúde</option>
+                <option value="Educacao">Educação</option>
+                <option value="Infraestrutura Tanga">Infraestrutura Tanga</option>
+                <option value="Eventos Familiares">Eventos Familiares</option>
+                <option value="Administrativo">Administrativo</option>
+                <option value="Concessao Emprestimo">Concessão de Empréstimo</option>
+                <option value="Liquidacao Divida">Liquidação de Dívida</option>
+              </select>
+              <select
+                value={eStatusFilter}
+                onChange={(e) =>
+                  setEStatusFilter(e.target.value as 'all' | 'paid' | 'approved' | 'pending')
+                }
+                className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
               >
-                De Eventos ({expenses.filter((ex) => Boolean(ex.eventId)).length})
-              </button>
+                <option value="all">Todos Estados</option>
+                <option value="paid">Pago</option>
+                <option value="approved">Aprovado</option>
+                <option value="pending">Pendente</option>
+              </select>
+              <div className="flex items-center gap-1.5 text-xs text-slate-600">
+                <input
+                  type="date"
+                  value={eDateFrom}
+                  onChange={(e) => setEDateFrom(e.target.value)}
+                  className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
+                  title="Data inicial"
+                />
+                <input
+                  type="date"
+                  value={eDateTo}
+                  onChange={(e) => setEDateTo(e.target.value)}
+                  className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
+                  title="Data final"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setExpenseFilter('all')}
+                  className={`px-3 py-1 text-xs font-semibold rounded-md ${
+                    expenseFilter === 'all' ? 'bg-white text-[#0A2E6E] shadow-sm' : 'text-slate-600'
+                  }`}
+                >
+                  Todos ({expenses.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExpenseFilter('events')}
+                  className={`px-3 py-1 text-xs font-semibold rounded-md ${
+                    expenseFilter === 'events' ? 'bg-white text-[#0A2E6E] shadow-sm' : 'text-slate-600'
+                  }`}
+                >
+                  De Eventos ({expenses.filter((ex) => Boolean(ex.eventId)).length})
+                </button>
+              </div>
+              <div className="text-xs font-semibold text-[#0A2E6E] tabular-nums">
+                {filteredExpenses.length} gasto(s) · Pagos:{' '}
+                <span className="text-emerald-700">{formatAOA(filteredExpenseSummary.totalPaidAOA)}</span>
+                {' · '}Aprovados:{' '}
+                <span className="text-[#155EEF]">{formatAOA(filteredExpenseSummary.totalApprovedAOA)}</span>
+                {filteredExpenseSummary.totalPendingAOA > 0 && (
+                  <span className="text-amber-700">
+                    {' '}· Pendentes: {formatAOA(filteredExpenseSummary.totalPendingAOA)}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
+
+          {/* Realized Expenses Summary by Category & Beneficiary */}
+          {showExpenseBreakdownPanel && filteredExpenses.length > 0 && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="bg-white border border-[#DCE6F5] rounded-xl p-4 space-y-2.5">
+                <h3 className="text-xs font-bold text-[#0A2E6E]">
+                  Gastos Realizados por Categoria (Filtro Atual)
+                </h3>
+                <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                  {filteredExpenseSummary.byCategory.map((row) => (
+                    <div
+                      key={row.category}
+                      onClick={() =>
+                        setECategoryFilter(
+                          eCategoryFilter === row.category ? 'all' : row.category
+                        )
+                      }
+                      className="flex items-center justify-between text-xs py-1 px-2 rounded-lg hover:bg-slate-50 cursor-pointer"
+                    >
+                      <span className="font-medium text-slate-700">
+                        {row.category} <span className="text-slate-400">({row.count})</span>
+                      </span>
+                      <span className="font-mono font-bold text-red-700 tabular-nums">
+                        {formatAOA(row.totalAOA)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div className="bg-white border border-[#DCE6F5] rounded-xl p-4 space-y-2.5">
+                <h3 className="text-xs font-bold text-[#0A2E6E]">
+                  Principais Beneficiários & Destinos (Filtro Atual)
+                </h3>
+                <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                  {filteredExpenseSummary.byBeneficiary.slice(0, 10).map((row) => (
+                    <div
+                      key={row.beneficiary}
+                      onClick={() => setESearch(row.beneficiary)}
+                      className="flex items-center justify-between text-xs py-1 px-2 rounded-lg hover:bg-slate-50 cursor-pointer"
+                    >
+                      <span className="font-medium text-slate-700 truncate pr-2">
+                        {row.beneficiary} <span className="text-slate-400">({row.count})</span>
+                      </span>
+                      <span className="font-mono font-bold text-[#0A2E6E] tabular-nums shrink-0">
+                        {formatAOA(row.totalAOA)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="overflow-x-auto">
@@ -4140,6 +4989,196 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                 </table>
               </div>
             )}
+          </div>
+
+          {/* Monthly Cash Flow Table */}
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <h3 className="text-base font-bold text-[#0A2E6E]">
+              Fluxo Mensal da Caixa (Entradas Confirmadas vs. Gastos)
+            </h3>
+            {monthlyCashflow.length === 0 ? (
+              <p className="text-xs text-slate-500">
+                Sem movimentos financeiros com data válida para consolidar por mês.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-sm">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                      <th className="py-2.5 px-3">Mês</th>
+                      <th className="py-2.5 px-3 text-right">Movimentos</th>
+                      <th className="py-2.5 px-3 text-right">Entradas Confirmadas</th>
+                      <th className="py-2.5 px-3 text-right">Despesas</th>
+                      <th className="py-2.5 px-3 text-right">Saldo do Mês</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {monthlyCashflow.map((m) => (
+                      <tr key={m.monthKey}>
+                        <td className="py-2.5 px-3 font-mono font-semibold text-[#0A2E6E]">
+                          {m.monthKey}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-xs text-slate-500 tabular-nums">
+                          {m.movementsCount}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-emerald-700 tabular-nums">
+                          {formatAOA(m.confirmedInAOA)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-red-600 tabular-nums">
+                          {formatAOA(m.effectiveOutAOA)}
+                        </td>
+                        <td
+                          className={`py-2.5 px-3 text-right font-mono font-bold tabular-nums ${
+                            m.netAOA >= 0 ? 'text-[#0A2E6E]' : 'text-red-700'
+                          }`}
+                        >
+                          {formatAOA(m.netAOA)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SUPER ADMIN TREASURY ACCESS CONTROL TAB */}
+      {tab === 'access' && isSuperAdmin && (
+        <div className="space-y-4">
+          <div className="bg-white border border-[#DCE6F5] rounded-xl p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-[#0A2E6E]">
+                  Controlo de Visualização da Caixa por Membro Contribuinte
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  O Administrador Geral pode revogar ou restaurar o acesso de membros aos saldos, dívidas e despesas gerais quando deixam de contribuir.
+                </p>
+              </div>
+              <span className="px-3 py-1 rounded-lg bg-amber-50 border border-amber-200 text-xs font-bold text-amber-800 whitespace-nowrap">
+                {revokedCount} revogado(s)
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="relative flex-1 min-w-[220px]">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={accessSearch}
+                  onChange={(e) => setAccessSearch(e.target.value)}
+                  placeholder="Pesquisar membro por nome ou aldeia..."
+                  className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200">
+                {(
+                  [
+                    { key: 'all', label: 'Todos' },
+                    { key: 'active', label: 'Com Acesso' },
+                    { key: 'revoked', label: 'Revogados' },
+                    { key: 'non_contributors', label: 'Sem Contribuições' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => setAccessFilter(item.key)}
+                    className={`px-3 py-1 text-xs font-semibold rounded-md ${
+                      accessFilter === item.key
+                        ? 'bg-white text-[#0A2E6E] shadow-sm'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-sm">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                    <th className="py-3 px-4">Membro</th>
+                    <th className="py-3 px-3">Papel</th>
+                    <th className="py-3 px-3 text-right">Já Contribuiu</th>
+                    <th className="py-3 px-3">Última Contribuição</th>
+                    <th className="py-3 px-3">Estado Visualização</th>
+                    <th className="py-3 px-4 text-right">Ação Admin</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs">
+                  {accessControlRows.map(({ entry, confirmedAOA, count, lastDate, revoked }) => {
+                    const isSelfOrAdmin = entry.role === 'super_admin' || entry.uid === currentUid;
+                    return (
+                      <tr key={entry.uid} className="hover:bg-slate-50">
+                        <td className="py-3 px-4">
+                          <div className="font-bold text-[#0A2E6E]">{entry.displayName}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {entry.village}
+                            {entry.username ? ` · @${entry.username}` : ''}
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 text-slate-600">{entry.role}</td>
+                        <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums">
+                          <span className={confirmedAOA > 0 ? 'text-emerald-700' : 'text-slate-400'}>
+                            {formatAOA(confirmedAOA)}
+                          </span>
+                          <span className="block text-[10px] text-slate-400">{count} reg.</span>
+                        </td>
+                        <td className="py-3 px-3 font-mono text-slate-600 tabular-nums">
+                          {lastDate || 'Sem registo'}
+                        </td>
+                        <td className="py-3 px-3">
+                          {isSelfOrAdmin ? (
+                            <span className="font-semibold text-[#155EEF]">Administrador Geral</span>
+                          ) : revoked ? (
+                            <span className="font-bold text-red-700">Revogada</span>
+                          ) : (
+                            <span className="font-semibold text-emerald-700">Autorizada</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          {isSelfOrAdmin ? (
+                            <span className="text-slate-400">Protegido</span>
+                          ) : revoked ? (
+                            <button
+                              type="button"
+                              disabled={togglingAccessUid === entry.uid}
+                              onClick={() => void handleToggleTreasuryAccess(entry, false)}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold hover:bg-emerald-100 disabled:opacity-50"
+                            >
+                              <UserCheck className="w-3.5 h-3.5" />
+                              <span>Restaurar Acesso</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={togglingAccessUid === entry.uid}
+                              onClick={() => void handleToggleTreasuryAccess(entry, true)}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-red-50 text-red-700 border border-red-200 font-semibold hover:bg-red-100 disabled:opacity-50"
+                            >
+                              <UserX className="w-3.5 h-3.5" />
+                              <span>Revogar Visualização</span>
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {accessControlRows.length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-slate-500">
+                        Nenhum membro encontrado neste filtro.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}

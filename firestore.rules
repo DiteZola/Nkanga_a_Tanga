@@ -80,6 +80,20 @@ service cloud.firestore {
       return isAdmin() || (isActive() && userDoc().get('role', '') in ['super_admin', 'elder', 'treasurer']);
     }
 
+    function touchesTreasuryRevocation() {
+      return incoming().diff(existing()).affectedKeys().hasAny([
+        'treasuryAccessRevoked',
+        'treasuryAccessRevokedBy',
+        'treasuryAccessRevokedAt'
+      ]);
+    }
+
+    function hasRevokedTreasuryFlag() {
+      return ('treasuryAccessRevoked' in incoming() && incoming().treasuryAccessRevoked != false) ||
+        ('treasuryAccessRevokedBy' in incoming()) ||
+        ('treasuryAccessRevokedAt' in incoming());
+    }
+
     // Verificacao de ligacao ao Firestore
     match /test/connection {
       allow get: if isSignedIn();
@@ -119,14 +133,16 @@ service cloud.firestore {
     match /users/{uid} {
       allow get: if isOwner(uid) || isElder();
       allow list: if isElder();
-      allow create: if isOwner(uid) && isFamily(incoming()) && incoming().uid == request.auth.uid && (
+      allow create: if isOwner(uid) && isFamily(incoming()) && incoming().uid == request.auth.uid && !hasRevokedTreasuryFlag() && (
         (isAdmin() && incoming().role == 'super_admin' && incoming().status == 'active') ||
         (exists(/databases/$(database)/documents/systemBootstrap/init) && incoming().role == 'member' && incoming().status == 'pending')
       );
       allow update: if isFamily(incoming()) && (
         isAdmin() ||
-        (isElder() && uid != request.auth.uid && existing().get('role', '') != 'super_admin' && incoming().role != 'super_admin') ||
-        (isOwner(uid) && incoming().role == existing().get('role', '') && incoming().status == existing().get('status', ''))
+        (!touchesTreasuryRevocation() && (
+          (isElder() && uid != request.auth.uid && existing().get('role', '') != 'super_admin' && incoming().role != 'super_admin') ||
+          (isOwner(uid) && incoming().role == existing().get('role', '') && incoming().status == existing().get('status', ''))
+        ))
       );
       allow delete: if (isAdmin() && uid != request.auth.uid) ||
         (isElder() && uid != request.auth.uid && existing().get('role', '') != 'super_admin');
@@ -142,13 +158,27 @@ service cloud.firestore {
     match /memberDirectory/{uid} {
       allow get: if isActive() && (resource == null || isFamily(existing()));
       allow list: if isActive() && isFamily(existing());
-      allow create, update: if isFamily(incoming()) && incoming().uid == uid && (
-        isElder() ||
-        (
-          isOwner(uid) && isActive() &&
-          (!('role' in incoming()) || incoming().role == userDoc().get('role', 'member')) &&
-          (!('status' in incoming()) || incoming().status == 'active')
-        )
+      allow create: if isFamily(incoming()) && incoming().uid == uid && (
+        isAdmin() ||
+        (!hasRevokedTreasuryFlag() && (
+          isElder() ||
+          (
+            isOwner(uid) && isActive() &&
+            (!('role' in incoming()) || incoming().role == userDoc().get('role', 'member')) &&
+            (!('status' in incoming()) || incoming().status == 'active')
+          )
+        ))
+      );
+      allow update: if isFamily(incoming()) && incoming().uid == uid && (
+        isAdmin() ||
+        (!touchesTreasuryRevocation() && (
+          isElder() ||
+          (
+            isOwner(uid) && isActive() &&
+            (!('role' in incoming()) || incoming().role == userDoc().get('role', 'member')) &&
+            (!('status' in incoming()) || incoming().status == 'active')
+          )
+        ))
       );
       allow delete: if (isAdmin() && uid != request.auth.uid) ||
         (isElder() && uid != request.auth.uid && existing().get('role', '') != 'super_admin');

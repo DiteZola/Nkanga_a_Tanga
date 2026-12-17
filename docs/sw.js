@@ -67,7 +67,7 @@ if (!self.define) {
     });
   };
 }
-define(['./workbox-13942bd7'], (function (workbox) { 'use strict';
+define(['./workbox-ad62a015'], (function (workbox) { 'use strict';
 
   self.skipWaiting();
   workbox.clientsClaim();
@@ -90,7 +90,7 @@ define(['./workbox-13942bd7'], (function (workbox) { 'use strict';
     "revision": "2b6c4740df0c3594a0e6225c883a2c3a"
   }, {
     "url": "index.html",
-    "revision": "477e0eda9c525c28d96a25928c089ae3"
+    "revision": "e9a2a2c3c774cc21606c850f54f1ba49"
   }, {
     "url": "icon.svg",
     "revision": "daa2d8c922477f8f9d9fef0e9a0b3fef"
@@ -107,16 +107,16 @@ define(['./workbox-13942bd7'], (function (workbox) { 'use strict';
     "url": "assets/nkanga_family_emblem_1796459159872-BRhcY-RX.jpg",
     "revision": null
   }, {
-    "url": "assets/index.es-BVcxi9wU.js",
+    "url": "assets/index.es-C9TBClDU.js",
     "revision": null
   }, {
-    "url": "assets/index-CphM9_IX.css",
+    "url": "assets/index-Qa1nWt2a.css",
     "revision": null
   }, {
-    "url": "assets/index-Bd64nwBH.js",
+    "url": "assets/index-CtJ05iBO.js",
     "revision": null
   }, {
-    "url": "assets/html2canvas-BcqA4JiK.js",
+    "url": "assets/html2canvas-wkMVNN1B.js",
     "revision": null
   }, {
     "url": "assets/hero_nkanga_family_1796459162147-D0DoB8wQ.jpg",
@@ -157,12 +157,15 @@ define(['./workbox-13942bd7'], (function (workbox) { 'use strict';
   }], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html"), {
-    denylist: [/^\/api\//]
+    denylist: [/^\/api\//, /\/version\.json(?:\?.*)?$/i, /\/sw\.js(?:\?.*)?$/i]
   }));
+  workbox.registerRoute(({
+    url
+  }) => url.pathname.endsWith("/version.json"), new workbox.NetworkOnly(), 'GET');
   workbox.registerRoute(({
     request,
     url
-  }) => request.mode === "navigate" && url.origin === self.location.origin && !url.pathname.startsWith("/api/"), new workbox.NetworkFirst({
+  }) => request.mode === "navigate" && url.origin === self.location.origin && !url.pathname.startsWith("/api/") && !url.pathname.endsWith("/version.json"), new workbox.NetworkFirst({
     "cacheName": "nkanga-pages-shell-v1",
     "networkTimeoutSeconds": 2,
     plugins: [new workbox.ExpirationPlugin({

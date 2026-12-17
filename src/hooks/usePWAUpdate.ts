@@ -31,12 +31,43 @@ function emitState(partial: Partial<PWAUpdateSnapshot>) {
   }
 }
 
+function getAppRootUrl(): string {
+  if (typeof window === 'undefined') return './';
+  try {
+    if (import.meta.url && import.meta.url.includes('/assets/')) {
+      return new URL('../', import.meta.url).toString();
+    }
+    return new URL('./', document.baseURI || window.location.href).toString();
+  } catch {
+    return './';
+  }
+}
+
+function getVersionUrlCandidates(): string[] {
+  if (typeof window === 'undefined') return ['./version.json'];
+  const urls: string[] = [];
+  try {
+    if (import.meta.url && import.meta.url.includes('/assets/')) {
+      urls.push(new URL('../version.json', import.meta.url).toString());
+    }
+  } catch {
+    // Ignore
+  }
+  try {
+    urls.push(new URL('version.json', document.baseURI || window.location.href).toString());
+  } catch {
+    // Ignore
+  }
+  urls.push('./version.json');
+  return Array.from(new Set(urls));
+}
+
 async function checkRemoteVersionJson(): Promise<boolean> {
   if (typeof window === 'undefined' || !navigator.onLine || !LOCAL_VERSION) {
     return false;
   }
-  const candidates = ['./version.json', `${window.location.pathname.replace(/\/[^/]*$/, '/') }version.json`];
-  for (const basePath of Array.from(new Set(candidates))) {
+  const candidates = getVersionUrlCandidates();
+  for (const basePath of candidates) {
     try {
       const separator = basePath.includes('?') ? '&' : '?';
       const res = await fetch(`${basePath}${separator}t=${Date.now()}`, {
@@ -54,7 +85,9 @@ async function checkRemoteVersionJson(): Promise<boolean> {
         });
         return true;
       }
-      return false;
+      if (data?.version && data.version === LOCAL_VERSION) {
+        return false;
+      }
     } catch {
       // Try next candidate path
     }
@@ -91,6 +124,16 @@ export function initPWAUpdater(): void {
     return;
   }
 
+  const hadInitialController = Boolean(navigator.serviceWorker.controller);
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadInitialController) return;
+    void checkRemoteVersionJson().then((found) => {
+      if (found) {
+        emitState({ needRefresh: true });
+      }
+    });
+  });
+
   try {
     updateSWFn = registerSW({
       immediate: true,
@@ -109,10 +152,13 @@ export function initPWAUpdater(): void {
         runVersionCheck();
         // Ensure root document and core manifest icons are warmed into SW runtime cache for offline cold-start
         if (navigator.onLine) {
+          const root = getAppRootUrl();
           void Promise.allSettled([
-            fetch('./', { credentials: 'same-origin' }),
-            fetch('./icon.svg', { credentials: 'same-origin' }),
-            fetch('./pwa-192x192.png', { credentials: 'same-origin' }),
+            fetch(root, { credentials: 'same-origin' }),
+            fetch(new URL('index.html', root).toString(), { credentials: 'same-origin' }),
+            fetch(new URL('manifest.webmanifest', root).toString(), { credentials: 'same-origin' }),
+            fetch(new URL('icon.svg', root).toString(), { credentials: 'same-origin' }),
+            fetch(new URL('pwa-192x192.png', root).toString(), { credentials: 'same-origin' }),
           ]);
         }
       },
@@ -126,6 +172,12 @@ export async function triggerPWAUpdate(): Promise<void> {
   if (currentState.updating || !navigator.onLine) return;
   emitState({ updating: true });
   try {
+    const root = getAppRootUrl();
+    // Confirm network reachability before wiping runtime shell caches
+    const reachCheck = await fetch(`${new URL('index.html', root).toString()}?t=${Date.now()}`, {
+      cache: 'no-store',
+    }).catch(() => null);
+
     if (updateSWFn) {
       await updateSWFn(true);
     }
@@ -138,10 +190,15 @@ export async function triggerPWAUpdate(): Promise<void> {
         await reg.update().catch(() => undefined);
       }
     }
-    if ('caches' in window) {
+    if (reachCheck && reachCheck.ok && 'caches' in window) {
       const names = await caches.keys().catch(() => []);
       for (const name of names) {
-        if (name.includes('workbox') || name.includes('precache') || currentState.remoteVersion) {
+        if (
+          name.includes('nkanga-pages-shell') ||
+          name.includes('nkanga-app-runtime') ||
+          name.includes('workbox') ||
+          name.includes('precache')
+        ) {
           await caches.delete(name).catch(() => undefined);
         }
       }

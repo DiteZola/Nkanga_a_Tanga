@@ -14,8 +14,10 @@ import {
   initializeFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
+  persistentSingleTabManager,
   waitForPendingWrites,
 } from 'firebase/firestore';
+
 export const FIREBASE_WEB_CONFIG = {
   apiKey: 'AIzaSyAn1gIqLidDNK3GsVUU30KtCGdDoin_USI',
   authDomain: 'nkanga-a-tanga.firebaseapp.com',
@@ -26,39 +28,99 @@ export const FIREBASE_WEB_CONFIG = {
 } as const;
 
 const ACTIVE_FIREBASE_PROJECT_KEY = 'nkanga_active_firebase_project_v1';
+const META_SYNC_KEY = 'nkanga_offline_v1:last_synced_at';
 
-function clearStaleCachesOnProjectSwitch(currentProjectId: string) {
-  if (typeof window === 'undefined' || !currentProjectId) return;
+function estimateLocalStorageChars(): number {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return 0;
+  let total = 0;
   try {
-    const previousProjectId = localStorage.getItem(ACTIVE_FIREBASE_PROJECT_KEY);
-    if (previousProjectId === currentProjectId) return;
-
-    const keysToRemove: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
       if (!k) continue;
-      if (
-        k.startsWith('nkanga_offline_v1:') ||
-        k.startsWith('nkanga_cached_account_v1:') ||
-        k.startsWith('nkanga_cached_account_email_v1:') ||
-        k === 'nkanga_offline_session_v1' ||
-        k === 'nkanga_offline_replay_v1' ||
-        k === 'nkanga_sync_queue_v1' ||
-        k === 'nkanga_username_email_cache_v1'
-      ) {
+      const v = localStorage.getItem(k);
+      total += k.length + (v ? v.length : 0);
+    }
+  } catch {
+    return 0;
+  }
+  return total;
+}
+
+/**
+ * Reclaim localStorage synchronously BEFORE initializeFirestore() runs.
+ * Firestore's persistentMultipleTabManager stores active query targets in localStorage
+ * and throws INTERNAL ASSERTION FAILED (ID: b815) if localStorage hits QuotaExceededError.
+ */
+function reclaimLocalStorageForFirestore(currentProjectId: string) {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined' || !currentProjectId) {
+    return;
+  }
+  try {
+    const previousProjectId = localStorage.getItem(ACTIVE_FIREBASE_PROJECT_KEY);
+    const projectSwitched = Boolean(previousProjectId && previousProjectId !== currentProjectId);
+
+    const keysToRemove: string[] = [];
+    const firestoreClientKeys: string[] = [];
+
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+
+      // Always remove legacy snapshot blobs (now stored in IndexedDB)
+      if (k.startsWith('nkanga_offline_v1:') && k !== META_SYNC_KEY) {
         keysToRemove.push(k);
+        continue;
+      }
+
+      if (k.startsWith('firestore_clients_') || k.startsWith('firestore_online_state_')) {
+        firestoreClientKeys.push(k);
+      }
+
+      if (projectSwitched) {
+        if (
+          k.startsWith('nkanga_cached_account_v1:') ||
+          k.startsWith('nkanga_cached_account_email_v1:') ||
+          k === 'nkanga_offline_session_v1' ||
+          k === 'nkanga_offline_replay_v1' ||
+          k === 'nkanga_sync_queue_v1' ||
+          k === 'nkanga_username_email_cache_v1'
+        ) {
+          keysToRemove.push(k);
+        }
       }
     }
+
     for (const k of keysToRemove) {
       localStorage.removeItem(k);
     }
+
+    // If localStorage is still above ~800K chars (~1.6MB UTF-16), prune bloated caches safely
+    if (estimateLocalStorageChars() > 800_000) {
+      const pruneCandidates = [
+        'nkanga_known_persons_v1',
+        'nkanga_known_family_names_v1',
+        'nkanga_known_villages_v1',
+        'nkanga_sync_queue_v1',
+      ];
+      for (const k of pruneCandidates) {
+        localStorage.removeItem(k);
+      }
+    }
+
+    // If localStorage is STILL bloated (> 1.2M chars), prune stale Firestore multi-tab coordination entries
+    if (estimateLocalStorageChars() > 1_200_000) {
+      for (const fk of firestoreClientKeys) {
+        localStorage.removeItem(fk);
+      }
+    }
+
     localStorage.setItem(ACTIVE_FIREBASE_PROJECT_KEY, currentProjectId);
   } catch {
     // Ignore storage access errors
   }
 }
 
-clearStaleCachesOnProjectSwitch(FIREBASE_WEB_CONFIG.projectId);
+reclaimLocalStorageForFirestore(FIREBASE_WEB_CONFIG.projectId);
 
 const app = initializeApp(FIREBASE_WEB_CONFIG);
 
@@ -70,7 +132,15 @@ function createFirestoreClient(): Firestore {
       }),
     });
   } catch {
-    return getFirestore(app);
+    try {
+      return initializeFirestore(app, {
+        localCache: persistentLocalCache({
+          tabManager: persistentSingleTabManager({ forceOwnership: false }),
+        }),
+      });
+    } catch {
+      return getFirestore(app);
+    }
   }
 }
 

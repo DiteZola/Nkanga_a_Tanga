@@ -31,6 +31,7 @@ import { calculateLoanMetrics, formatInterestRateLabel } from './loanInterest';
 import { isFsMediaUrl, resolveFamilyMediaUrl } from './mediaResolver';
 import { readOfflineSnapshot, writeOfflineSnapshot } from './offlineCache';
 import { PdfCuratedDraft } from './pdfPreviewTypes';
+import { claimUniquePhotos, deduplicatePhotos } from './pdfPhotoUtils';
 import {
   isEventEligibleForFamilyDossier,
   isPostEligibleForFamilyDossier,
@@ -1487,7 +1488,83 @@ export async function generateMemberLineagePDF(
     y = getLastTableY(doc, y);
   }
 
-  // Full Event Participation & Mention Cards (Unabbreviated, Oldest -> Newest)
+  const seenMemberPdfPhotoKeys = new Set<string>();
+
+  // Stories details + inline photos (never repeated elsewhere)
+  if (memberStories.length > 0) {
+    y = ensurePageSpace(doc, y, 24);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.5);
+    doc.setTextColor(...DEEP_NAVY);
+    doc.text(`Histórias & Crónicas Associadas (${memberStories.length})`, 14, y);
+    y += 5;
+
+    for (let sIdx = 0; sIdx < memberStories.length; sIdx++) {
+      const st = memberStories[sIdx];
+      const edEntry = curatedEntriesMap?.get(`story:${st.id}`);
+      const stBanner = `História #${sIdx + 1} · ${st.eraOrDate} · ${st.category}${st.narrator ? ` · Narr.: ${st.narrator}` : ''}`;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8);
+      const stBannerLines = doc.splitTextToSize(stBanner, 174) as string[];
+      const stBannerH = Math.max(7.6, stBannerLines.length * 4.1 + 3.2);
+      y = ensurePageSpace(doc, y, stBannerH + 18);
+      doc.setFillColor(88, 28, 135);
+      doc.roundedRect(14, y, 182, stBannerH, 1.5, 1.5, 'F');
+      doc.setTextColor(255, 255, 255);
+      stBannerLines.forEach((line, lIdx) => {
+        doc.text(line, 17, y + 4.9 + lIdx * 4.1);
+      });
+      y += stBannerH + 3.8;
+
+      const sTitleLines = doc.splitTextToSize(st.title, 180) as string[];
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10.2);
+      doc.setTextColor(...TEXT_DARK);
+      y = writeWrappedParagraphLines(doc, sTitleLines, 14, y, 4.7);
+      y += 1;
+
+      const stBody = formatChronologicalSlicesText(st.body, st.eraOrDate);
+      if (stBody) {
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9);
+        doc.setTextColor(...TEXT_DARK);
+        const bLines = doc.splitTextToSize(stBody, 178) as string[];
+        y = writeWrappedParagraphLines(doc, bLines, 14, y, 4.4);
+        y += 2;
+      }
+
+      const rawStoryPhotos = edEntry
+        ? edEntry.photos.map((ph) => ({
+            url: ph.url,
+            caption: ph.caption || st.title,
+          }))
+        : st.approvedForOfficialDoc !== false
+          ? (st.photos || []).map((ph) => ({
+              url: ph.url,
+              caption: ph.caption || st.title,
+            }))
+          : [];
+      const uniqueStoryPhotos = claimUniquePhotos(rawStoryPhotos, seenMemberPdfPhotoKeys);
+      if (uniqueStoryPhotos.length > 0) {
+        const loadedStImgs = await Promise.all(
+          uniqueStoryPhotos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
+        );
+        const readyStPhotos = loadedStImgs
+          .map((photo, pIdx) =>
+            photo ? { photo, caption: uniqueStoryPhotos[pIdx].caption } : null
+          )
+          .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
+        if (readyStPhotos.length > 0) {
+          y = await renderPhotoGridPairs(doc, readyStPhotos, y);
+        }
+      }
+      doc.setDrawColor(226, 232, 240);
+      doc.line(14, y, 196, y);
+      y += 5;
+    }
+  }
+
+  // Full Event Participation & Mention Cards (Unabbreviated, Oldest -> Newest) with their exact photos
   if (orderedMatchedEvents.length > 0) {
     const memberEventCommentsMap = await fetchEventCommentsMap(
       orderedMatchedEvents,
@@ -1570,6 +1647,30 @@ export async function generateMemberLineagePDF(
         }
       }
 
+      const rawEventPhotos = edEntry
+        ? edEntry.photos.map((ph) => ({ url: ph.url, caption: ph.caption || ev.title }))
+        : (ev.approvedForOfficialDoc !== false || ev.visibility === 'private_mentions') &&
+            ev.imageUrls?.length
+          ? ev.imageUrls.map((url, pIdx) => ({
+              url,
+              caption: ev.photoCaptions?.[pIdx]?.trim() || ev.title,
+            }))
+          : [];
+      const uniqueEventPhotos = claimUniquePhotos(rawEventPhotos, seenMemberPdfPhotoKeys);
+      if (uniqueEventPhotos.length > 0) {
+        const loadedEvImgs = await Promise.all(
+          uniqueEventPhotos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
+        );
+        const readyEvPhotos = loadedEvImgs
+          .map((photo, pIdx) =>
+            photo ? { photo, caption: uniqueEventPhotos[pIdx].caption } : null
+          )
+          .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
+        if (readyEvPhotos.length > 0) {
+          y = await renderPhotoGridPairs(doc, readyEvPhotos, y);
+        }
+      }
+
       doc.setDrawColor(226, 232, 240);
       doc.line(14, y, 196, y);
       y += 5;
@@ -1601,7 +1702,7 @@ export async function generateMemberLineagePDF(
     doc.setFontSize(10.5);
     doc.setTextColor(...DEEP_NAVY);
     doc.text(
-      `Publicações Associadas & Comentários (Mais Antigo -> Mais Novo · ${effectivePosts.length})`,
+      `Publicações & Menções Associadas (Mais Antigo -> Mais Novo · ${effectivePosts.length})`,
       14,
       y
     );
@@ -1692,86 +1793,70 @@ export async function generateMemberLineagePDF(
         y += 1;
       }
 
+      const rawPostUrls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
+      const rawPostPhotos = edEntry
+        ? edEntry.photos.map((ph) => ({ url: ph.url, caption: ph.caption || postTitle }))
+        : p.approvedForOfficialDoc || p.visibility === 'private_mentions'
+          ? rawPostUrls.map((url, pIdx) => ({
+              url,
+              caption:
+                p.photoCaptions?.[pIdx]?.trim() ||
+                p.title?.trim() ||
+                formatChronologicalSlicesText(p.content) ||
+                `Publicação de ${p.authorName}`,
+            }))
+          : [];
+      const uniquePostPhotos = claimUniquePhotos(rawPostPhotos, seenMemberPdfPhotoKeys);
+      if (uniquePostPhotos.length > 0) {
+        const loadedPoImgs = await Promise.all(
+          uniquePostPhotos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
+        );
+        const readyPoPhotos = loadedPoImgs
+          .map((photo, pIdx) =>
+            photo ? { photo, caption: uniquePostPhotos[pIdx].caption } : null
+          )
+          .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
+        if (readyPoPhotos.length > 0) {
+          y = await renderPhotoGridPairs(doc, readyPoPhotos, y);
+        }
+      }
+
       doc.setDrawColor(226, 232, 240);
       doc.line(14, y, 196, y);
       y += 5;
     }
   }
 
-  // Approved Official Photographs (plus member's private-mention photographs) ordered Oldest -> Newest
-  const approvedPhotos: ApprovedPhotoGalleryItem[] = [];
-  if (curatedDraft?.photos) {
-    curatedDraft.photos.forEach((ph) => {
-      approvedPhotos.push({
-        url: ph.url,
-        caption: ph.caption,
-        sourceLabel: ph.sourceLabel || member.fullName,
-        date: ph.date,
-      });
-    });
-  } else {
-    for (const s of memberStories) {
-      if (s.approvedForOfficialDoc !== false) {
-        for (const ph of s.photos || []) {
-          approvedPhotos.push({
-            url: ph.url,
-            caption: ph.caption || s.title,
-            sourceLabel: `História: ${s.title}`,
-            date: s.eraOrDate,
-          });
-        }
-      }
-    }
-    for (const p of effectivePosts) {
-      if (p.approvedForOfficialDoc || p.visibility === 'private_mentions') {
-        const urls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
-        urls.forEach((url, idx) => {
-          approvedPhotos.push({
-            url,
-            caption:
-              p.photoCaptions?.[idx]?.trim() ||
-              p.title?.trim() ||
-              formatChronologicalSlicesText(p.content) ||
-              `Publicação de ${p.authorName}`,
-            sourceLabel: p.title ? `${p.title} (${p.authorName})` : `Publicação de ${p.authorName}`,
-            date: getPostSortDate(p),
-          });
-        });
-      }
-    }
-    for (const ev of orderedMatchedEvents) {
-      if ((ev.approvedForOfficialDoc !== false || ev.visibility === 'private_mentions') && ev.imageUrls?.length) {
-        ev.imageUrls.forEach((url, idx) => {
-          approvedPhotos.push({
-            url,
-            caption: ev.photoCaptions?.[idx]?.trim() || ev.title,
-            sourceLabel: ev.title,
-            date: ev.date,
-          });
-        });
-      }
-    }
-    for (const d of personalDocs) {
-      if (d.fileType === 'image' && (d.approvedForOfficialDoc !== false || d.scope === 'self')) {
-        approvedPhotos.push({
-          url: d.fileUrl,
-          caption: d.summary || d.title,
-          sourceLabel: d.title,
-          date: d.docDate,
-        });
-      }
-    }
-  }
-
-  const orderedApprovedPhotos = [...approvedPhotos].sort((a, b) =>
-    compareDateAsc(a.date, b.date)
+  // Standalone Biography / Personal Document images not already rendered inside Stories, Events or Posts
+  const approvedPhotos: ApprovedPhotoGalleryItem[] = claimUniquePhotos(
+    (curatedDraft?.photos
+      ? curatedDraft.photos.map((ph) => ({
+          url: ph.url,
+          caption: ph.caption,
+          sourceLabel: ph.sourceLabel || member.fullName,
+          date: ph.date,
+        }))
+      : personalDocs
+          .filter(
+            (d) =>
+              d.fileType === 'image' &&
+              (d.approvedForOfficialDoc !== false || d.scope === 'self')
+          )
+          .map((d) => ({
+            url: d.fileUrl,
+            caption: d.summary || d.title,
+            sourceLabel: d.title,
+            date: d.docDate,
+          }))
+    ).sort((a, b) => compareDateAsc(a.date, b.date)),
+    seenMemberPdfPhotoKeys
   );
 
-  if (orderedApprovedPhotos.length > 0) {
+  if (approvedPhotos.length > 0) {
     await renderOfficialPhotoGallerySection(
       doc,
-      'Fotografias Oficiais & Registos Visuais do Membro (Mais Antigo -> Mais Novo)',
-      orderedApprovedPhotos,
+      'Documentos Visuais & Registos Biográficos Anexos (Mais Antigo -> Mais Novo)',
+      approvedPhotos,
       y
     );
   }
@@ -2115,6 +2200,7 @@ async function buildUnifiedHistoricalOfficialPDF(
   const curatedEntriesMap = curatedDraft?.entries
     ? new Map(curatedDraft.entries.map((e) => [e.id, e]))
     : null;
+  const seenUnifiedPhotoKeys = new Set<string>();
 
   const sortedEvents = [...events]
     .filter(
@@ -2344,21 +2430,28 @@ async function buildUnifiedHistoricalOfficialPDF(
         y += 1.5;
       }
 
-      // Event Photographs (Rendered inline with Captions)
-      if (ev.imageUrls && ev.imageUrls.length > 0) {
+      // Event Photographs (Rendered inline once with Captions; never repeated)
+      const rawEventInline = edEntry
+        ? edEntry.photos.map((ph) => ({
+            url: ph.url,
+            caption: ph.caption || `${ev.title} (${ev.date})`,
+          }))
+        : ev.approvedForOfficialDoc !== false
+          ? (ev.imageUrls || []).map((url, pIdx) => ({
+              url,
+              caption:
+                ev.photoCaptions?.[pIdx]?.trim() ||
+                `Fotografia ${pIdx + 1} · ${ev.title} (${ev.date})`,
+            }))
+          : [];
+      const uniqueEventInline = claimUniquePhotos(rawEventInline, seenUnifiedPhotoKeys);
+      if (uniqueEventInline.length > 0) {
         const loadedImgs = await Promise.all(
-          ev.imageUrls.map((url) => fetchImageAsJpegDataUrl(url).catch(() => null))
+          uniqueEventInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
         );
         const readyPhotos = loadedImgs
           .map((photo, pIdx) =>
-            photo
-              ? {
-                  photo,
-                  caption:
-                    ev.photoCaptions?.[pIdx]?.trim() ||
-                    `Fotografia ${pIdx + 1} · ${ev.title} (${ev.date})`,
-                }
-              : null
+            photo ? { photo, caption: uniqueEventInline[pIdx].caption } : null
           )
           .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
 
@@ -2443,18 +2536,26 @@ async function buildUnifiedHistoricalOfficialPDF(
       y = writeWrappedParagraphLines(doc, bodyLines, 14, y + 1, 4.5);
       y += 3;
 
-      if (s.photos && s.photos.length > 0) {
+      const edStoryEntry = curatedEntriesMap?.get(`story:${s.id}`);
+      const rawStoryInline = edStoryEntry
+        ? edStoryEntry.photos.map((ph) => ({
+            url: ph.url,
+            caption: ph.caption?.trim() || `${s.title} (${s.eraOrDate})`,
+          }))
+        : s.approvedForOfficialDoc !== false
+          ? (s.photos || []).map((ph) => ({
+              url: ph.url,
+              caption: ph.caption?.trim() || `${s.title} (${s.eraOrDate})`,
+            }))
+          : [];
+      const uniqueStoryInline = claimUniquePhotos(rawStoryInline, seenUnifiedPhotoKeys);
+      if (uniqueStoryInline.length > 0) {
         const loadedStoryImgs = await Promise.all(
-          s.photos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
+          uniqueStoryInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
         );
         const readyStoryPhotos = loadedStoryImgs
           .map((photo, pIdx) =>
-            photo
-              ? {
-                  photo,
-                  caption: s.photos?.[pIdx]?.caption?.trim() || `${s.title} (${s.eraOrDate})`,
-                }
-              : null
+            photo ? { photo, caption: uniqueStoryInline[pIdx].caption } : null
           )
           .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
         if (readyStoryPhotos.length > 0) {
@@ -2617,22 +2718,27 @@ async function buildUnifiedHistoricalOfficialPDF(
         y += 1.5;
       }
 
-      // Inline Photographs & Captions
+      // Inline Photographs & Captions (deduplicated globally across dossier)
       const postUrls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
-      if (postUrls.length > 0) {
+      const rawPostInline = edEntry
+        ? edEntry.photos.map((ph) => ({
+            url: ph.url,
+            caption: ph.caption?.trim() || `${postTitle} (${dateLabel})`,
+          }))
+        : postUrls.map((url, pIdx) => ({
+            url,
+            caption:
+              p.photoCaptions?.[pIdx]?.trim() ||
+              `Fotografia ${pIdx + 1} · ${postTitle} (${dateLabel})`,
+          }));
+      const uniquePostInline = claimUniquePhotos(rawPostInline, seenUnifiedPhotoKeys);
+      if (uniquePostInline.length > 0) {
         const loadedImgs = await Promise.all(
-          postUrls.map((url) => fetchImageAsJpegDataUrl(url).catch(() => null))
+          uniquePostInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
         );
         const readyPhotos = loadedImgs
           .map((photo, pIdx) =>
-            photo
-              ? {
-                  photo,
-                  caption:
-                    p.photoCaptions?.[pIdx]?.trim() ||
-                    `Fotografia ${pIdx + 1} · ${postTitle} (${dateLabel})`,
-                }
-              : null
+            photo ? { photo, caption: uniquePostInline[pIdx].caption } : null
           )
           .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
 
@@ -2653,77 +2759,32 @@ async function buildUnifiedHistoricalOfficialPDF(
     }
   }
 
-  // SECTION 5: Approved Official Photo Gallery Index (Oldest -> Newest)
-  const officialGallery: ApprovedPhotoGalleryItem[] = [];
-  if (curatedDraft?.photos) {
-    curatedDraft.photos.forEach((ph) => {
-      officialGallery.push({
+  // SECTION 5: Standalone Approved Photo Documents not already shown inside Events, Stories, or Posts
+  const rawStandaloneGallery: ApprovedPhotoGalleryItem[] = curatedDraft?.photos
+    ? curatedDraft.photos.map((ph) => ({
         url: ph.url,
         caption: ph.caption,
-        sourceLabel: ph.sourceLabel || 'Galeria Oficial',
+        sourceLabel: ph.sourceLabel || 'Anexo Fotográfico',
         date: ph.date,
-      });
-    });
-  } else {
-    for (const s of sortedStories) {
-      if (s.approvedForOfficialDoc !== false) {
-        for (const ph of s.photos || []) {
-          officialGallery.push({
-            url: ph.url,
-            caption: ph.caption || s.title,
-            sourceLabel: `História: ${s.title}`,
-            date: s.eraOrDate,
-          });
-        }
-      }
-    }
-    for (const p of approvedPosts) {
-      const urls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
-      urls.forEach((url, idx) => {
-        officialGallery.push({
-          url,
-          caption:
-            p.photoCaptions?.[idx]?.trim() ||
-            p.title?.trim() ||
-            formatChronologicalSlicesText(p.content) ||
-            p.authorName,
-          sourceLabel: p.title ? `${p.title} (${p.authorName})` : `Publicação de ${p.authorName}`,
-          date: getPostSortDate(p),
-        });
-      });
-    }
-    for (const ev of sortedEvents) {
-      if (ev.approvedForOfficialDoc !== false && ev.imageUrls?.length) {
-        ev.imageUrls.forEach((url, idx) => {
-          officialGallery.push({
-            url,
-            caption: ev.photoCaptions?.[idx] || ev.title,
-            sourceLabel: ev.title,
-            date: ev.date,
-          });
-        });
-      }
-    }
-    for (const d of approvedMemberDocs) {
-      if (d.fileType === 'image' && d.approvedForOfficialDoc === true) {
-        officialGallery.push({
+      }))
+    : approvedMemberDocs
+        .filter((d) => d.fileType === 'image' && d.approvedForOfficialDoc === true)
+        .map((d) => ({
           url: d.fileUrl,
           caption: d.summary || d.title,
           sourceLabel: d.title,
           date: d.docDate,
-        });
-      }
-    }
-  }
+        }));
 
-  const orderedGallery = [...officialGallery].sort((a, b) =>
-    compareDateAsc(a.date, b.date)
+  const orderedGallery = claimUniquePhotos(
+    [...rawStandaloneGallery].sort((a, b) => compareDateAsc(a.date, b.date)),
+    seenUnifiedPhotoKeys
   );
 
   if (orderedGallery.length > 0) {
     await renderOfficialPhotoGallerySection(
       doc,
-      '5. Galeria Fotográfica Oficial Aprovada & Descrições (Mais Antigo -> Mais Novo)',
+      '5. Registos Visuais & Documentos Fotográficos Anexos (Mais Antigo -> Mais Novo)',
       orderedGallery,
       y
     );
@@ -2790,19 +2851,21 @@ export async function generateSingleStoryPDF(
   const effectiveTitle = curatedDraft?.documentTitle || story.title;
   const effectiveBody =
     curatedDraft?.narrativeText !== undefined ? curatedDraft.narrativeText : story.body || '';
-  const effectivePhotos = curatedDraft?.photos
-    ? curatedDraft.photos.map((ph) => ({
-        url: ph.url,
-        caption: ph.caption,
-        sourceLabel: ph.sourceLabel || effectiveTitle,
-        date: ph.date || story.eraOrDate,
-      }))
-    : (story.photos || []).map((ph) => ({
-        url: ph.url,
-        caption: ph.caption || effectiveTitle,
-        sourceLabel: effectiveTitle,
-        date: story.eraOrDate,
-      }));
+  const effectivePhotos = deduplicatePhotos(
+    curatedDraft?.photos
+      ? curatedDraft.photos.map((ph) => ({
+          url: ph.url,
+          caption: ph.caption,
+          sourceLabel: ph.sourceLabel || effectiveTitle,
+          date: ph.date || story.eraOrDate,
+        }))
+      : (story.photos || []).map((ph) => ({
+          url: ph.url,
+          caption: ph.caption || effectiveTitle,
+          sourceLabel: effectiveTitle,
+          date: story.eraOrDate,
+        }))
+  );
 
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   let y = await addDocumentHeader(
@@ -3029,6 +3092,13 @@ export async function generateEventReportPDF(
     ? eventExpensesInput.filter((e) => rowMap.has(`expense:${e.id}`))
     : eventExpensesInput;
 
+  const rawEventPhotoItems = curatedDraft
+    ? curatedDraft.photos.map((ph) => ({ url: ph.url, caption: ph.caption }))
+    : (eventInput.imageUrls || []).map((url, idx) => ({
+        url,
+        caption: eventInput.photoCaptions?.[idx] || `Fotografia ${idx + 1} · ${eventInput.title}`,
+      }));
+  const uniqueEventPhotoItems = deduplicatePhotos(rawEventPhotoItems);
   const event: FamilyEvent = curatedDraft
     ? {
         ...eventInput,
@@ -3036,10 +3106,14 @@ export async function generateEventReportPDF(
           curatedDraft.narrativeText !== undefined
             ? curatedDraft.narrativeText
             : eventInput.summary,
-        imageUrls: curatedDraft.photos.map((ph) => ph.url),
-        photoCaptions: curatedDraft.photos.map((ph) => ph.caption),
+        imageUrls: uniqueEventPhotoItems.map((ph) => ph.url),
+        photoCaptions: uniqueEventPhotoItems.map((ph) => ph.caption),
       }
-    : eventInput;
+    : {
+        ...eventInput,
+        imageUrls: uniqueEventPhotoItems.map((ph) => ph.url),
+        photoCaptions: uniqueEventPhotoItems.map((ph) => ph.caption),
+      };
 
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   let y = await addDocumentHeader(
@@ -3345,6 +3419,7 @@ export async function generateTraditionalRemediesPDF(
   });
   y += 22;
 
+  const seenRemedyPdfKeys = new Set<string>();
   if (remedies.length === 0) {
     doc.setFont('helvetica', 'italic');
     doc.setFontSize(9.5);
@@ -3406,8 +3481,11 @@ export async function generateTraditionalRemediesPDF(
         }
       }
 
-      if (rem.photoUrl) {
-        const loadedPhoto = await fetchImageAsJpegDataUrl(rem.photoUrl).catch(() => null);
+      const uniqueRemedyPhoto = rem.photoUrl
+        ? claimUniquePhotos([{ url: rem.photoUrl }], seenRemedyPdfKeys)
+        : [];
+      if (uniqueRemedyPhoto.length > 0) {
+        const loadedPhoto = await fetchImageAsJpegDataUrl(uniqueRemedyPhoto[0].url).catch(() => null);
         if (loadedPhoto) {
           y = await renderPhotoGridPairs(
             doc,

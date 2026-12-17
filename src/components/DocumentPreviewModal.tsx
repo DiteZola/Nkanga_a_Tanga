@@ -37,6 +37,7 @@ import {
   isEventEligibleForFamilyDossier,
   isPostEligibleForFamilyDossier,
 } from '../lib/privacyFilter';
+import { claimUniquePhotos, deduplicatePhotos } from '../lib/pdfPhotoUtils';
 import {
   EditablePreviewComment,
   EditablePreviewEntry,
@@ -182,6 +183,7 @@ function buildInitialDraft(
       if (byDisease !== 0) return byDisease;
       return (a.title || '').localeCompare(b.title || '', 'pt');
     });
+    const seenRemedyPhotoKeys = new Set<string>();
     const entries: EditablePreviewEntry[] = sortedRemedies.map((r) => ({
       id: `remedy:${r.id}`,
       kind: 'remedy',
@@ -198,30 +200,25 @@ function buildInitialDraft(
         .join('\n\n'),
       comments: [],
       photos: r.photoUrl
-        ? [
-            {
-              id: `rem_ph_${r.id}`,
-              url: r.photoUrl,
-              caption: `${r.title} — ${r.diseaseName}`,
-              sourceLabel: r.diseaseName,
-            },
-          ]
+        ? claimUniquePhotos(
+            [
+              {
+                id: `rem_ph_${r.id}`,
+                url: r.photoUrl,
+                caption: `${r.title} — ${r.diseaseName}`,
+                sourceLabel: r.diseaseName,
+              },
+            ],
+            seenRemedyPhotoKeys
+          )
         : [],
     }));
-    const photos: EditablePreviewPhoto[] = sortedRemedies
-      .filter((r) => Boolean(r.photoUrl))
-      .map((r) => ({
-        id: `rem_gal_${r.id}`,
-        url: r.photoUrl!,
-        caption: `${r.title} — ${r.diseaseName}`,
-        sourceLabel: r.diseaseName,
-      }));
     return {
       kind: 'remedies',
       documentTitle: 'Caderno Oficial de Receitas & Medicina Tradicional',
       documentSubtitle: `Saberes Ancestrais da Família ${settings.familyName} — Aldeia ${settings.village}`,
       entries,
-      photos,
+      photos: [],
     };
   }
 
@@ -232,13 +229,15 @@ function buildInitialDraft(
       documentTitle: s.title,
       documentSubtitle: `${s.category} · Época/Data: ${s.eraOrDate} · ${s.village || s.location || settings.village}`,
       narrativeText: formatChronologicalSlicesText(s.body || '', s.eraOrDate),
-      photos: (s.photos || []).map((ph, idx) => ({
-        id: `story_ph_${idx}`,
-        url: ph.url,
-        caption: ph.caption || s.title,
-        sourceLabel: s.title,
-        date: s.eraOrDate,
-      })),
+      photos: deduplicatePhotos(
+        (s.photos || []).map((ph, idx) => ({
+          id: `story_ph_${idx}`,
+          url: ph.url,
+          caption: ph.caption || s.title,
+          sourceLabel: s.title,
+          date: s.eraOrDate,
+        }))
+      ),
     };
   }
 
@@ -276,13 +275,15 @@ function buildInitialDraft(
         note: 'Despesa do Evento',
       })),
     ];
-    const photos: EditablePreviewPhoto[] = (ev.imageUrls || []).map((url, idx) => ({
-      id: `ev_ph_${idx}`,
-      url,
-      caption: ev.photoCaptions?.[idx] || `Fotografia ${idx + 1} · ${ev.title}`,
-      sourceLabel: ev.title,
-      date: ev.date,
-    }));
+    const photos: EditablePreviewPhoto[] = deduplicatePhotos(
+      (ev.imageUrls || []).map((url, idx) => ({
+        id: `ev_ph_${idx}`,
+        url,
+        caption: ev.photoCaptions?.[idx] || `Fotografia ${idx + 1} · ${ev.title}`,
+        sourceLabel: ev.title,
+        date: ev.date,
+      }))
+    );
 
     return {
       kind: 'event',
@@ -372,6 +373,7 @@ function buildInitialDraft(
       )
       .sort((a, b) => compareDateAsc(getPostSortDate(a), getPostSortDate(b)));
 
+    const seenMemberPhotoKeys = new Set<string>();
     const entries: EditablePreviewEntry[] = [
       ...matchedEvents.map((ev) => ({
         id: `event:${ev.id}`,
@@ -386,7 +388,20 @@ function buildInitialDraft(
           dateLabel: formatCommentDateLabel(c.createdAt),
           text: c.text,
         })),
-        photos: [],
+        photos:
+          (ev.approvedForOfficialDoc !== false || ev.visibility === 'private_mentions') &&
+          ev.imageUrls?.length
+            ? claimUniquePhotos(
+                ev.imageUrls.map((url, idx) => ({
+                  id: `m_ev_${ev.id}_${idx}`,
+                  url,
+                  caption: ev.photoCaptions?.[idx]?.trim() || ev.title,
+                  sourceLabel: ev.title,
+                  date: ev.date,
+                })),
+                seenMemberPhotoKeys
+              )
+            : [],
       })),
       ...memberStories.map((s) => ({
         id: `story:${s.id}`,
@@ -396,11 +411,24 @@ function buildInitialDraft(
         subtitle: `${s.category}${s.narrator ? ` · Narr.: ${s.narrator}` : ''}`,
         body: formatChronologicalSlicesText(s.body || '', s.eraOrDate),
         comments: [],
-        photos: [],
+        photos:
+          s.approvedForOfficialDoc !== false
+            ? claimUniquePhotos(
+                (s.photos || []).map((ph, idx) => ({
+                  id: `m_st_${s.id}_${idx}`,
+                  url: ph.url,
+                  caption: ph.caption || s.title,
+                  sourceLabel: `História: ${s.title}`,
+                  date: s.eraOrDate,
+                })),
+                seenMemberPhotoKeys
+              )
+            : [],
       })),
       ...taggedPosts.map((p) => {
         const sortDate = getPostSortDate(p);
         const dateLabel = sortDate !== '9999-99-99' ? sortDate : 'Sem data';
+        const urls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
         return {
           id: `post:${p.id}`,
           kind: 'post' as const,
@@ -417,69 +445,44 @@ function buildInitialDraft(
             dateLabel: formatCommentDateLabel(c.createdAt),
             text: c.text,
           })),
-          photos: [],
+          photos:
+            p.approvedForOfficialDoc || p.visibility === 'private_mentions'
+              ? claimUniquePhotos(
+                  urls.map((url, idx) => ({
+                    id: `m_po_${p.id}_${idx}`,
+                    url,
+                    caption:
+                      p.photoCaptions?.[idx]?.trim() ||
+                      p.title?.trim() ||
+                      formatChronologicalSlicesText(p.content) ||
+                      p.authorName,
+                    sourceLabel: p.title ? `${p.title} (${p.authorName})` : p.authorName,
+                    date: sortDate,
+                  })),
+                  seenMemberPhotoKeys
+                )
+              : [],
         };
       }),
     ].sort((a, b) => compareDateAsc(a.date, b.date));
 
-    const rawPhotos: EditablePreviewPhoto[] = [];
-    for (const s of memberStories) {
-      if (s.approvedForOfficialDoc !== false) {
-        (s.photos || []).forEach((ph, idx) => {
-          rawPhotos.push({
-            id: `m_st_${s.id}_${idx}`,
-            url: ph.url,
-            caption: ph.caption || s.title,
-            sourceLabel: `História: ${s.title}`,
-            date: s.eraOrDate,
-          });
-        });
-      }
-    }
-    for (const p of taggedPosts) {
-      if (p.approvedForOfficialDoc || p.visibility === 'private_mentions') {
-        const urls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
-        urls.forEach((url, idx) => {
-          rawPhotos.push({
-            id: `m_po_${p.id}_${idx}`,
-            url,
-            caption:
-              p.photoCaptions?.[idx]?.trim() ||
-              p.title?.trim() ||
-              formatChronologicalSlicesText(p.content) ||
-              p.authorName,
-            sourceLabel: p.title ? `${p.title} (${p.authorName})` : p.authorName,
-            date: getPostSortDate(p),
-          });
-        });
-      }
-    }
-    for (const ev of matchedEvents) {
-      if ((ev.approvedForOfficialDoc !== false || ev.visibility === 'private_mentions') && ev.imageUrls?.length) {
-        ev.imageUrls.forEach((url, idx) => {
-          rawPhotos.push({
-            id: `m_ev_${ev.id}_${idx}`,
-            url,
-            caption: ev.photoCaptions?.[idx]?.trim() || ev.title,
-            sourceLabel: ev.title,
-            date: ev.date,
-          });
-        });
-      }
-    }
-    for (const d of personalDocs) {
-      if (d.fileType === 'image' && (d.approvedForOfficialDoc !== false || d.scope === 'self')) {
-        rawPhotos.push({
+    // Standalone personal biography/identification documents not already displayed inline
+    const standaloneDocPhotos = claimUniquePhotos(
+      personalDocs
+        .filter(
+          (d) =>
+            d.fileType === 'image' &&
+            (d.approvedForOfficialDoc !== false || d.scope === 'self')
+        )
+        .map((d) => ({
           id: `m_dc_${d.id}`,
           url: d.fileUrl,
           caption: d.summary || d.title,
           sourceLabel: d.title,
           date: d.docDate,
-        });
-      }
-    }
-
-    const photos = rawPhotos.sort((a, b) => compareDateAsc(a.date, b.date));
+        })),
+      seenMemberPhotoKeys
+    ).sort((a, b) => compareDateAsc(a.date, b.date));
 
     return {
       kind: 'member',
@@ -491,7 +494,7 @@ function buildInitialDraft(
         member.birthDate
       ),
       entries,
-      photos,
+      photos: standaloneDocPhotos,
     };
   }
 
@@ -512,6 +515,7 @@ function buildInitialDraft(
     .filter(isPostEligibleForFamilyDossier)
     .sort((a, b) => compareDateAsc(getPostSortDate(a), getPostSortDate(b)));
 
+  const seenDossierPhotoKeys = new Set<string>();
   const entries: EditablePreviewEntry[] = [
     ...sortedEvents.map((ev) => ({
       id: `event:${ev.id}`,
@@ -526,13 +530,19 @@ function buildInitialDraft(
         dateLabel: formatCommentDateLabel(c.createdAt),
         text: c.text,
       })),
-      photos: (ev.imageUrls || []).map((url, idx) => ({
-        id: `ev_inline_${ev.id}_${idx}`,
-        url,
-        caption: ev.photoCaptions?.[idx]?.trim() || `Fotografia ${idx + 1} · ${ev.title}`,
-        sourceLabel: ev.title,
-        date: ev.date,
-      })),
+      photos:
+        ev.approvedForOfficialDoc !== false
+          ? claimUniquePhotos(
+              (ev.imageUrls || []).map((url, idx) => ({
+                id: `ev_inline_${ev.id}_${idx}`,
+                url,
+                caption: ev.photoCaptions?.[idx]?.trim() || `Fotografia ${idx + 1} · ${ev.title}`,
+                sourceLabel: ev.title,
+                date: ev.date,
+              })),
+              seenDossierPhotoKeys
+            )
+          : [],
     })),
     ...sortedStories.map((s) => ({
       id: `story:${s.id}`,
@@ -542,13 +552,19 @@ function buildInitialDraft(
       subtitle: `${s.category}${s.narrator ? ` · Narr.: ${s.narrator}` : ''}`,
       body: formatChronologicalSlicesText(s.body || '', s.eraOrDate),
       comments: [],
-      photos: (s.photos || []).map((ph, idx) => ({
-        id: `st_inline_${s.id}_${idx}`,
-        url: ph.url,
-        caption: ph.caption || s.title,
-        sourceLabel: `História: ${s.title}`,
-        date: s.eraOrDate,
-      })),
+      photos:
+        s.approvedForOfficialDoc !== false
+          ? claimUniquePhotos(
+              (s.photos || []).map((ph, idx) => ({
+                id: `st_inline_${s.id}_${idx}`,
+                url: ph.url,
+                caption: ph.caption || s.title,
+                sourceLabel: `História: ${s.title}`,
+                date: s.eraOrDate,
+              })),
+              seenDossierPhotoKeys
+            )
+          : [],
     })),
     ...approvedDocs.map((d) => ({
       id: `doc:${d.id}`,
@@ -590,71 +606,33 @@ function buildInitialDraft(
           dateLabel: formatCommentDateLabel(c.createdAt),
           text: c.text,
         })),
-        photos: urls.map((url, idx) => ({
-          id: `po_inline_${p.id}_${idx}`,
-          url,
-          caption: p.photoCaptions?.[idx]?.trim() || `Fotografia ${idx + 1} · ${p.title || p.authorName}`,
-          sourceLabel: p.title || p.authorName,
-          date: sortDate,
-        })),
+        photos: claimUniquePhotos(
+          urls.map((url, idx) => ({
+            id: `po_inline_${p.id}_${idx}`,
+            url,
+            caption: p.photoCaptions?.[idx]?.trim() || `Fotografia ${idx + 1} · ${p.title || p.authorName}`,
+            sourceLabel: p.title || p.authorName,
+            date: sortDate,
+          })),
+          seenDossierPhotoKeys
+        ),
       };
     }),
   ];
 
-  const rawGallery: EditablePreviewPhoto[] = [];
-  for (const s of sortedStories) {
-    if (s.approvedForOfficialDoc !== false) {
-      (s.photos || []).forEach((ph, idx) => {
-        rawGallery.push({
-          id: `gal_st_${s.id}_${idx}`,
-          url: ph.url,
-          caption: ph.caption || s.title,
-          sourceLabel: `História: ${s.title}`,
-          date: s.eraOrDate,
-        });
-      });
-    }
-  }
-  for (const p of approvedPosts) {
-    const urls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
-    urls.forEach((url, idx) => {
-      rawGallery.push({
-        id: `gal_po_${p.id}_${idx}`,
-        url,
-        caption:
-          p.photoCaptions?.[idx]?.trim() ||
-          p.title?.trim() ||
-          formatChronologicalSlicesText(p.content) ||
-          p.authorName,
-        sourceLabel: p.title ? `${p.title} (${p.authorName})` : p.authorName,
-        date: getPostSortDate(p),
-      });
-    });
-  }
-  for (const ev of sortedEvents) {
-    if (ev.approvedForOfficialDoc !== false && ev.imageUrls?.length) {
-      ev.imageUrls.forEach((url, idx) => {
-        rawGallery.push({
-          id: `gal_ev_${ev.id}_${idx}`,
-          url,
-          caption: ev.photoCaptions?.[idx]?.trim() || ev.title,
-          sourceLabel: ev.title,
-          date: ev.date,
-        });
-      });
-    }
-  }
-  for (const d of approvedMemberDocs) {
-    if (d.fileType === 'image' && d.approvedForOfficialDoc === true) {
-      rawGallery.push({
+  // Section 5 only keeps standalone approved member-doc images not already displayed inside any item
+  const standaloneGallery: EditablePreviewPhoto[] = claimUniquePhotos(
+    approvedMemberDocs
+      .filter((d) => d.fileType === 'image' && d.approvedForOfficialDoc === true)
+      .map((d) => ({
         id: `gal_dc_${d.id}`,
         url: d.fileUrl,
         caption: d.summary || d.title,
         sourceLabel: d.title,
         date: d.docDate,
-      });
-    }
-  }
+      })),
+    seenDossierPhotoKeys
+  ).sort((a, b) => compareDateAsc(a.date, b.date));
 
   return {
     kind: payload.kind,
@@ -662,7 +640,7 @@ function buildInitialDraft(
     documentSubtitle:
       'Cronologia Oficial: Eventos & Publicações Aprovadas (Títulos, Descrições, Comentários & Fotos · Mais Antigo -> Mais Novo)',
     entries,
-    photos: rawGallery.sort((a, b) => compareDateAsc(a.date, b.date)),
+    photos: standaloneGallery,
   };
 }
 
@@ -1746,10 +1724,10 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
                     <div className="flex items-center justify-between gap-2 mb-4">
                       <div>
                         <h3 className="text-sm font-extrabold text-[#0A2E6E]">
-                          Fotografias da Galeria Oficial ({draft.photos.length})
+                          Fotografias Anexas Adicionais ({draft.photos.length})
                         </h3>
                         <p className="text-xs text-slate-500">
-                          Edite a descrição/legenda de cada fotografia ou elimine as fotos que não deseja incluir no PDF.
+                          As fotos de cada história, evento, menção ou publicação aparecem apenas nos respetivos detalhes (sem repetição). Aqui figuram apenas anexos visuais autónomos.
                         </p>
                       </div>
                     </div>

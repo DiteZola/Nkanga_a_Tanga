@@ -766,19 +766,19 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     async function scanIdentifications() {
       setLoadingMentionsAndEvents(true);
       try {
-        // Scan comments on visible recent posts
+        // Scan comments on visible recent posts that actually have comments
         const commentHits: { post: SocialPost; comment: PostComment }[] = [];
         await Promise.all(
           posts
-            .filter((p) => isPostVisibleToViewer(p, privacyViewer))
-            .slice(0, 40)
+            .filter((p) => isPostVisibleToViewer(p, privacyViewer) && (p.commentsCount ?? 1) > 0)
+            .slice(0, 20)
             .map(async (post) => {
             try {
               const snap = await getDocs(
                 query(
                   collection(db, 'posts', post.id, 'comments'),
                   where('familyId', '==', FAMILY_ID),
-                  limit(100)
+                  limit(80)
                 )
               );
               snap.docs.forEach((d) => {
@@ -799,19 +799,19 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
           })
         );
 
-        // Scan event attendances across visible events
+        // Scan event attendances across visible events that have attendees
         const eventHits: { event: FamilyEvent; attendance: EventAttendance }[] = [];
         await Promise.all(
           events
-            .filter((ev) => isEventVisibleToViewer(ev, privacyViewer))
-            .slice(0, 60)
+            .filter((ev) => isEventVisibleToViewer(ev, privacyViewer) && (ev.attendeesCount ?? 1) > 0)
+            .slice(0, 25)
             .map(async (ev) => {
             try {
               const snap = await getDocs(
                 query(
                   collection(db, 'events', ev.id, 'attendances'),
                   where('familyId', '==', FAMILY_ID),
-                  limit(150)
+                  limit(120)
                 )
               );
               snap.docs.forEach((d) => {

@@ -74,16 +74,25 @@ export default defineConfig(() => {
           clientsClaim: true,
           cleanupOutdatedCaches: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,jpeg,webp,woff2,webmanifest}'],
-          globIgnores: ['**/version.json'],
+          globIgnores: ['**/version.json', '**/404.html'],
           maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
           navigateFallback: 'index.html',
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [
+            /^\/api\//,
+            /\/version\.json(?:\?.*)?$/i,
+            /\/sw\.js(?:\?.*)?$/i,
+          ],
           runtimeCaching: [
+            {
+              urlPattern: ({ url }) => url.pathname.endsWith('/version.json'),
+              handler: 'NetworkOnly',
+            },
             {
               urlPattern: ({ request, url }) =>
                 request.mode === 'navigate' &&
                 url.origin === self.location.origin &&
-                !url.pathname.startsWith('/api/'),
+                !url.pathname.startsWith('/api/') &&
+                !url.pathname.endsWith('/version.json'),
               handler: 'NetworkFirst',
               options: {
                 cacheName: 'nkanga-pages-shell-v1',
@@ -176,6 +185,37 @@ export default defineConfig(() => {
                 2
               )
             );
+            fs.writeFileSync(path.resolve(distDir, '.nojekyll'), '');
+            fs.writeFileSync(
+              path.resolve(distDir, '404.html'),
+              `<!doctype html>
+<html lang="pt">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Família Ne Nkanga — Aldeia Tanga</title>
+    <script>
+      (function () {
+        var path = window.location.pathname || '/';
+        var docsIdx = path.indexOf('/docs');
+        var repoIdx = path.indexOf('/Nkanga_a_Tanga');
+        var target = '/';
+        if (docsIdx !== -1) {
+          target = path.slice(0, docsIdx) + '/docs/';
+        } else if (repoIdx !== -1) {
+          target = path.slice(0, repoIdx) + '/Nkanga_a_Tanga/';
+        } else {
+          target = path.replace(/\\/[^/]*$/, '/') || '/';
+        }
+        window.location.replace(
+          target + (window.location.search || '') + (window.location.hash || '')
+        );
+      })();
+    </script>
+  </head>
+  <body></body>
+</html>
+`
+            );
           }
 
           // Mirror production build into /docs for GitHub Pages ("/docs" folder hosting)
@@ -183,11 +223,6 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir)) {
             fs.rmSync(docsDir, { recursive: true, force: true });
             fs.cpSync(distDir, docsDir, { recursive: true, force: true });
-            fs.writeFileSync(path.resolve(docsDir, '.nojekyll'), '');
-            const distIndex = path.resolve(distDir, 'index.html');
-            if (fs.existsSync(distIndex)) {
-              fs.copyFileSync(distIndex, path.resolve(docsDir, '404.html'));
-            }
           }
         },
       },

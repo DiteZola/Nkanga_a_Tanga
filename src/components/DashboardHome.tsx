@@ -636,12 +636,25 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
               <span>Saldo Caixa Familiar</span>
               <Landmark className="w-4 h-4 text-[#F4B400]" />
             </div>
-            <p className="mt-2 text-xl sm:text-2xl font-bold text-[#0A2E6E] tabular-nums break-words">
-              {formatAOA(treasuryBalance)}
-            </p>
-            <p className="mt-1 text-xs text-slate-500 tabular-nums">
-              Entradas: {formatAOA(confirmedIn)}
-            </p>
+            {currentUser?.treasuryAccessRevoked && currentUser.role !== 'super_admin' ? (
+              <>
+                <p className="mt-2 text-sm font-bold text-amber-800">
+                  Visualização Revogada
+                </p>
+                <p className="mt-1 text-xs text-slate-500">
+                  Restaurada ao retomar contribuições na Caixa.
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="mt-2 text-xl sm:text-2xl font-bold text-[#0A2E6E] tabular-nums break-words">
+                  {formatAOA(treasuryBalance)}
+                </p>
+                <p className="mt-1 text-xs text-slate-500 tabular-nums">
+                  Entradas: {formatAOA(confirmedIn)}
+                </p>
+              </>
+            )}
           </div>
 
           <div className="bg-white border border-[#DCE6F5] rounded-xl p-4">

@@ -1126,7 +1126,9 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       setPostError('Publicações privadas não podem ser destacadas na Página Principal.');
       return;
     }
-    const postImages = getPostImages(post);
+    const postImages = Array.from(
+      new Set(getPostImages(post).map((u) => (u || '').trim()).filter(Boolean))
+    );
     if (!post.approvedForHome && postImages.length === 0) {
       setPostError(
         'Apenas publicações com pelo menos uma fotografia real podem ser aprovadas para a Página Principal.'
