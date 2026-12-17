@@ -455,7 +455,7 @@ function describeEdgePath(
   // Affinity (Marriage links)
   if (code === 'S') {
     return {
-      relationLabel: 'Cônjuge',
+      relationLabel: isMale ? 'Esposo (Cônjuge)' : 'Esposa (Cônjuge)',
       degreeLabel: 'Afinidade (Matrimónio)',
       degreeOrder: 1,
       isAffinity: true,
@@ -578,5 +578,264 @@ export function computeKinshipRelation(
   const all = getKinshipRelationsForMember(sourceId, members, 5);
   return all.find((r) => r.targetMember.id === targetId) || null;
 }
+
+export function formatGenderLabel(gender?: 'M' | 'F' | string): string {
+  return gender === 'F' ? 'Feminino' : 'Masculino';
+}
+
+export function formatVitalStatusLabel(
+  vitalStatusOrMember?:
+    | 'alive'
+    | 'deceased'
+    | string
+    | { vitalStatus?: 'alive' | 'deceased' | string; gender?: 'M' | 'F' | string },
+  gender?: 'M' | 'F' | string
+): string {
+  const vitalStatus =
+    typeof vitalStatusOrMember === 'object' && vitalStatusOrMember !== null
+      ? vitalStatusOrMember.vitalStatus
+      : vitalStatusOrMember;
+  const resolvedGender =
+    typeof vitalStatusOrMember === 'object' && vitalStatusOrMember !== null
+      ? vitalStatusOrMember.gender
+      : gender;
+  if (vitalStatus === 'deceased') {
+    return resolvedGender === 'F' ? 'Falecida (Em Memória)' : 'Falecido (Em Memória)';
+  }
+  return resolvedGender === 'F' ? 'Viva' : 'Vivo';
+}
+
+export function formatVitalBadgeShort(
+  vitalStatusOrMember?:
+    | 'alive'
+    | 'deceased'
+    | string
+    | { vitalStatus?: 'alive' | 'deceased' | string; gender?: 'M' | 'F' | string },
+  gender?: 'M' | 'F' | string
+): string {
+  const vitalStatus =
+    typeof vitalStatusOrMember === 'object' && vitalStatusOrMember !== null
+      ? vitalStatusOrMember.vitalStatus
+      : vitalStatusOrMember;
+  const resolvedGender =
+    typeof vitalStatusOrMember === 'object' && vitalStatusOrMember !== null
+      ? vitalStatusOrMember.gender
+      : gender;
+  if (vitalStatus === 'deceased') {
+    return 'Em Memória';
+  }
+  return resolvedGender === 'F' ? 'Viva' : 'Vivo';
+}
+
+export function canEditRegisteredMemberProfile(
+  member: Pick<FamilyMember, 'createdBy'> | null | undefined,
+  actor: { uid?: string; role?: string; isCoreFamily?: boolean } | null | undefined
+): boolean {
+  if (!member || !actor?.uid) return false;
+  if (actor.role === 'super_admin' || actor.role === 'elder') return true;
+  if (actor.isCoreFamily === false) return false;
+  return Boolean(member.createdBy && member.createdBy === actor.uid);
+}
+
+export interface DirectRelativeEntry {
+  member: FamilyMember;
+  relationLabel: string;
+}
+
+export interface DirectFamilyRelations {
+  father?: FamilyMember;
+  mother?: FamilyMember;
+  fatherDisplayName: string;
+  motherDisplayName: string;
+  linkedSpouses: FamilyMember[];
+  externalSpouseNames: string[];
+  siblings: DirectRelativeEntry[];
+  children: DirectRelativeEntry[];
+  grandchildren: DirectRelativeEntry[];
+  parentsSummary: string;
+  siblingsSummary: string;
+  childrenSummary: string;
+  grandchildrenSummary: string;
+  spousesSummary: string;
+  compactBlockText: string;
+}
+
+function normalizeRelationNameKey(name?: string): string {
+  return (name || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+}
+
+export function getDirectFamilyRelations(
+  member: FamilyMember,
+  allMembers: FamilyMember[]
+): DirectFamilyRelations {
+  const byId = new Map(allMembers.map((m) => [m.id, m]));
+  const byNorm = new Map(
+    allMembers.map((m) => [m.normalizedName || normalizeRelationNameKey(m.fullName), m])
+  );
+
+  const findByIdOrName = (id?: string, name?: string): FamilyMember | undefined => {
+    if (id && byId.has(id)) return byId.get(id);
+    if (name && name.trim().length >= 3) {
+      return byNorm.get(normalizeRelationNameKey(name));
+    }
+    return undefined;
+  };
+
+  const father = findByIdOrName(member.fatherId, member.fatherName);
+  const mother = findByIdOrName(member.motherId, member.motherName);
+
+  const fatherDisplayName = father?.fullName || member.fatherName?.trim() || '';
+  const motherDisplayName = mother?.fullName || member.motherName?.trim() || '';
+
+  const { linkedSpouses, externalSpouseNames } = getMemberSpouses(member, allMembers);
+
+  const memberNorm = member.normalizedName || normalizeRelationNameKey(member.fullName);
+  const fatherNorm = normalizeRelationNameKey(fatherDisplayName);
+  const motherNorm = normalizeRelationNameKey(motherDisplayName);
+
+  const seenSiblings = new Set<string>();
+  const siblings: DirectRelativeEntry[] = [];
+  for (const cand of allMembers) {
+    if (cand.id === member.id) continue;
+    const candFatherNorm = normalizeRelationNameKey(cand.fatherName);
+    const candMotherNorm = normalizeRelationNameKey(cand.motherName);
+    const sameFather = Boolean(
+      (member.fatherId && cand.fatherId === member.fatherId) ||
+        (father?.id && cand.fatherId === father.id) ||
+        (fatherNorm.length >= 4 && candFatherNorm === fatherNorm)
+    );
+    const sameMother = Boolean(
+      (member.motherId && cand.motherId === member.motherId) ||
+        (mother?.id && cand.motherId === mother.id) ||
+        (motherNorm.length >= 4 && candMotherNorm === motherNorm)
+    );
+    if (!sameFather && !sameMother) continue;
+    if (seenSiblings.has(cand.id)) continue;
+    seenSiblings.add(cand.id);
+    const isFemale = cand.gender === 'F';
+    const relationLabel =
+      sameFather && sameMother
+        ? isFemale
+          ? 'Irmã'
+          : 'Irmão'
+        : sameFather
+        ? isFemale
+          ? 'Meia-Irmã (mesmo Pai)'
+          : 'Meio-Irmão (mesmo Pai)'
+        : isFemale
+        ? 'Meia-Irmã (mesma Mãe)'
+        : 'Meio-Irmão (mesma Mãe)';
+    siblings.push({ member: cand, relationLabel });
+  }
+
+  const seenChildren = new Set<string>();
+  const children: DirectRelativeEntry[] = [];
+  for (const cand of allMembers) {
+    if (cand.id === member.id) continue;
+    const isFatherOfCand =
+      cand.fatherId === member.id ||
+      (member.gender === 'M' &&
+        memberNorm.length >= 4 &&
+        normalizeRelationNameKey(cand.fatherName) === memberNorm &&
+        !cand.fatherId);
+    const isMotherOfCand =
+      cand.motherId === member.id ||
+      (member.gender === 'F' &&
+        memberNorm.length >= 4 &&
+        normalizeRelationNameKey(cand.motherName) === memberNorm &&
+        !cand.motherId);
+    if (!isFatherOfCand && !isMotherOfCand) continue;
+    if (seenChildren.has(cand.id)) continue;
+    seenChildren.add(cand.id);
+    children.push({
+      member: cand,
+      relationLabel: cand.gender === 'F' ? 'Filha' : 'Filho',
+    });
+  }
+
+  const childIds = new Set(children.map((c) => c.member.id));
+  const seenGrandchildren = new Set<string>();
+  const grandchildren: DirectRelativeEntry[] = [];
+  for (const cand of allMembers) {
+    if (cand.id === member.id || childIds.has(cand.id)) continue;
+    const hasChildParent =
+      (cand.fatherId && childIds.has(cand.fatherId)) ||
+      (cand.motherId && childIds.has(cand.motherId));
+    if (!hasChildParent) continue;
+    if (seenGrandchildren.has(cand.id)) continue;
+    seenGrandchildren.add(cand.id);
+    grandchildren.push({
+      member: cand,
+      relationLabel: cand.gender === 'F' ? 'Neta' : 'Neto',
+    });
+  }
+
+  const byBirthAsc = (a: DirectRelativeEntry, b: DirectRelativeEntry) =>
+    (a.member.birthDate || '').localeCompare(b.member.birthDate || '') ||
+    a.member.fullName.localeCompare(b.member.fullName);
+
+  siblings.sort(byBirthAsc);
+  children.sort(byBirthAsc);
+  grandchildren.sort(byBirthAsc);
+
+  const parentParts = [
+    fatherDisplayName ? `Pai: ${fatherDisplayName}` : null,
+    motherDisplayName ? `Mãe: ${motherDisplayName}` : null,
+  ].filter(Boolean);
+  const parentsSummary = parentParts.length > 0 ? parentParts.join(' · ') : 'Não associados';
+
+  const siblingsSummary =
+    siblings.length > 0
+      ? siblings.map((s) => `${s.member.fullName} (${s.relationLabel})`).join(', ')
+      : 'Sem irmãos/irmãs registados';
+
+  const childrenSummary =
+    children.length > 0
+      ? children.map((c) => `${c.member.fullName} (${c.relationLabel})`).join(', ')
+      : 'Sem filhos/filhas registados';
+
+  const grandchildrenSummary =
+    grandchildren.length > 0
+      ? grandchildren.map((g) => `${g.member.fullName} (${g.relationLabel})`).join(', ')
+      : 'Sem netos/netas registados';
+
+  const spouseParts = [
+    ...linkedSpouses.map((s) => `${s.fullName} (${s.gender === 'F' ? 'Esposa' : 'Esposo'})`),
+    ...externalSpouseNames,
+  ];
+  const spousesSummary =
+    spouseParts.length > 0 ? spouseParts.join(', ') : 'Sem cônjuge associado';
+
+  const blockParts = [
+    parentParts.length > 0 ? `Pais: ${parentParts.join(' | ')}` : 'Pais: Não associados',
+    spouseParts.length > 0 ? `Cônjuge(s): ${spouseParts.join(', ')}` : null,
+    siblings.length > 0 ? `Irmãos/Irmãs (${siblings.length}): ${siblingsSummary}` : null,
+    children.length > 0 ? `Filhos/Filhas (${children.length}): ${childrenSummary}` : null,
+    grandchildren.length > 0 ? `Netos/Netas (${grandchildren.length}): ${grandchildrenSummary}` : null,
+  ].filter(Boolean);
+
+  return {
+    father,
+    mother,
+    fatherDisplayName,
+    motherDisplayName,
+    linkedSpouses,
+    externalSpouseNames,
+    siblings,
+    children,
+    grandchildren,
+    parentsSummary,
+    siblingsSummary,
+    childrenSummary,
+    grandchildrenSummary,
+    spousesSummary,
+    compactBlockText: blockParts.join('\n'),
+  };
+}
+
 
 

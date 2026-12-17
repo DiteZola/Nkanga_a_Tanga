@@ -697,3 +697,223 @@ export function analyzeFamilyIntelligence(
     },
   };
 }
+
+function getMemberRecordScore(m: FamilyMember): number {
+  let score = 0;
+  if (m.linkedUid) score += 25;
+  if (m.photoUrl) score += 18;
+  if (m.biography && m.biography.trim().length > 0) score += 15;
+  if (m.autobiography && m.autobiography.trim().length > 0) score += 12;
+  if (m.fatherId || m.motherId) score += 10;
+  if (m.fatherName || m.motherName) score += 6;
+  if (m.spouseIds && m.spouseIds.length > 0) score += 5;
+  if (m.birthDate && m.birthDate !== '1980-01-01') score += 5;
+  if (m.username) score += 4;
+  if (m.approvedForOfficialDoc) score += 4;
+  if (m.id.startsWith('mem_user_')) score += 3;
+  return score;
+}
+
+function getMemberCodeSortNumber(code?: string): number {
+  const match = (code || '').match(/(\d+)/);
+  return match ? parseInt(match[1], 10) : 999999;
+}
+
+function mergeTwoMemberRecords(primary: FamilyMember, secondary: FamilyMember): FamilyMember {
+  const mergedSpouseIds = Array.from(
+    new Set([...(primary.spouseIds || []), ...(secondary.spouseIds || [])].filter(Boolean))
+  );
+  const mergedSpouseNames = Array.from(
+    new Set([...(primary.spouseNames || []), ...(secondary.spouseNames || [])].filter(Boolean))
+  );
+  const mergedCustomFields =
+    primary.customFields && primary.customFields.length > 0
+      ? primary.customFields
+      : secondary.customFields;
+
+  return {
+    ...secondary,
+    ...primary,
+    memberCode:
+      getMemberCodeSortNumber(secondary.memberCode) < getMemberCodeSortNumber(primary.memberCode)
+        ? secondary.memberCode
+        : primary.memberCode,
+    linkedUid: primary.linkedUid || secondary.linkedUid,
+    photoUrl: primary.photoUrl || secondary.photoUrl,
+    username: primary.username || secondary.username,
+    birthDate:
+      primary.birthDate && primary.birthDate !== '1980-01-01'
+        ? primary.birthDate
+        : secondary.birthDate || primary.birthDate,
+    fatherId: primary.fatherId || secondary.fatherId,
+    fatherName: primary.fatherName || secondary.fatherName,
+    fatherFamilyName: primary.fatherFamilyName || secondary.fatherFamilyName,
+    fatherVillage: primary.fatherVillage || secondary.fatherVillage,
+    fatherCountry: primary.fatherCountry || secondary.fatherCountry,
+    fatherProvince: primary.fatherProvince || secondary.fatherProvince,
+    fatherMunicipality: primary.fatherMunicipality || secondary.fatherMunicipality,
+    fatherPhotoUrl: primary.fatherPhotoUrl || secondary.fatherPhotoUrl,
+    motherId: primary.motherId || secondary.motherId,
+    motherName: primary.motherName || secondary.motherName,
+    motherFamilyName: primary.motherFamilyName || secondary.motherFamilyName,
+    motherVillage: primary.motherVillage || secondary.motherVillage,
+    motherCountry: primary.motherCountry || secondary.motherCountry,
+    motherProvince: primary.motherProvince || secondary.motherProvince,
+    motherMunicipality: primary.motherMunicipality || secondary.motherMunicipality,
+    motherPhotoUrl: primary.motherPhotoUrl || secondary.motherPhotoUrl,
+    spouseIds: mergedSpouseIds.length > 0 ? mergedSpouseIds : primary.spouseIds,
+    spouseNames: mergedSpouseNames.length > 0 ? mergedSpouseNames : primary.spouseNames,
+    biography:
+      (primary.biography?.length || 0) >= (secondary.biography?.length || 0)
+        ? primary.biography
+        : secondary.biography,
+    autobiography:
+      (primary.autobiography?.length || 0) >= (secondary.autobiography?.length || 0)
+        ? primary.autobiography
+        : secondary.autobiography,
+    occupation: primary.occupation || secondary.occupation,
+    approvedForOfficialDoc: Boolean(primary.approvedForOfficialDoc || secondary.approvedForOfficialDoc),
+    ...(mergedCustomFields ? { customFields: mergedCustomFields } : {}),
+  };
+}
+
+/**
+ * Collapses duplicate FamilyMember records (such as duplicated initial super_admin
+ * records created by concurrent linking or legacy migration) while preserving the
+ * richest record and remapping any fatherId/motherId/spouseIds pointers.
+ */
+export function deduplicateFamilyMembers(members: FamilyMember[]): FamilyMember[] {
+  if (!Array.isArray(members) || members.length <= 1) return members || [];
+
+  const pickBetter = (a: FamilyMember, b: FamilyMember): [FamilyMember, FamilyMember] => {
+    const scoreA = getMemberRecordScore(a);
+    const scoreB = getMemberRecordScore(b);
+    if (scoreA !== scoreB) {
+      return scoreA > scoreB ? [a, b] : [b, a];
+    }
+    const codeA = getMemberCodeSortNumber(a.memberCode);
+    const codeB = getMemberCodeSortNumber(b.memberCode);
+    if (codeA !== codeB) {
+      return codeA < codeB ? [a, b] : [b, a];
+    }
+    return a.id <= b.id ? [a, b] : [b, a];
+  };
+
+  const idRemap = new Map<string, string>();
+
+  // Pass 1: Collapse records sharing the exact same linkedUid
+  const byLinkedUid = new Map<string, FamilyMember>();
+  const afterUidPass: FamilyMember[] = [];
+  for (const m of members) {
+    if (!m.linkedUid) {
+      afterUidPass.push(m);
+      continue;
+    }
+    const existing = byLinkedUid.get(m.linkedUid);
+    if (!existing) {
+      byLinkedUid.set(m.linkedUid, m);
+    } else {
+      const [winner, loser] = pickBetter(existing, m);
+      const merged = mergeTwoMemberRecords(winner, loser);
+      byLinkedUid.set(m.linkedUid, merged);
+      idRemap.set(loser.id, winner.id);
+    }
+  }
+
+  const combinedAfterUid = [...byLinkedUid.values(), ...afterUidPass];
+
+  // Pass 2: Collapse exact normalizedName duplicates belonging to the same person
+  // (e.g., same linkedUid/unlinked stub or matching birthDate/empty placeholder)
+  const byNormName = new Map<string, FamilyMember[]>();
+  const deduped: FamilyMember[] = [];
+
+  const isSamePersonDuplicate = (a: FamilyMember, b: FamilyMember): boolean => {
+    if (a.linkedUid && b.linkedUid) {
+      return a.linkedUid === b.linkedUid;
+    }
+    if (a.gender !== b.gender && a.gender && b.gender) {
+      return false;
+    }
+    if (a.linkedUid || b.linkedUid) {
+      const bBirth = (b.birthDate || '').trim();
+      const aBirth = (a.birthDate || '').trim();
+      if (
+        !aBirth ||
+        !bBirth ||
+        aBirth === bBirth ||
+        aBirth === '1980-01-01' ||
+        bBirth === '1980-01-01'
+      ) {
+        return true;
+      }
+      return false;
+    }
+    // Neither has linkedUid: collapse only if exact same birthDate (including same placeholder) & parents don't conflict
+    const aBirth = (a.birthDate || '').trim();
+    const bBirth = (b.birthDate || '').trim();
+    if (aBirth && bBirth && aBirth === bBirth) {
+      if (a.fatherId && b.fatherId && a.fatherId !== b.fatherId) return false;
+      if (a.motherId && b.motherId && a.motherId !== b.motherId) return false;
+      return true;
+    }
+    return false;
+  };
+
+  for (const m of combinedAfterUid) {
+    const norm = m.normalizedName || normalizeText(m.fullName || '');
+    if (norm.length < 3) {
+      deduped.push(m);
+      continue;
+    }
+    const bucket = byNormName.get(norm) || [];
+    const matchIdx = bucket.findIndex((existing) => isSamePersonDuplicate(existing, m));
+    if (matchIdx === -1) {
+      bucket.push(m);
+      byNormName.set(norm, bucket);
+    } else {
+      const existing = bucket[matchIdx];
+      const [winner, loser] = pickBetter(existing, m);
+      const merged = mergeTwoMemberRecords(winner, loser);
+      bucket[matchIdx] = merged;
+      idRemap.set(loser.id, winner.id);
+    }
+  }
+
+  for (const bucket of byNormName.values()) {
+    deduped.push(...bucket);
+  }
+
+  if (idRemap.size === 0) return deduped;
+
+  const resolveId = (id?: string): string | undefined => {
+    if (!id) return undefined;
+    let cur = id;
+    const seen = new Set<string>();
+    while (idRemap.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = idRemap.get(cur)!;
+    }
+    return cur;
+  };
+
+  return deduped.map((m) => {
+    const nextFatherId = resolveId(m.fatherId);
+    const nextMotherId = resolveId(m.motherId);
+    const nextSpouseIds = m.spouseIds
+      ? Array.from(
+          new Set(
+            m.spouseIds
+              .map((sid) => resolveId(sid) || sid)
+              .filter((sid) => sid && sid !== m.id)
+          )
+        )
+      : undefined;
+    return {
+      ...m,
+      ...(nextFatherId ? { fatherId: nextFatherId } : {}),
+      ...(nextMotherId ? { motherId: nextMotherId } : {}),
+      ...(nextSpouseIds ? { spouseIds: nextSpouseIds } : {}),
+    };
+  });
+}
+

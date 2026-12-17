@@ -194,8 +194,21 @@ service cloud.firestore {
         incoming().fullName is string && incoming().fullName.size() >= 1 && incoming().fullName.size() <= 200 &&
         incoming().vitalStatus in ['alive', 'deceased'] &&
         (incoming().createdBy == request.auth.uid || isAdmin());
-      allow update: if isCore() && isFamily(incoming()) &&
-        (!('approvedForOfficialDoc' in incoming().diff(existing()).affectedKeys()) || isElder());
+      allow update: if isFamily(incoming()) && (
+        isElder() ||
+        (
+          isCore() &&
+          existing().get('createdBy', '') == request.auth.uid &&
+          !('approvedForOfficialDoc' in incoming().diff(existing()).affectedKeys()) &&
+          incoming().get('createdBy', '') == existing().get('createdBy', '')
+        ) ||
+        (
+          isCore() &&
+          existing().get('linkedUid', '') in ['', null] &&
+          incoming().get('linkedUid', '') == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['linkedUid', 'platformAccessStatus', 'username', 'updatedAt'])
+        )
+      );
       allow delete: if isSecretary() ||
         (isCore() && existing().get('createdBy', '') == request.auth.uid && existing().get('linkedUid', null) in [null, '']);
     }
@@ -203,12 +216,18 @@ service cloud.firestore {
     match /memberContacts/{memberId} {
       allow get: if isCore() && (resource == null || isSecretary() || existing().get('ownerUid', '') == request.auth.uid);
       allow list: if isCore() && (isSecretary() || existing().get('ownerUid', '') == request.auth.uid);
-      allow create, update: if isCore() && isFamily(incoming()) && incoming().memberId == memberId && (
-        isSecretary() ||
-        incoming().get('ownerUid', '') == request.auth.uid ||
-        (resource != null && existing().get('ownerUid', '') == request.auth.uid)
+      allow create: if isCore() && isFamily(incoming()) && incoming().memberId == memberId && (
+        isElder() ||
+        incoming().get('ownerUid', '') == request.auth.uid
       );
-      allow delete: if isSecretary() || (isCore() && existing().get('ownerUid', '') == request.auth.uid);
+      allow update: if isCore() && isFamily(incoming()) && incoming().memberId == memberId && (
+        isElder() ||
+        (
+          existing().get('ownerUid', '') == request.auth.uid &&
+          incoming().get('ownerUid', '') == existing().get('ownerUid', '')
+        )
+      );
+      allow delete: if isElder() || (isCore() && existing().get('ownerUid', '') == request.auth.uid);
     }
 
     match /memberIdentityIndex/{indexId} {

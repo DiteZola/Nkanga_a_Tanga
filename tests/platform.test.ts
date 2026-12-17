@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { deduplicateFamilyMembers } from '../src/lib/familyIntelligence';
+import {
+  canEditRegisteredMemberProfile,
+  formatGenderLabel,
+  formatVitalBadgeShort,
+  formatVitalStatusLabel,
+  getDirectFamilyRelations,
+} from '../src/lib/lineage';
 import {
   clearInMemoryOfflineSnapshots,
   readOfflineSnapshot,
@@ -327,3 +335,297 @@ test('offlineCache serializes Firestore timestamps and stores snapshots in memor
   assert.equal(readBack?.length, 1);
   assert.equal(readBack?.[0].fullName, 'Manuel Ngonga');
 });
+
+// ---------------------------------------------------------------------------
+// 4. Super Admin / Member Deduplication & Pointer Remapping Tests
+// ---------------------------------------------------------------------------
+test('deduplicateFamilyMembers collapses duplicate super_admin records and remaps child/spouse pointers', () => {
+  const baseMember: Omit<FamilyMember, 'id' | 'memberCode' | 'fullName'> = {
+    familyId: 'ne-nkanga',
+    normalizedName: 'antonio nkanga',
+    familyName: 'Nkanga',
+    originVillage: 'Tanga',
+    generation: 1,
+    branchName: 'Ramo Principal',
+    lineageType: 'familia_materna',
+    gender: 'M',
+    birthDate: '1965-05-10',
+    vitalStatus: 'alive',
+    country: 'Angola',
+    provinceOrCity: 'Luanda',
+    residesInAngola: true,
+    identitySignature: 'antonio nkanga|1965-05-10',
+    photoUrl: '',
+    biography: '',
+    createdBy: 'uid-admin-1',
+  };
+
+  const dupAdminStub: FamilyMember = {
+    ...baseMember,
+    id: 'mem_legacy_dup',
+    memberCode: 'NK-002',
+    fullName: 'António Nkanga',
+    linkedUid: 'uid-admin-1',
+    photoUrl: '',
+    biography: '',
+  };
+
+  const canonicalAdmin: FamilyMember = {
+    ...baseMember,
+    id: 'mem_user_uid-admin-1',
+    memberCode: 'NK-001',
+    fullName: 'António Nkanga',
+    linkedUid: 'uid-admin-1',
+    photoUrl: 'https://cdn.example/antonio.jpg',
+    biography: 'Primeiro administrador geral da família.',
+  };
+
+  const legacyUnlinkedSamePerson: FamilyMember = {
+    ...baseMember,
+    id: 'mem_manual_1',
+    memberCode: 'NK-003',
+    fullName: 'António Nkanga',
+    birthDate: '1980-01-01',
+    linkedUid: undefined,
+    spouseIds: ['mem_spouse_1'],
+  };
+
+  const childReferencingDup: FamilyMember = {
+    ...baseMember,
+    id: 'mem_child_1',
+    memberCode: 'NK-004',
+    fullName: 'Maria Nkanga',
+    normalizedName: 'maria nkanga',
+    generation: 2,
+    gender: 'F',
+    birthDate: '1992-08-20',
+    fatherId: 'mem_legacy_dup',
+    motherId: 'mem_spouse_1',
+    linkedUid: 'uid-child-1',
+  };
+
+  const deduped = deduplicateFamilyMembers([
+    dupAdminStub,
+    canonicalAdmin,
+    legacyUnlinkedSamePerson,
+    childReferencingDup,
+  ]);
+
+  const adminRecords = deduped.filter((m) => m.normalizedName === 'antonio nkanga');
+  assert.equal(adminRecords.length, 1);
+  assert.equal(adminRecords[0].id, 'mem_user_uid-admin-1');
+  assert.equal(adminRecords[0].memberCode, 'NK-001');
+  assert.equal(adminRecords[0].photoUrl, 'https://cdn.example/antonio.jpg');
+  assert.deepEqual(adminRecords[0].spouseIds, ['mem_spouse_1']);
+
+  const child = deduped.find((m) => m.id === 'mem_child_1');
+  assert.ok(child);
+  assert.equal(child.fatherId, 'mem_user_uid-admin-1');
+});
+
+// ---------------------------------------------------------------------------
+// 5. Gendered Kinship Labels & Full Direct Family Relations Tests
+// ---------------------------------------------------------------------------
+test('lineage helpers format gender/vital status accurately and resolve parents, siblings, children, grandchildren & spouses', () => {
+  assert.equal(formatGenderLabel('M'), 'Masculino');
+  assert.equal(formatGenderLabel('F'), 'Feminino');
+  assert.equal(formatVitalStatusLabel('alive', 'M'), 'Vivo');
+  assert.equal(formatVitalStatusLabel('alive', 'F'), 'Viva');
+  assert.equal(formatVitalStatusLabel('deceased', 'M'), 'Falecido (Em Memória)');
+  assert.equal(formatVitalStatusLabel('deceased', 'F'), 'Falecida (Em Memória)');
+  assert.equal(formatVitalBadgeShort({ gender: 'F', vitalStatus: 'alive' }), 'Viva');
+  assert.equal(formatVitalBadgeShort({ gender: 'M', vitalStatus: 'deceased' }), 'Em Memória');
+
+  const mk = (overrides: Partial<FamilyMember> & Pick<FamilyMember, 'id' | 'fullName' | 'gender'>): FamilyMember => ({
+    familyId: 'ne-nkanga',
+    memberCode: `NK-${overrides.id}`,
+    normalizedName: overrides.fullName.toLowerCase(),
+    familyName: 'Nkanga',
+    originVillage: 'Tanga',
+    generation: 2,
+    branchName: 'Ramo Tanga',
+    lineageType: 'familia_materna',
+    birthDate: '1985-01-01',
+    vitalStatus: 'alive',
+    country: 'Angola',
+    provinceOrCity: 'Luanda',
+    residesInAngola: true,
+    identitySignature: `${overrides.fullName.toLowerCase()}|1985-01-01`,
+    photoUrl: '',
+    biography: '',
+    createdBy: 'u1',
+    ...overrides,
+  });
+
+  const grandfather = mk({ id: 'av1', fullName: 'João Nkanga', gender: 'M', generation: 1, birthDate: '1940-01-01', vitalStatus: 'deceased' });
+  const grandmother = mk({ id: 'av2', fullName: 'Ana Nkanga', gender: 'F', generation: 1, birthDate: '1945-01-01', spouseIds: ['av1'] });
+  const person = mk({
+    id: 'p1',
+    fullName: 'Pedro Nkanga',
+    gender: 'M',
+    generation: 2,
+    birthDate: '1975-03-10',
+    fatherId: 'av1',
+    motherId: 'av2',
+    spouseIds: ['sp1'],
+  });
+  const spouse = mk({ id: 'sp1', fullName: 'Rosa Nkanga', gender: 'F', generation: 2, spouseIds: ['p1'] });
+  const sister = mk({
+    id: 'sis1',
+    fullName: 'Luísa Nkanga',
+    gender: 'F',
+    generation: 2,
+    birthDate: '1978-05-12',
+    fatherId: 'av1',
+    motherId: 'av2',
+  });
+  const halfBrother = mk({
+    id: 'bro1',
+    fullName: 'Carlos Nkanga',
+    gender: 'M',
+    generation: 2,
+    birthDate: '1980-06-15',
+    fatherId: 'av1',
+  });
+  const daughter = mk({
+    id: 'ch1',
+    fullName: 'Beatriz Nkanga',
+    gender: 'F',
+    generation: 3,
+    birthDate: '2000-02-20',
+    fatherId: 'p1',
+    motherId: 'sp1',
+  });
+  const son = mk({
+    id: 'ch2',
+    fullName: 'Mateus Nkanga',
+    gender: 'M',
+    generation: 3,
+    birthDate: '2003-07-11',
+    fatherId: 'p1',
+    motherId: 'sp1',
+  });
+  const grandson = mk({
+    id: 'gc1',
+    fullName: 'Lucas Nkanga',
+    gender: 'M',
+    generation: 4,
+    birthDate: '2022-09-01',
+    motherId: 'ch1',
+  });
+  const granddaughter = mk({
+    id: 'gc2',
+    fullName: 'Sofia Nkanga',
+    gender: 'F',
+    generation: 4,
+    birthDate: '2024-04-10',
+    fatherId: 'ch2',
+  });
+
+  const all = [grandfather, grandmother, person, spouse, sister, halfBrother, daughter, son, grandson, granddaughter];
+  const rels = getDirectFamilyRelations(person, all);
+
+  assert.equal(rels.father?.id, 'av1');
+  assert.equal(rels.mother?.id, 'av2');
+  assert.equal(rels.spousesSummary, 'Rosa Nkanga (Esposo)'.replace('Esposo', 'Esposa'));
+  assert.deepEqual(
+    rels.siblings.map((s) => `${s.member.fullName}:${s.relationLabel}`),
+    ['Luísa Nkanga:Irmã', 'Carlos Nkanga:Meio-Irmão (mesmo Pai)']
+  );
+  assert.deepEqual(
+    rels.children.map((c) => `${c.member.fullName}:${c.relationLabel}`),
+    ['Beatriz Nkanga:Filha', 'Mateus Nkanga:Filho']
+  );
+  assert.deepEqual(
+    rels.grandchildren.map((g) => `${g.member.fullName}:${g.relationLabel}`),
+    ['Lucas Nkanga:Neto', 'Sofia Nkanga:Neta']
+  );
+  assert.ok(rels.compactBlockText.includes('Pais: Pai: João Nkanga | Mãe: Ana Nkanga'));
+  assert.ok(rels.compactBlockText.includes('Irmãos/Irmãs (2)'));
+  assert.ok(rels.compactBlockText.includes('Filhos/Filhas (2)'));
+  assert.ok(rels.compactBlockText.includes('Netos/Netas (2)'));
+});
+
+// ---------------------------------------------------------------------------
+// 6. Member Profile Edit Permission Rules Tests
+// ---------------------------------------------------------------------------
+test('canEditRegisteredMemberProfile allows only the member creator, super_admin, and elder', () => {
+  const livingMemberCreatedByU1 = { createdBy: 'u1', vitalStatus: 'alive' as const };
+  const deceasedMemberCreatedByU1 = { createdBy: 'u1', vitalStatus: 'deceased' as const };
+
+  // Creator can edit
+  assert.equal(
+    canEditRegisteredMemberProfile(livingMemberCreatedByU1, {
+      uid: 'u1',
+      role: 'member',
+      isCoreFamily: true,
+    }),
+    true
+  );
+
+  // Super Admin and Elder can edit any registered member (even created by another user)
+  assert.equal(
+    canEditRegisteredMemberProfile(livingMemberCreatedByU1, {
+      uid: 'admin-uid',
+      role: 'super_admin',
+      isCoreFamily: true,
+    }),
+    true
+  );
+  assert.equal(
+    canEditRegisteredMemberProfile(deceasedMemberCreatedByU1, {
+      uid: 'elder-uid',
+      role: 'elder',
+      isCoreFamily: true,
+    }),
+    true
+  );
+
+  // Another family member cannot edit living OR deceased members they did not register
+  assert.equal(
+    canEditRegisteredMemberProfile(livingMemberCreatedByU1, {
+      uid: 'u2',
+      role: 'member',
+      isCoreFamily: true,
+    }),
+    false
+  );
+  assert.equal(
+    canEditRegisteredMemberProfile(deceasedMemberCreatedByU1, {
+      uid: 'u2',
+      role: 'member',
+      isCoreFamily: true,
+    }),
+    false
+  );
+
+  // Secretary / Treasurer who did not register the member cannot edit their profile
+  assert.equal(
+    canEditRegisteredMemberProfile(livingMemberCreatedByU1, {
+      uid: 'sec-uid',
+      role: 'secretary',
+      isCoreFamily: true,
+    }),
+    false
+  );
+  assert.equal(
+    canEditRegisteredMemberProfile(livingMemberCreatedByU1, {
+      uid: 'treas-uid',
+      role: 'treasurer',
+      isCoreFamily: true,
+    }),
+    false
+  );
+
+  // External amigo/convidado cannot edit even if isCoreFamily is false
+  assert.equal(
+    canEditRegisteredMemberProfile(livingMemberCreatedByU1, {
+      uid: 'u1',
+      role: 'member',
+      isCoreFamily: false,
+    }),
+    false
+  );
+});
+
+

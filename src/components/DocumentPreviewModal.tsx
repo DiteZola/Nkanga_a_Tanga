@@ -33,6 +33,12 @@ import {
   generateTreasuryPDF,
   getPostSortDate,
 } from '../lib/pdfGenerator';
+import { deduplicateFamilyMembers } from '../lib/familyIntelligence';
+import {
+  formatGenderLabel,
+  formatVitalBadgeShort,
+  getDirectFamilyRelations,
+} from '../lib/lineage';
 import {
   isEventEligibleForFamilyDossier,
   isPostEligibleForFamilyDossier,
@@ -108,19 +114,22 @@ function buildInitialDraft(
   const { settings } = payload;
 
   if (payload.kind === 'members') {
-    const list = payload.members || [];
+    const list = deduplicateFamilyMembers(payload.members || []);
     const filterLabel = payload.filterLabel || 'Todos os Membros';
     return {
       kind: 'members',
-      documentTitle: 'Registo Oficial de Membros por Geração',
+      documentTitle: 'Registo Oficial de Membros por Geração & Relações',
       documentSubtitle: `Filtro aplicado: ${filterLabel} · Total de membros listados: ${list.length}`,
-      rows: list.map((m) => ({
-        id: m.id,
-        title: m.fullName,
-        subtitle: `${m.memberCode} · ${m.generation}ª Geração · ${m.originVillage}`,
-        meta: `${m.country} · ${m.provinceOrCity}`,
-        note: m.branchName,
-      })),
+      rows: list.map((m) => {
+        const rels = getDirectFamilyRelations(m, list);
+        return {
+          id: m.id,
+          title: m.fullName,
+          subtitle: `${m.memberCode} · ${formatGenderLabel(m.gender)} · ${formatVitalBadgeShort(m.vitalStatus, m.gender)} · ${m.generation}ª Geração · ${m.originVillage}`,
+          meta: `${m.country} · ${m.provinceOrCity}`,
+          note: `${m.branchName} | ${rels.compactBlockText.replace(/\n/g, ' · ')}`,
+        };
+      }),
       photos: [],
     };
   }
@@ -484,14 +493,19 @@ function buildInitialDraft(
       seenMemberPhotoKeys
     ).sort((a, b) => compareDateAsc(a.date, b.date));
 
+    const dedupedPool = deduplicateFamilyMembers(
+      payload.allMembers?.length ? payload.allMembers : [member]
+    );
+    const canonicalMember = dedupedPool.find((m) => m.id === member.id) || member;
+
     return {
       kind: 'member',
-      documentTitle: `História Pessoal, Biografia & Linhagem — ${member.fullName}`,
-      documentSubtitle: `Código Único: ${member.memberCode} · ${member.generation}ª Geração · ${member.originVillage}`,
-      bioText: formatChronologicalSlicesText(member.biography || '', member.birthDate),
+      documentTitle: `História Pessoal, Biografia & Linhagem — ${canonicalMember.fullName}`,
+      documentSubtitle: `${canonicalMember.memberCode} · ${formatGenderLabel(canonicalMember.gender)} · ${formatVitalBadgeShort(canonicalMember.vitalStatus, canonicalMember.gender)} · ${canonicalMember.generation}ª Geração · ${canonicalMember.originVillage}`,
+      bioText: formatChronologicalSlicesText(canonicalMember.biography || '', canonicalMember.birthDate),
       autobiographyText: formatChronologicalSlicesText(
-        member.autobiography || '',
-        member.birthDate
+        canonicalMember.autobiography || '',
+        canonicalMember.birthDate
       ),
       entries,
       photos: standaloneDocPhotos,
@@ -784,15 +798,20 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
     try {
       if (payload.kind === 'members') {
         await generateMembersPDF(
-          payload.members || [],
+          deduplicateFamilyMembers(payload.members || []),
           payload.filterLabel || 'Todos os Membros',
           payload.settings,
           draft
         );
       } else if (payload.kind === 'member' && payload.member) {
+        const dedupedMembers = deduplicateFamilyMembers(
+          payload.allMembers || payload.members || [payload.member]
+        );
+        const canonicalMember =
+          dedupedMembers.find((m) => m.id === payload.member!.id) || payload.member;
         await generateMemberLineagePDF(
-          payload.member,
-          payload.allMembers || payload.members || [],
+          canonicalMember,
+          dedupedMembers,
           payload.contact ?? null,
           payload.settings,
           {
@@ -822,7 +841,7 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
           payload.documents || [],
           payload.settings,
           {
-            members: payload.members,
+            members: deduplicateFamilyMembers(payload.members || []),
             posts: payload.posts,
             stories: payload.stories,
             memberDocuments: payload.memberDocuments,
@@ -834,7 +853,7 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
         );
       } else if (payload.kind === 'dossier') {
         await generateOfficialElderDossierPDF(
-          payload.members || [],
+          deduplicateFamilyMembers(payload.members || []),
           payload.posts || [],
           payload.events || [],
           payload.documents || [],
@@ -851,7 +870,7 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
       } else if (payload.kind === 'story' && payload.story) {
         await generateSingleStoryPDF(
           payload.story,
-          payload.allMembers || payload.members || [],
+          deduplicateFamilyMembers(payload.allMembers || payload.members || []),
           payload.settings,
           draft
         );
@@ -1066,49 +1085,90 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
                     </div>
 
                     {/* Member Bio & Autobiography Quick Preview */}
-                    {draft.kind === 'member' && payload.member && (
-                      <div className="space-y-3">
-                        <div className="flex items-center gap-3 p-3.5 rounded-xl border border-[#DCE6F5] bg-slate-50">
-                          <FamilyImage
-                            src={payload.member.photoUrl}
-                            alt={payload.member.fullName}
-                            className="w-14 h-14 rounded-xl object-cover border border-slate-300 shrink-0"
-                          />
-                          <div className="text-xs space-y-0.5 min-w-0">
-                            <p className="font-extrabold text-sm text-[#0A2E6E]">
-                              {payload.member.fullName} ({payload.member.memberCode})
+                    {draft.kind === 'member' && payload.member && (() => {
+                      const pool = deduplicateFamilyMembers(
+                        payload.allMembers?.length ? payload.allMembers : [payload.member]
+                      );
+                      const canonical = pool.find((m) => m.id === payload.member!.id) || payload.member;
+                      const rels = getDirectFamilyRelations(canonical, pool);
+                      return (
+                        <div className="space-y-3">
+                          <div className="flex items-start gap-3.5 p-3.5 rounded-xl border border-[#DCE6F5] bg-slate-50">
+                            <FamilyImage
+                              src={canonical.photoUrl}
+                              alt={canonical.fullName}
+                              className="w-16 h-16 rounded-xl object-cover border border-slate-300 shrink-0"
+                            />
+                            <div className="text-xs space-y-1 min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className="font-extrabold text-sm text-[#0A2E6E]">
+                                  {canonical.fullName} ({canonical.memberCode})
+                                </p>
+                                <span className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-bold text-[#0A2E6E]">
+                                  {formatGenderLabel(canonical.gender)}
+                                </span>
+                                <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[10px] font-bold text-emerald-800">
+                                  {formatVitalBadgeShort(canonical.vitalStatus, canonical.gender)}
+                                </span>
+                              </div>
+                              <p className="text-slate-600">
+                                {canonical.generation}ª Geração · Ramo {canonical.branchName} · Aldeia{' '}
+                                {canonical.originVillage}
+                              </p>
+                              <p className="text-slate-500">
+                                {canonical.provinceOrCity}, {canonical.country}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="p-3.5 rounded-xl border border-[#DCE6F5] bg-[#F2F6FC] space-y-1 text-xs text-slate-700">
+                            <p className="font-bold text-[#0A2E6E] uppercase tracking-wider text-[10px]">
+                              Relações Familiares Incluídas na Ficha
                             </p>
-                            <p className="text-slate-600">
-                              {payload.member.generation}ª Geração · Ramo {payload.member.branchName} · Aldeia{' '}
-                              {payload.member.originVillage}
-                            </p>
-                            <p className="text-slate-500">
-                              {payload.member.provinceOrCity}, {payload.member.country}
+                            <p className="whitespace-pre-line leading-relaxed">
+                              {rels.compactBlockText}
                             </p>
                           </div>
+
+                          {draft.bioText !== undefined && (
+                            <div className="p-3.5 rounded-xl border border-slate-200 bg-white">
+                              <p className="text-xs font-bold text-[#0A2E6E] mb-1">
+                                Biografia Familiar
+                              </p>
+                              <p className="text-xs text-slate-700 whitespace-pre-line">
+                                {draft.bioText || 'Sem biografia registada.'}
+                              </p>
+                            </div>
+                          )}
+                          {draft.autobiographyText !== undefined && (
+                            <div className="p-3.5 rounded-xl border border-slate-200 bg-white">
+                              <p className="text-xs font-bold text-[#0A2E6E] mb-1">
+                                Autobiografia Pessoal
+                              </p>
+                              <p className="text-xs text-slate-700 whitespace-pre-line">
+                                {draft.autobiographyText || 'Sem autobiografia registada.'}
+                              </p>
+                            </div>
+                          )}
                         </div>
-                        {draft.bioText !== undefined && (
-                          <div className="p-3.5 rounded-xl border border-slate-200 bg-white">
-                            <p className="text-xs font-bold text-[#0A2E6E] mb-1">
-                              Biografia Familiar
+                      );
+                    })()}
+
+                    {/* Historical Dossier Genealogy Section Notice */}
+                    {(draft.kind === 'history' || draft.kind === 'dossier') &&
+                      (payload.members || []).length > 0 && (() => {
+                        const dedupedCount = deduplicateFamilyMembers(payload.members || []).length;
+                        return (
+                          <div className="p-3.5 rounded-xl border border-[#DCE6F5] bg-[#F2F6FC] text-xs text-[#0A2E6E]">
+                            <p className="font-bold">
+                              Árvore Genealógica & Relações Incluídas ({dedupedCount} membros únicos)
                             </p>
-                            <p className="text-xs text-slate-700 whitespace-pre-line">
-                              {draft.bioText || 'Sem biografia registada.'}
-                            </p>
-                          </div>
-                        )}
-                        {draft.autobiographyText !== undefined && (
-                          <div className="p-3.5 rounded-xl border border-slate-200 bg-white">
-                            <p className="text-xs font-bold text-[#0A2E6E] mb-1">
-                              Autobiografia Pessoal
-                            </p>
-                            <p className="text-xs text-slate-700 whitespace-pre-line">
-                              {draft.autobiographyText || 'Sem autobiografia registada.'}
+                            <p className="text-[11px] text-slate-600 mt-0.5">
+                              O documento PDF inclui fotografias de perfil em alta resolução, distinção de género (Masculino/Feminino, Filho/Filha, Irmão/Irmã, Neto/Neta) e as relações de Pais, Irmãos/Irmãs, Filhos/Filhas e Netos/Netas para as próximas gerações.
                             </p>
                           </div>
-                        )}
-                      </div>
-                    )}
+                        );
+                      })()}
 
                     {/* Story / Event Narrative Preview */}
                     {draft.narrativeText !== undefined && (

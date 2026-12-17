@@ -242,13 +242,13 @@ export const SyncHeaderControl: React.FC = () => {
                   <span className="font-semibold text-amber-800">
                     {pendingCount}{' '}
                     {pendingCount === 1
-                      ? 'operação pendente na fila'
-                      : 'operações pendentes na fila'}
+                      ? 'operação na fila (sincronização automática)'
+                      : 'operações na fila (sincronização automática)'}
                   </span>
                 ) : (
                   <span className="font-semibold text-emerald-700 inline-flex items-center gap-1">
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    <span>Tudo sincronizado com a nuvem</span>
+                    <span>Tudo sincronizado automaticamente</span>
                   </span>
                 )}
               </div>

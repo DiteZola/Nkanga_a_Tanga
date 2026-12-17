@@ -1,8 +1,14 @@
 import {
+  collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocFromServer,
+  getDocs,
+  limit,
+  query,
   serverTimestamp,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import {
@@ -11,6 +17,7 @@ import {
   normalizeText,
   sanitizeField,
 } from './antiDuplication';
+import { deduplicateFamilyMembers } from './familyIntelligence';
 import { auth, db } from './firebase';
 import { LINEAGE_DEFINITIONS, inferLineageFromAncestry } from './lineage';
 import { applyOptimisticCollectionCache } from './offlineSyncQueue';
@@ -22,12 +29,42 @@ import {
   UserAccount,
 } from '../types/family';
 
+const inFlightProvisionByUid = new Map<string, Promise<string | null>>();
+
+function getDeterministicUserMemberId(uid: string): string {
+  return `mem_user_${uid}`;
+}
+
 /**
  * Ensures an active core family user (including the General Admin / Elders)
  * has a linked FamilyMember record in `members` with their generation, degree,
  * and lineage so they participate in the family tree, PDFs, counts, and biography.
  */
 export async function ensureLinkedFamilyMemberForUser(
+  user: UserAccount,
+  existingMembers: FamilyMember[],
+  settings: FamilySettings,
+  actorUid?: string
+): Promise<string | null> {
+  const existingLock = inFlightProvisionByUid.get(user.uid);
+  if (existingLock) {
+    return existingLock;
+  }
+
+  const runPromise = runEnsureLinkedFamilyMemberForUser(
+    user,
+    existingMembers,
+    settings,
+    actorUid
+  ).finally(() => {
+    inFlightProvisionByUid.delete(user.uid);
+  });
+
+  inFlightProvisionByUid.set(user.uid, runPromise);
+  return runPromise;
+}
+
+async function runEnsureLinkedFamilyMemberForUser(
   user: UserAccount,
   existingMembers: FamilyMember[],
   settings: FamilySettings,
@@ -51,31 +88,86 @@ export async function ensureLinkedFamilyMemberForUser(
     return null;
   }
 
-  // 1. Check already-loaded members by linkedMemberId, linkedUid, or exact normalized name
+  const deterministicMemberId = getDeterministicUserMemberId(user.uid);
   const normUser = normalizeText(user.displayName || '');
-  let matchedExisting = existingMembers.find(
+
+  // 1. Check already-loaded members (and also query Firestore directly for linkedUid/deterministic doc to prevent race duplicates)
+  const candidateMatches: FamilyMember[] = existingMembers.filter(
     (m) =>
       (user.linkedMemberId && m.id === user.linkedMemberId) ||
+      m.id === deterministicMemberId ||
       m.linkedUid === user.uid ||
       (normUser.length >= 3 && m.normalizedName === normUser)
   );
 
-  // If user already has linkedMemberId and it wasn't in the first 250 snapshot, verify on server before creating a duplicate
-  if (!matchedExisting && user.linkedMemberId && existingMembers.length >= 240) {
+  // Query Firestore directly by linkedUid and deterministic ID when online (or cache) before risking a second creation
+  try {
+    const [linkedSnap, detSnap] = await Promise.all([
+      getDocs(
+        query(
+          collection(db, 'members'),
+          where('familyId', '==', FAMILY_ID),
+          where('linkedUid', '==', user.uid),
+          limit(5)
+        )
+      ).catch(() => null),
+      getDoc(doc(db, 'members', deterministicMemberId)).catch(() => null),
+    ]);
+    if (linkedSnap) {
+      for (const d of linkedSnap.docs) {
+        if (!candidateMatches.some((c) => c.id === d.id)) {
+          candidateMatches.push({ id: d.id, ...(d.data() as Omit<FamilyMember, 'id'>) });
+        }
+      }
+    }
+    if (detSnap?.exists() && !candidateMatches.some((c) => c.id === detSnap.id)) {
+      candidateMatches.push({
+        id: detSnap.id,
+        ...(detSnap.data() as Omit<FamilyMember, 'id'>),
+      });
+    }
+  } catch {
+    // Non-blocking: offline fallback uses candidateMatches already gathered
+  }
+
+  // If user already has linkedMemberId and it wasn't found yet, verify directly on server
+  if (candidateMatches.length === 0 && user.linkedMemberId) {
     try {
       const serverSnap = await getDocFromServer(doc(db, 'members', user.linkedMemberId));
       if (serverSnap.exists()) {
-        matchedExisting = {
+        candidateMatches.push({
           id: serverSnap.id,
           ...(serverSnap.data() as Omit<FamilyMember, 'id'>),
-        };
+        });
       }
     } catch {
       // Proceed to re-link or provision if missing
     }
   }
 
+  const dedupedMatches = deduplicateFamilyMembers(candidateMatches);
+  const matchedExisting = dedupedMatches[0];
+
   if (matchedExisting) {
+    // Clean up redundant exact-duplicate linkedUid docs created in earlier versions (e.g. duplicated super_admin)
+    const redundantDocs = candidateMatches.filter(
+      (c) => c.id !== matchedExisting.id && c.linkedUid === user.uid
+    );
+    if (
+      redundantDocs.length > 0 &&
+      (typeof navigator === 'undefined' || navigator.onLine) &&
+      auth.currentUser
+    ) {
+      for (const dup of redundantDocs) {
+        await deleteDoc(doc(db, 'members', dup.id)).catch(() => undefined);
+      }
+      applyOptimisticCollectionCache<FamilyMember>('members', (prev) =>
+        deduplicateFamilyMembers(
+          prev.filter((m) => !redundantDocs.some((dup) => dup.id === m.id))
+        )
+      );
+    }
+
     const needsUserUpdate = user.linkedMemberId !== matchedExisting.id;
     const needsMemberLink = !matchedExisting.linkedUid;
     if (needsUserUpdate || needsMemberLink) {
@@ -105,16 +197,18 @@ export async function ensureLinkedFamilyMemberForUser(
 
       if (needsMemberLink) {
         applyOptimisticCollectionCache<FamilyMember>('members', (prev) =>
-          prev.map((m) =>
-            m.id === matchedExisting!.id
-              ? {
-                  ...m,
-                  linkedUid: user.uid,
-                  platformAccessStatus: 'active_user',
-                  ...(user.username && !m.username ? { username: user.username } : {}),
-                  ...(user.photoUrl && !m.photoUrl ? { photoUrl: user.photoUrl.slice(0, 400) } : {}),
-                }
-              : m
+          deduplicateFamilyMembers(
+            prev.map((m) =>
+              m.id === matchedExisting.id
+                ? {
+                    ...m,
+                    linkedUid: user.uid,
+                    platformAccessStatus: 'active_user',
+                    ...(user.username && !m.username ? { username: user.username } : {}),
+                    ...(user.photoUrl && !m.photoUrl ? { photoUrl: user.photoUrl.slice(0, 400) } : {}),
+                  }
+                : m
+            )
           )
         );
       }
@@ -273,7 +367,7 @@ export async function ensureLinkedFamilyMemberForUser(
   const rawFamily = sanitizeField(user.familyName || settings.familyName || 'Ne Nkanga', 80);
   const cleanFamilyName = rawFamily.length >= 2 ? rawFamily : 'Ne Nkanga';
 
-  const memberId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const memberId = deterministicMemberId;
   const memberCode = `NNK-${String(existingMembers.length + 1).padStart(3, '0')}`;
   const now = serverTimestamp();
   const ownerUid = actorUid || auth.currentUser?.uid || user.uid;

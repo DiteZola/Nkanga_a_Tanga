@@ -8,6 +8,7 @@ export interface PWAUpdateSnapshot {
   offlineReady: boolean;
   updating: boolean;
   remoteVersion: string | null;
+  remoteBuiltAt: string | null;
 }
 
 const LOCAL_VERSION =
@@ -19,6 +20,7 @@ let currentState: PWAUpdateSnapshot = {
   offlineReady: false,
   updating: false,
   remoteVersion: null,
+  remoteBuiltAt: null,
 };
 let updateSWFn: ((reloadPage?: boolean) => Promise<void>) | null = null;
 let swRegistration: ServiceWorkerRegistration | null = null;
@@ -62,6 +64,21 @@ function getVersionUrlCandidates(): string[] {
   return Array.from(new Set(urls));
 }
 
+async function fetchVersionFresh(url: string): Promise<Response | null> {
+  try {
+    return await fetch(url, {
+      cache: 'no-store',
+      headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' },
+    });
+  } catch {
+    try {
+      return await fetch(url, { cache: 'reload' });
+    } catch {
+      return null;
+    }
+  }
+}
+
 async function checkRemoteVersionJson(): Promise<boolean> {
   if (typeof window === 'undefined' || !navigator.onLine || !LOCAL_VERSION) {
     return false;
@@ -70,18 +87,16 @@ async function checkRemoteVersionJson(): Promise<boolean> {
   for (const basePath of candidates) {
     try {
       const separator = basePath.includes('?') ? '&' : '?';
-      const res = await fetch(`${basePath}${separator}t=${Date.now()}`, {
-        cache: 'no-store',
-        headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' },
-      });
-      if (!res.ok) continue;
+      const res = await fetchVersionFresh(`${basePath}${separator}t=${Date.now()}`);
+      if (!res || !res.ok) continue;
       const rawText = await res.text();
       if (!rawText || rawText.trim().startsWith('<')) continue;
-      const data = JSON.parse(rawText) as { version?: string };
+      const data = JSON.parse(rawText) as { version?: string; builtAt?: string };
       if (data?.version && data.version !== LOCAL_VERSION) {
         emitState({
           needRefresh: true,
           remoteVersion: data.version,
+          remoteBuiltAt: data.builtAt || null,
         });
         return true;
       }
@@ -128,7 +143,7 @@ export function initPWAUpdater(): void {
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!hadInitialController) return;
     void checkRemoteVersionJson().then((found) => {
-      if (found) {
+      if (found || currentState.needRefresh) {
         emitState({ needRefresh: true });
       }
     });

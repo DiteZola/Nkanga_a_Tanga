@@ -57,6 +57,7 @@ import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { saveOfflineAuthCredential } from '../lib/offlineAuth';
 import { MentionTextarea } from './MentionTextarea';
 import {
+  canEditRegisteredMemberProfile,
   getInverseKinshipLabel,
   getKinshipRelationsForMember,
   getLineageBadgeClasses,
@@ -153,6 +154,13 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
     (currentUser.role === 'super_admin' ||
       currentUser.role === 'elder' ||
       currentUser.role === 'secretary');
+
+  const canEditMemberDoc = (target?: FamilyMember | null) =>
+    canEditRegisteredMemberProfile(target, {
+      uid: currentUser.uid,
+      role: currentUser.role,
+      isCoreFamily,
+    });
 
   const auditActor = {
     uid: currentUser.uid,
@@ -458,7 +466,13 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
     try {
       const uploaded = await uploadFamilyImage(bufferedFile);
       const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
-      const memberIdTarget = linkedMember?.id || currentUser.linkedMemberId;
+      const targetMemberObj =
+        linkedMember ||
+        (currentUser.linkedMemberId
+          ? members.find((m) => m.id === currentUser.linkedMemberId)
+          : undefined);
+      const memberIdTarget =
+        targetMemberObj && canEditMemberDoc(targetMemberObj) ? targetMemberObj.id : undefined;
       const dirPayload = {
         uid: currentUser.uid,
         familyId: FAMILY_ID,
@@ -787,7 +801,10 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         }
       }
 
-      if (effectiveMemberId) {
+      const effectiveMemberObj =
+        (effectiveMemberId ? members.find((m) => m.id === effectiveMemberId) : undefined) ||
+        linkedMember;
+      if (effectiveMemberId && (!effectiveMemberObj || canEditMemberDoc(effectiveMemberObj))) {
         const residesInAngola = cleanCountry.toLowerCase() === 'angola';
         const cleanOccupation = sanitizeField(occupation, 120);
         const cleanBio = sanitizeField(biography, FIELD_LIMITS.biography);
@@ -1383,8 +1400,8 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
         ]);
       }
 
-      // Update structural link on current user's FamilyMember record
-      if (myMemberObj && finalTargetId) {
+      // Update structural link on current user's FamilyMember record if authorized
+      if (myMemberObj && canEditMemberDoc(myMemberObj) && finalTargetId) {
         if (relType === 'Pai') {
           setFatherId(finalTargetId);
           setFatherName(finalTargetName);
@@ -1496,10 +1513,7 @@ export const ProfileModule: React.FC<ProfileModuleProps> = ({
 
       // If existing child was linked and user has permission to edit child's doc, link fatherId/motherId on the child too
       if (!createdNewMember && targetMember && relType === 'Filho(a)') {
-        const canEditTarget =
-          isPrivilegedManager ||
-          targetMember.createdBy === currentUser.uid ||
-          targetMember.linkedUid === currentUser.uid;
+        const canEditTarget = canEditMemberDoc(targetMember);
         if (canEditTarget) {
           const patch =
             currentUser.gender === 'F'

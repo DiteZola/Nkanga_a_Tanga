@@ -90,7 +90,7 @@ define(['./workbox-ad62a015'], (function (workbox) { 'use strict';
     "revision": "2b6c4740df0c3594a0e6225c883a2c3a"
   }, {
     "url": "index.html",
-    "revision": "e9a2a2c3c774cc21606c850f54f1ba49"
+    "revision": "412ac0b06d9e4e11a31f15da6a23fef7"
   }, {
     "url": "icon.svg",
     "revision": "daa2d8c922477f8f9d9fef0e9a0b3fef"
@@ -107,16 +107,16 @@ define(['./workbox-ad62a015'], (function (workbox) { 'use strict';
     "url": "assets/nkanga_family_emblem_1796459159872-BRhcY-RX.jpg",
     "revision": null
   }, {
-    "url": "assets/index.es-C9TBClDU.js",
+    "url": "assets/index.es-CauXtWO7.js",
     "revision": null
   }, {
-    "url": "assets/index-Qa1nWt2a.css",
+    "url": "assets/index-DljBCIS5.css",
     "revision": null
   }, {
-    "url": "assets/index-CtJ05iBO.js",
+    "url": "assets/index-CdIwXqg8.js",
     "revision": null
   }, {
-    "url": "assets/html2canvas-wkMVNN1B.js",
+    "url": "assets/html2canvas-C0tc8yO_.js",
     "revision": null
   }, {
     "url": "assets/hero_nkanga_family_1796459162147-D0DoB8wQ.jpg",

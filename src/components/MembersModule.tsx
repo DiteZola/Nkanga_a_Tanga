@@ -59,6 +59,11 @@ import {
 import { auth, BOOTSTRAPPED_ADMIN_EMAIL, db, FirestoreErrorInfo, handleFirestoreError, OperationType } from '../lib/firebase';
 import { MentionTextarea } from './MentionTextarea';
 import {
+  canEditRegisteredMemberProfile,
+  formatGenderLabel,
+  formatVitalBadgeShort,
+  formatVitalStatusLabel,
+  getDirectFamilyRelations,
   getInverseKinshipLabel,
   getKinshipRelationsForMember,
   getLineageBadgeClasses,
@@ -380,14 +385,11 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
           m.linkedUid === currentUid)
     );
   const canEditMemberProfile = (m?: FamilyMember | null) =>
-    Boolean(
-      isCoreFamilyMember &&
-        m &&
-        (canManageAll ||
-          m.createdBy === currentUid ||
-          m.linkedUid === currentUid ||
-          m.vitalStatus === 'deceased')
-    );
+    canEditRegisteredMemberProfile(m, {
+      uid: currentUid,
+      role: userRole,
+      isCoreFamily: isCoreFamilyMember,
+    });
 
   const auditActor = {
     uid: currentUid,
@@ -1000,7 +1002,12 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   };
 
   const startEditMember = (member: FamilyMember) => {
-    if (!isCoreFamilyMember) return;
+    if (!canEditMemberProfile(member)) {
+      setEditError(
+        'Apenas quem cadastrou este membro, o Administrador Geral ou o Mais Velho da família pode editar este perfil.'
+      );
+      return;
+    }
     const spousesInfo = getMemberSpouses(member, members);
     setEditUsername(member.username || '');
     setEditFamilyName(member.familyName || settings.familyName);
@@ -1046,6 +1053,12 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   const handleSaveMemberEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedMember) return;
+    if (!canEditMemberProfile(selectedMember)) {
+      setEditError(
+        'Apenas quem cadastrou este membro, o Administrador Geral ou o Mais Velho da família pode editar este perfil.'
+      );
+      return;
+    }
     setEditError(null);
     const cleanEditUser = editUsername.trim() ? normalizeUsernameInput(editUsername) : '';
     if (cleanEditUser && !isValidUsername(cleanEditUser)) {
@@ -1090,11 +1103,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       ).slice(0, 10);
       const cleanCustom = sanitizeCustomFields(editCustomFields);
 
-      const canFullMemberEdit =
-        canManageAll ||
-        selectedMember.createdBy === currentUid ||
-        selectedMember.linkedUid === currentUid ||
-        currentUser?.linkedMemberId === selectedMember.id;
+      const canFullMemberEdit = canEditMemberProfile(selectedMember);
       const isCollaborativeDeceasedEdit = false;
 
       const editMatchedFather =
@@ -1133,7 +1142,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         country: cleanCountry,
         provinceOrCity: cleanCity,
         ...(cleanMunicipality ? { municipality: cleanMunicipality } : {}),
-        ...(canManageAll || selectedMember.createdBy === currentUid
+        ...(canFullMemberEdit
           ? {
               vitalStatus: editVitalStatus,
               platformAccessStatus:
@@ -2229,6 +2238,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
           );
         }
         for (const spMember of spouseBacklinksToSync) {
+          if (!canEditMemberProfile(spMember)) continue;
           const partnerSpouseIds = Array.from(
             new Set([...getMemberSpouseIds(spMember), memberId])
           ).slice(0, 10);
@@ -2453,8 +2463,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     setFixingScenarioKey(key);
     setScenarioFeedback(null);
     try {
-      const canUpdateChild =
-        canManageAll || match.child.createdBy === currentUid || match.child.linkedUid === currentUid;
+      const canUpdateChild = canEditMemberProfile(match.child);
       const memberPatch =
         match.role === 'Pai'
           ? {
@@ -2558,12 +2567,8 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
     setFixingScenarioKey(key);
     setScenarioFeedback(null);
     try {
-      const canUpdateA =
-        canManageAll || match.member.createdBy === currentUid || match.member.linkedUid === currentUid;
-      const canUpdateB =
-        canManageAll ||
-        match.matchedSpouse.createdBy === currentUid ||
-        match.matchedSpouse.linkedUid === currentUid;
+      const canUpdateA = canEditMemberProfile(match.member);
+      const canUpdateB = canEditMemberProfile(match.matchedSpouse);
       const nextIdsA = Array.from(
         new Set([...getMemberSpouseIds(match.member), match.matchedSpouse.id])
       ).slice(0, 10);
@@ -2693,7 +2698,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   };
 
   const handleFixGenerationConflict = async (conflict: GenerationConflict) => {
-    if (!canManageAll) return;
+    if (!canEditMemberProfile(conflict.child)) return;
     const key = `gen_${conflict.child.id}`;
     setFixingScenarioKey(key);
     setScenarioFeedback(null);
@@ -2741,7 +2746,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   };
 
   const handleFixLineageSuggestion = async (item: LineageSuggestion) => {
-    if (!canManageAll && item.member.createdBy !== currentUid) return;
+    if (!canEditMemberProfile(item.member)) return;
     const key = `lin_${item.member.id}`;
     setFixingScenarioKey(key);
     setScenarioFeedback(null);
@@ -3103,7 +3108,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                         </td>
                         <td className="py-3 px-4">
                           <div className="flex items-center gap-3">
-                            <div className="w-9 h-9 rounded-full bg-[#DCEEFF] text-[#0A2E6E] font-bold text-xs flex items-center justify-center overflow-hidden shrink-0 border border-[#DCE6F5]">
+                            <div className="w-11 h-11 rounded-full bg-[#DCEEFF] text-[#0A2E6E] font-bold text-xs flex items-center justify-center overflow-hidden shrink-0 border-2 border-[#DCE6F5] shadow-xs">
                               {m.photoUrl ? (
                                 <FamilyImage
                                   src={m.photoUrl}
@@ -3124,13 +3129,22 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                                 ) : null}
                                 {m.familyName ? ` · Fam. ${m.familyName}` : ''}
                               </div>
-                              <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
+                              <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5 mt-0.5">
                                 <span
                                   className={`px-1.5 py-0.5 rounded text-[11px] font-semibold ${getLineageBadgeClasses(
                                     m.lineageType
                                   )}`}
                                 >
                                   {getLineageShortLabel(m.lineageType)}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[11px] font-semibold ${
+                                    m.gender === 'F'
+                                      ? 'bg-pink-50 text-pink-800 border border-pink-200'
+                                      : 'bg-sky-50 text-sky-900 border border-sky-200'
+                                  }`}
+                                >
+                                  {formatGenderLabel(m.gender)}
                                 </span>
                                 <span>· Aldeia {m.originVillage}</span>
                               </div>
@@ -3158,7 +3172,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                         </td>
                         <td className="py-3 px-4 text-xs">
                           <div className="font-semibold text-slate-700">
-                            {m.vitalStatus === 'alive' ? 'Vivo' : 'Em Memória'}
+                            {formatVitalBadgeShort(m.vitalStatus, m.gender)}
                           </div>
                           {m.platformAccessStatus && m.platformAccessStatus !== 'active_user' && (
                             <div className="text-[11px] text-amber-700">
@@ -3299,6 +3313,19 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       >
                         {getLineageShortLabel(identifiedMember.lineageType)}
                       </span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-xs font-bold ${
+                          identifiedMember.gender === 'F'
+                            ? 'bg-pink-50 text-pink-800 border border-pink-200'
+                            : 'bg-sky-50 text-sky-900 border border-sky-200'
+                        }`}
+                      >
+                        {formatGenderLabel(identifiedMember.gender)} ·{' '}
+                        {formatVitalBadgeShort(
+                          identifiedMember.vitalStatus,
+                          identifiedMember.gender
+                        )}
+                      </span>
                     </div>
                     <p className="text-xs text-slate-600">
                       {identifiedMember.memberCode} · Família{' '}
@@ -3306,29 +3333,32 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       {identifiedMember.originVillage} · {identifiedMember.provinceOrCity},{' '}
                       {identifiedMember.country}
                     </p>
-                    <p className="text-xs text-slate-500">
-                      Pai:{' '}
-                      {identifiedMember.fatherName ||
-                        membersById.get(identifiedMember.fatherId || '')?.fullName ||
-                        'Não indicado'}
-                      {identifiedMember.fatherFamilyName
-                        ? ` (Fam. ${identifiedMember.fatherFamilyName})`
-                        : ''}
-                      {identifiedMember.fatherVillage
-                        ? ` (Aldeia ${identifiedMember.fatherVillage})`
-                        : ''}
-                      {' · '}
-                      Mãe:{' '}
-                      {identifiedMember.motherName ||
-                        membersById.get(identifiedMember.motherId || '')?.fullName ||
-                        'Não indicada'}
-                      {identifiedMember.motherFamilyName
-                        ? ` (Fam. ${identifiedMember.motherFamilyName})`
-                        : ''}
-                      {identifiedMember.motherVillage
-                        ? ` (Aldeia ${identifiedMember.motherVillage})`
-                        : ''}
-                    </p>
+                    {(() => {
+                      const rels = getDirectFamilyRelations(identifiedMember, members);
+                      return (
+                        <div className="text-xs text-slate-600 space-y-0.5 pt-0.5">
+                          <p>
+                            <strong className="text-slate-700">Pais:</strong>{' '}
+                            {rels.fatherDisplayName || 'Não associado'} (Pai) ·{' '}
+                            {rels.motherDisplayName || 'Não associada'} (Mãe)
+                          </p>
+                          <p className="flex flex-wrap gap-x-3 gap-y-0.5">
+                            <span>
+                              <strong className="text-slate-700">Irmãos/Irmãs:</strong>{' '}
+                              {rels.siblingsSummary}
+                            </span>
+                            <span>
+                              <strong className="text-slate-700">Filhos/Filhas:</strong>{' '}
+                              {rels.childrenSummary}
+                            </span>
+                            <span>
+                              <strong className="text-slate-700">Netos/Netas:</strong>{' '}
+                              {rels.grandchildrenSummary}
+                            </span>
+                          </p>
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -5139,11 +5169,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                   {genMembers.map((m) => {
-                    const father = m.fatherId ? membersById.get(m.fatherId) : undefined;
-                    const mother = m.motherId ? membersById.get(m.motherId) : undefined;
-                    const children = members.filter(
-                      (c) => c.fatherId === m.id || c.motherId === m.id
-                    );
+                    const directRel = getDirectFamilyRelations(m, members);
                     const focused = treeFocusId === m.id;
                     const relToFocused = focusedKinshipMap.get(m.id);
 
@@ -5159,9 +5185,9 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                             : 'bg-white border-slate-200 hover:border-slate-300'
                         }`}
                       >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <div className="w-9 h-9 rounded-full bg-[#DCEEFF] text-[#0A2E6E] font-bold text-xs flex items-center justify-center overflow-hidden shrink-0 border border-[#DCE6F5]">
+                        <div className="flex items-start justify-between gap-2.5">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className="w-14 h-14 rounded-full bg-[#DCEEFF] text-[#0A2E6E] font-bold text-sm flex items-center justify-center overflow-hidden shrink-0 border-2 border-[#DCE6F5] shadow-xs">
                               {m.photoUrl ? (
                                 <FamilyImage
                                   src={m.photoUrl}
@@ -5173,26 +5199,38 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                               )}
                             </div>
                             <div className="min-w-0">
-                              <span className="font-mono text-xs text-[#155EEF] font-semibold">
-                                {m.memberCode}
-                              </span>
-                              <h4 className="font-bold text-slate-900 text-sm truncate">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-mono text-xs text-[#155EEF] font-semibold">
+                                  {m.memberCode}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                    m.gender === 'F'
+                                      ? 'bg-pink-50 text-pink-800 border border-pink-200'
+                                      : 'bg-sky-50 text-sky-900 border border-sky-200'
+                                  }`}
+                                >
+                                  {formatGenderLabel(m.gender)}
+                                </span>
+                              </div>
+                              <h4 className="font-bold text-slate-900 text-sm truncate mt-0.5">
                                 {m.fullName}
                               </h4>
+                              <p className="text-[11px] text-slate-500">
+                                {formatVitalBadgeShort(m.vitalStatus, m.gender)} ·{' '}
+                                {m.residesInAngola ? 'Angola' : m.country}
+                              </p>
                             </div>
                           </div>
-                          <span className="text-xs font-medium text-slate-500 whitespace-nowrap">
-                            {m.residesInAngola ? 'Angola' : m.country}
-                          </span>
                         </div>
 
                         {relToFocused && (
-                          <div className="mt-2 px-2.5 py-1 rounded-md bg-white border border-[#F4B400]/60 text-xs font-bold text-[#0A2E6E]">
+                          <div className="mt-2.5 px-2.5 py-1 rounded-md bg-white border border-[#F4B400]/60 text-xs font-bold text-[#0A2E6E]">
                             {relToFocused.relationLabel} · {relToFocused.degreeLabel}
                           </div>
                         )}
 
-                        <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+                        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs">
                           <span
                             className={`px-1.5 py-0.5 rounded font-semibold ${getLineageBadgeClasses(
                               m.lineageType
@@ -5205,34 +5243,45 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                           </span>
                         </div>
 
-                        {(father || mother || m.fatherName || m.motherName) && (
-                          <p className="text-xs text-slate-500 mt-2 pt-2 border-t border-slate-100">
-                            Pais:{' '}
-                            {[
-                              father?.fullName || m.fatherName,
-                              mother?.fullName || m.motherName,
-                            ]
-                              .filter(Boolean)
-                              .join(' & ')}
+                        <div className="mt-2.5 pt-2.5 border-t border-slate-100 space-y-1 text-[11px] text-slate-600">
+                          <p>
+                            <strong className="text-slate-800">Pais:</strong>{' '}
+                            {directRel.parentsSummary}
                           </p>
-                        )}
-                        {(() => {
-                          const spInfo = getMemberSpouses(m, members);
-                          const allSpNames = [
-                            ...spInfo.linkedSpouses.map((s) => s.fullName),
-                            ...spInfo.externalSpouseNames,
-                          ];
-                          if (allSpNames.length === 0) return null;
-                          return (
-                            <p className="text-[11px] text-slate-500 mt-1">
-                              Cônjuge(s): {allSpNames.join(', ')}
+                          {(directRel.linkedSpouses.length > 0 ||
+                            directRel.externalSpouseNames.length > 0) && (
+                            <p>
+                              <strong className="text-slate-800">Cônjuge(s):</strong>{' '}
+                              {directRel.spousesSummary}
                             </p>
-                          );
-                        })()}
+                          )}
+                          <p>
+                            <strong className="text-slate-800">Irmãos/Irmãs:</strong>{' '}
+                            {directRel.siblingsSummary}
+                          </p>
+                          <p>
+                            <strong className="text-slate-800">Filhos/Filhas:</strong>{' '}
+                            {directRel.childrenSummary}
+                          </p>
+                          <p>
+                            <strong className="text-slate-800">Netos/Netas:</strong>{' '}
+                            {directRel.grandchildrenSummary}
+                          </p>
+                        </div>
 
                         <div className="mt-3 flex items-center justify-between text-xs pt-2 border-t border-slate-100">
                           <span className="text-slate-500 tabular-nums">
-                            {children.length} {children.length === 1 ? 'filho(a)' : 'filhos'}
+                            {directRel.children.length}{' '}
+                            {directRel.children.length === 1
+                              ? directRel.children[0].relationLabel.toLowerCase()
+                              : 'filhos/filhas'}
+                            {directRel.grandchildren.length > 0
+                              ? ` · ${directRel.grandchildren.length} ${
+                                  directRel.grandchildren.length === 1
+                                    ? directRel.grandchildren[0].relationLabel.toLowerCase()
+                                    : 'netos/netas'
+                                }`
+                              : ''}
                           </span>
                           <div className="flex items-center gap-2">
                             {isCoreFamilyMember && (
@@ -5276,7 +5325,7 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
             <div className="space-y-5">
               <div className="flex items-start justify-between border-b border-slate-100 pb-4 gap-3">
                 <div className="flex items-center gap-3.5 min-w-0">
-                  <div className="w-14 h-14 rounded-full bg-[#DCEEFF] border-2 border-[#F4B400] text-[#0A2E6E] font-bold text-base flex items-center justify-center overflow-hidden shrink-0">
+                  <div className="w-16 h-16 rounded-full bg-[#DCEEFF] border-2 border-[#F4B400] text-[#0A2E6E] font-bold text-base flex items-center justify-center overflow-hidden shrink-0 shadow-xs">
                     {selectedMember.photoUrl ? (
                       <FamilyImage
                         src={selectedMember.photoUrl}
@@ -5302,6 +5351,15 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                         )}`}
                       >
                         {getLineageShortLabel(selectedMember.lineageType)}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                          selectedMember.gender === 'F'
+                            ? 'bg-pink-50 text-pink-800 border border-pink-200'
+                            : 'bg-sky-50 text-sky-900 border border-sky-200'
+                        }`}
+                      >
+                        {formatGenderLabel(selectedMember.gender)}
                       </span>
                       <span className="text-xs text-slate-500">
                         · Fam. {selectedMember.familyName || settings.familyName}
@@ -5946,9 +6004,10 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       </dd>
                     </div>
                     <div className="p-3 rounded-lg bg-slate-50">
-                      <dt className="text-xs text-slate-500">Estado & Acesso</dt>
+                      <dt className="text-xs text-slate-500">Estado, Género & Acesso</dt>
                       <dd className="font-semibold text-slate-900">
-                        {selectedMember.vitalStatus === 'alive' ? 'Vivo' : 'Em Memória'}
+                        {formatVitalStatusLabel(selectedMember.vitalStatus, selectedMember.gender)} ·{' '}
+                        {formatGenderLabel(selectedMember.gender)}
                         {selectedMember.deathDate && (
                           <span className="block text-[11px] text-slate-600 font-normal tabular-nums">
                             Falecimento: {selectedMember.deathDate}
@@ -6031,149 +6090,185 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                     </div>
                   )}
 
-                  {/* Genealogy, Multi-Spouses & Parent Villages */}
-                  <div className="border-t border-slate-100 pt-4 space-y-2 text-xs">
-                    <h3 className="text-xs font-bold text-[#0A2E6E]">
-                      Pais, Cônjuge(s), Filhos & Graus de Parentesco
-                    </h3>
-                    <div className="flex items-center gap-2.5 text-slate-700">
-                      {(selectedMember.fatherPhotoUrl ||
-                        (selectedMember.fatherId &&
-                          membersById.get(selectedMember.fatherId)?.photoUrl)) && (
-                        <FamilyImage
-                          src={
-                            selectedMember.fatherPhotoUrl ||
-                            membersById.get(selectedMember.fatherId || '')?.photoUrl ||
-                            ''
-                          }
-                          alt="Pai"
-                          className="w-7 h-7 rounded-full object-cover border border-[#DCE6F5] shrink-0"
-                        />
-                      )}
-                      <p className="min-w-0">
-                        <span className="text-slate-500">Pai:</span>{' '}
-                        {(selectedMember.fatherId &&
-                          membersById.get(selectedMember.fatherId)?.fullName) ||
-                          selectedMember.fatherName ||
-                          'Não associado'}
-                        {selectedMember.fatherFamilyName
-                          ? ` · Fam. ${selectedMember.fatherFamilyName}`
-                          : ''}
-                        {selectedMember.fatherVillage
-                          ? ` · Aldeia ${selectedMember.fatherVillage}`
-                          : ''}
-                        {[
-                          selectedMember.fatherMunicipality,
-                          selectedMember.fatherProvince,
-                          selectedMember.fatherCountry,
-                        ]
-                          .filter(Boolean)
-                          .length > 0
-                          ? ` · ${[
+                  {/* Genealogy, Multi-Spouses, Siblings, Children & Grandchildren */}
+                  {(() => {
+                    const directRel = getDirectFamilyRelations(selectedMember, members);
+                    const renderRelChip = (
+                      entry: { member: FamilyMember; relationLabel: string },
+                      extra?: string
+                    ) => (
+                      <button
+                        key={entry.member.id}
+                        type="button"
+                        onClick={() => void openMemberDetail(entry.member)}
+                        className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-left hover:border-[#155EEF] transition-colors"
+                      >
+                        <div className="w-7 h-7 rounded-full bg-[#DCEEFF] border border-[#DCE6F5] overflow-hidden flex items-center justify-center text-[10px] font-bold text-[#0A2E6E] shrink-0">
+                          {entry.member.photoUrl ? (
+                            <FamilyImage
+                              src={entry.member.photoUrl}
+                              alt={entry.member.fullName}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            entry.member.fullName.slice(0, 2).toUpperCase()
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <span className="font-semibold text-[#0A2E6E] block truncate">
+                            {entry.member.fullName}
+                          </span>
+                          <span className="text-[10px] text-slate-500 block">
+                            {entry.relationLabel}
+                            {extra ? ` · ${extra}` : ''}
+                          </span>
+                        </div>
+                      </button>
+                    );
+
+                    return (
+                      <div className="border-t border-slate-100 pt-4 space-y-2.5 text-xs">
+                        <h3 className="text-xs font-bold text-[#0A2E6E]">
+                          Pais, Cônjuge(s), Irmãos/Irmãs, Filhos/Filhas & Netos/Netas
+                        </h3>
+                        <div className="flex items-center gap-2.5 text-slate-700">
+                          {(selectedMember.fatherPhotoUrl || directRel.father?.photoUrl) && (
+                            <FamilyImage
+                              src={
+                                selectedMember.fatherPhotoUrl ||
+                                directRel.father?.photoUrl ||
+                                ''
+                              }
+                              alt="Pai"
+                              className="w-9 h-9 rounded-full object-cover border border-[#DCE6F5] shrink-0"
+                            />
+                          )}
+                          <p className="min-w-0">
+                            <span className="text-slate-500">Pai:</span>{' '}
+                            <strong className="text-slate-800">
+                              {directRel.fatherDisplayName || 'Não associado'}
+                            </strong>
+                            {selectedMember.fatherFamilyName
+                              ? ` · Fam. ${selectedMember.fatherFamilyName}`
+                              : ''}
+                            {selectedMember.fatherVillage
+                              ? ` · Aldeia ${selectedMember.fatherVillage}`
+                              : ''}
+                            {[
                               selectedMember.fatherMunicipality,
                               selectedMember.fatherProvince,
                               selectedMember.fatherCountry,
                             ]
                               .filter(Boolean)
-                              .join(', ')}`
-                          : ''}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2.5 text-slate-700">
-                      {(selectedMember.motherPhotoUrl ||
-                        (selectedMember.motherId &&
-                          membersById.get(selectedMember.motherId)?.photoUrl)) && (
-                        <FamilyImage
-                          src={
-                            selectedMember.motherPhotoUrl ||
-                            membersById.get(selectedMember.motherId || '')?.photoUrl ||
-                            ''
-                          }
-                          alt="Mãe"
-                          className="w-7 h-7 rounded-full object-cover border border-[#DCE6F5] shrink-0"
-                        />
-                      )}
-                      <p className="min-w-0">
-                        <span className="text-slate-500">Mãe:</span>{' '}
-                        {(selectedMember.motherId &&
-                          membersById.get(selectedMember.motherId)?.fullName) ||
-                          selectedMember.motherName ||
-                          'Não associada'}
-                        {selectedMember.motherFamilyName
-                          ? ` · Fam. ${selectedMember.motherFamilyName}`
-                          : ''}
-                        {selectedMember.motherVillage
-                          ? ` · Aldeia ${selectedMember.motherVillage}`
-                          : ''}
-                        {[
-                          selectedMember.motherMunicipality,
-                          selectedMember.motherProvince,
-                          selectedMember.motherCountry,
-                        ]
-                          .filter(Boolean)
-                          .length > 0
-                          ? ` · ${[
+                              .length > 0
+                              ? ` · ${[
+                                  selectedMember.fatherMunicipality,
+                                  selectedMember.fatherProvince,
+                                  selectedMember.fatherCountry,
+                                ]
+                                  .filter(Boolean)
+                                  .join(', ')}`
+                              : ''}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2.5 text-slate-700">
+                          {(selectedMember.motherPhotoUrl || directRel.mother?.photoUrl) && (
+                            <FamilyImage
+                              src={
+                                selectedMember.motherPhotoUrl ||
+                                directRel.mother?.photoUrl ||
+                                ''
+                              }
+                              alt="Mãe"
+                              className="w-9 h-9 rounded-full object-cover border border-[#DCE6F5] shrink-0"
+                            />
+                          )}
+                          <p className="min-w-0">
+                            <span className="text-slate-500">Mãe:</span>{' '}
+                            <strong className="text-slate-800">
+                              {directRel.motherDisplayName || 'Não associada'}
+                            </strong>
+                            {selectedMember.motherFamilyName
+                              ? ` · Fam. ${selectedMember.motherFamilyName}`
+                              : ''}
+                            {selectedMember.motherVillage
+                              ? ` · Aldeia ${selectedMember.motherVillage}`
+                              : ''}
+                            {[
                               selectedMember.motherMunicipality,
                               selectedMember.motherProvince,
                               selectedMember.motherCountry,
                             ]
                               .filter(Boolean)
-                              .join(', ')}`
-                          : ''}
-                      </p>
-                    </div>
-                    {(() => {
-                      const spInfo = getMemberSpouses(selectedMember, members);
-                      const items = [
-                        ...spInfo.linkedSpouses.map((s) => `${s.fullName} (${s.memberCode})`),
-                        ...spInfo.externalSpouseNames,
-                      ];
-                      return (
+                              .length > 0
+                              ? ` · ${[
+                                  selectedMember.motherMunicipality,
+                                  selectedMember.motherProvince,
+                                  selectedMember.motherCountry,
+                                ]
+                                  .filter(Boolean)
+                                  .join(', ')}`
+                              : ''}
+                          </p>
+                        </div>
                         <p className="text-slate-700">
                           <span className="text-slate-500">Cônjuge(s):</span>{' '}
-                          {items.length > 0 ? items.join(', ') : 'Nenhum associado'}
+                          {directRel.spousesSummary}
                         </p>
-                      );
-                    })()}
-                    <div className="text-slate-700 space-y-1">
-                      <span className="text-slate-500 block">Filhos registados:</span>
-                      {(() => {
-                        const myChildren = members.filter(
-                          (c) =>
-                            c.fatherId === selectedMember.id || c.motherId === selectedMember.id
-                        );
-                        if (myChildren.length === 0) {
-                          return <span className="text-slate-600">Nenhum filho associado</span>;
-                        }
-                        return (
-                          <div className="flex flex-wrap gap-1.5">
-                            {myChildren.map((child) => {
-                              const otherParentName =
-                                child.fatherId === selectedMember.id
-                                  ? (child.motherId && membersById.get(child.motherId)?.fullName) ||
-                                    child.motherName
-                                  : (child.fatherId && membersById.get(child.fatherId)?.fullName) ||
-                                    child.fatherName;
-                              return (
-                                <button
-                                  key={child.id}
-                                  type="button"
-                                  onClick={() => void openMemberDetail(child)}
-                                  className="px-2 py-1 rounded-lg bg-slate-50 border border-slate-200 text-left hover:border-[#155EEF]"
-                                >
-                                  <span className="font-semibold text-[#0A2E6E]">{child.fullName}</span>
-                                  {otherParentName && (
-                                    <span className="text-[10px] text-slate-500 ml-1">
-                                      (c/ {otherParentName})
-                                    </span>
-                                  )}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        );
-                      })()}
-                    </div>
+
+                        <div className="text-slate-700 space-y-1.5">
+                          <span className="text-slate-500 block font-semibold">
+                            Irmãos / Irmãs ({directRel.siblings.length}):
+                          </span>
+                          {directRel.siblings.length === 0 ? (
+                            <span className="text-slate-500">Sem irmãos/irmãs registados</span>
+                          ) : (
+                            <div className="flex flex-wrap gap-1.5">
+                              {directRel.siblings.map((sib) => renderRelChip(sib))}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="text-slate-700 space-y-1.5">
+                          <span className="text-slate-500 block font-semibold">
+                            Filhos / Filhas ({directRel.children.length}):
+                          </span>
+                          {directRel.children.length === 0 ? (
+                            <span className="text-slate-500">Sem filhos/filhas associados</span>
+                          ) : (
+                            <div className="flex flex-wrap gap-1.5">
+                              {directRel.children.map((ch) => {
+                                const child = ch.member;
+                                const otherParentName =
+                                  child.fatherId === selectedMember.id
+                                    ? (child.motherId && membersById.get(child.motherId)?.fullName) ||
+                                      child.motherName
+                                    : (child.fatherId && membersById.get(child.fatherId)?.fullName) ||
+                                      child.fatherName;
+                                return renderRelChip(
+                                  ch,
+                                  otherParentName ? `c/ ${otherParentName}` : undefined
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="text-slate-700 space-y-1.5">
+                          <span className="text-slate-500 block font-semibold">
+                            Netos / Netas ({directRel.grandchildren.length}):
+                          </span>
+                          {directRel.grandchildren.length === 0 ? (
+                            <span className="text-slate-500">Sem netos/netas registados</span>
+                          ) : (
+                            <div className="flex flex-wrap gap-1.5">
+                              {directRel.grandchildren.map((gc) => renderRelChip(gc))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                     {selectedMemberKinship.length > 0 && (
                       <div className="pt-2 space-y-1.5">
@@ -6243,7 +6338,6 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                         </div>
                       );
                     })()}
-                  </div>
 
                   {/* Personal Documents inside Member Drawer */}
                   {(() => {

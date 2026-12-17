@@ -24,9 +24,17 @@ import {
 import { normalizeText } from './antiDuplication';
 import { compareChronologicalDatesAsc, formatChronologicalSlicesText } from './chronology';
 import { defaultEmblemImg, resolveBundledAssetPath } from './defaultAssets';
-import { organizeMembersByGeneration } from './familyIntelligence';
+import { deduplicateFamilyMembers, organizeMembersByGeneration } from './familyIntelligence';
 import { db } from './firebase';
-import { getKinshipRelationsForMember, getLineageShortLabel, getMemberSpouses } from './lineage';
+import {
+  formatGenderLabel,
+  formatVitalBadgeShort,
+  formatVitalStatusLabel,
+  getDirectFamilyRelations,
+  getKinshipRelationsForMember,
+  getLineageShortLabel,
+  getMemberSpouses,
+} from './lineage';
 import { calculateLoanMetrics, formatInterestRateLabel } from './loanInterest';
 import { isFsMediaUrl, resolveFamilyMediaUrl } from './mediaResolver';
 import { readOfflineSnapshot, writeOfflineSnapshot } from './offlineCache';
@@ -140,7 +148,7 @@ async function preloadMemberAvatarMap(
       }
       let pending = urlPromiseCache.get(m.photoUrl);
       if (!pending) {
-        pending = fetchImageAsJpegDataUrl(m.photoUrl, 280).catch(() => null);
+        pending = fetchImageAsJpegDataUrl(m.photoUrl, 560).catch(() => null);
         urlPromiseCache.set(m.photoUrl, pending);
       }
       result.set(m.id, await pending);
@@ -157,16 +165,26 @@ function drawPdfAvatarCell(
   cellY: number,
   cellW: number,
   cellH: number,
-  size = 9.5
+  size = 13.5
 ) {
-  const imgX = cellX + (cellW - size) / 2;
-  const imgY = cellY + (cellH - size) / 2;
+  const clampedSize = Math.min(size, Math.max(8, cellW - 2), Math.max(8, cellH - 2));
+  const imgX = cellX + (cellW - clampedSize) / 2;
+  const imgY = cellY + (cellH - clampedSize) / 2;
 
   if (loaded) {
-    doc.addImage(loaded.dataUrl, 'JPEG', imgX, imgY, size, size, undefined, 'SLOW');
-    doc.setDrawColor(203, 213, 225);
-    doc.setLineWidth(0.3);
-    doc.rect(imgX, imgY, size, size, 'S');
+    doc.addImage(
+      loaded.dataUrl,
+      'JPEG',
+      imgX,
+      imgY,
+      clampedSize,
+      clampedSize,
+      undefined,
+      'SLOW'
+    );
+    doc.setDrawColor(148, 163, 184);
+    doc.setLineWidth(0.35);
+    doc.rect(imgX, imgY, clampedSize, clampedSize, 'S');
     return;
   }
 
@@ -180,12 +198,12 @@ function drawPdfAvatarCell(
 
   doc.setFillColor(220, 238, 255);
   doc.setDrawColor(...ROYAL_BLUE);
-  doc.setLineWidth(0.3);
-  doc.circle(imgX + size / 2, imgY + size / 2, size / 2, 'FD');
+  doc.setLineWidth(0.35);
+  doc.circle(imgX + clampedSize / 2, imgY + clampedSize / 2, clampedSize / 2, 'FD');
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(Math.max(6, size * 0.68));
+  doc.setFontSize(Math.max(6, clampedSize * 0.56));
   doc.setTextColor(...DEEP_NAVY);
-  doc.text(initials || 'NN', imgX + size / 2, imgY + size / 2 + 1, {
+  doc.text(initials || 'NN', imgX + clampedSize / 2, imgY + clampedSize / 2 + 1.2, {
     align: 'center',
   });
 }
@@ -410,11 +428,12 @@ async function renderOfficialPhotoGallerySection(
 }
 
 export async function generateMembersPDF(
-  members: FamilyMember[],
+  membersInput: FamilyMember[],
   filterLabel: string,
   settings: FamilySettings,
   curatedDraft?: PdfCuratedDraft
 ) {
+  const members = deduplicateFamilyMembers(membersInput);
   const rowMap = curatedDraft?.rows
     ? new Map(curatedDraft.rows.map((r) => [r.id, r]))
     : null;
@@ -434,9 +453,9 @@ export async function generateMembersPDF(
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
   const startY = await addDocumentHeader(
     doc,
-    curatedDraft?.documentTitle || 'Registo Oficial de Membros por Geração',
+    curatedDraft?.documentTitle || 'Árvore Genealógica & Registo Oficial de Membros por Geração',
     curatedDraft?.documentSubtitle ||
-      `Filtro aplicado: ${filterLabel} · Total de membros listados: ${activeMembers.length}`,
+      `Filtro aplicado: ${filterLabel} · Total de membros únicos: ${activeMembers.length}`,
     settings,
     'members'
   );
@@ -455,7 +474,7 @@ export async function generateMembersPDF(
       val: `${activeMembers.length} membros · ${generationGroups.length} gerações`,
     },
     { label: 'Residentes em Angola', val: String(angolaCount) },
-    { label: 'Na Diáspora (Fora de Angola)', val: `${diasporaCount} · Vivos: ${aliveCount}` },
+    { label: 'Na Diáspora (Fora de Angola)', val: `${diasporaCount} · Em vida: ${aliveCount}` },
   ];
 
   stats.forEach((s, idx) => {
@@ -476,11 +495,11 @@ export async function generateMembersPDF(
   let y = startY + 22;
 
   for (const group of generationGroups) {
-    y = ensurePageSpace(doc, y, 28);
+    y = ensurePageSpace(doc, y, 30);
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(10.5);
     doc.setTextColor(...DEEP_NAVY);
-    doc.text(`${group.label} (${group.members.length} membros)`, 14, y);
+    doc.text(`${group.label} (${group.members.length} ${group.members.length === 1 ? 'membro' : 'membros'})`, 14, y);
     y += 3.5;
 
     autoTable(doc, {
@@ -489,37 +508,36 @@ export async function generateMembersPDF(
         [
           'Código',
           'Foto',
-          'Nome Completo',
-          'Linhagem / Perfil',
-          'Ramo Familiar',
-          'Nascimento',
-          'Residência',
-          'País / Cidade',
-          'Estado',
+          'Nome, Género & Estado',
+          'Linhagem & Ramo',
+          'Relações Familiares (Pais, Irmãos/Irmãs, Filhos/Filhas & Netos/Netas)',
+          'Nasc. & Residência',
         ],
       ],
-      body: group.members.map((m) => [
-        m.memberCode,
-        '',
-        m.username ? `${m.fullName}\n(@${m.username})` : m.fullName,
-        getLineageShortLabel(m.lineageType),
-        m.branchName,
-        m.birthDate || '—',
-        m.residesInAngola ? 'Angola' : 'Diáspora',
-        `${m.country} · ${m.provinceOrCity}`,
-        m.vitalStatus === 'alive' ? 'Vivo' : 'Em Memória',
-      ]),
+      body: group.members.map((m) => {
+        const rel = getDirectFamilyRelations(m, activeMembers);
+        return [
+          m.memberCode,
+          '',
+          `${m.fullName}${m.username ? `\n(@${m.username})` : ''}\n${formatGenderLabel(m.gender)} · ${formatVitalBadgeShort(m.vitalStatus, m.gender)}`,
+          `${getLineageShortLabel(m.lineageType)}\n${m.branchName}\nAldeia ${m.originVillage}`,
+          rel.compactBlockText,
+          `${m.birthDate || '—'}\n${m.residesInAngola ? 'Angola' : 'Diáspora'}\n${m.country} · ${m.provinceOrCity}`,
+        ];
+      }),
       styles: {
-        fontSize: 8.2,
-        cellPadding: 2.5,
+        fontSize: 7.8,
+        cellPadding: 2.6,
         valign: 'middle',
-        minCellHeight: 12,
+        minCellHeight: 17,
         textColor: TEXT_DARK,
       },
       columnStyles: {
-        0: { cellWidth: 23, fontStyle: 'bold' },
-        1: { cellWidth: 14, halign: 'center' },
-        2: { cellWidth: 52 },
+        0: { cellWidth: 21, fontStyle: 'bold' },
+        1: { cellWidth: 18, halign: 'center' },
+        2: { cellWidth: 46 },
+        3: { cellWidth: 38 },
+        4: { cellWidth: 108 },
       },
       headStyles: {
         fillColor: ROYAL_BLUE,
@@ -542,7 +560,7 @@ export async function generateMembersPDF(
               data.cell.y,
               data.cell.width,
               data.cell.height,
-              9.5
+              14
             );
           }
         }
@@ -749,30 +767,35 @@ export interface MemberLineagePdfOptions {
 
 export async function generateMemberLineagePDF(
   memberInput: FamilyMember,
-  allMembers: FamilyMember[],
+  allMembersInput: FamilyMember[],
   contact: MemberContact | null,
   settings: FamilySettings,
   options: MemberLineagePdfOptions = {},
   curatedDraft?: PdfCuratedDraft
 ) {
+  const allMembers = deduplicateFamilyMembers(allMembersInput);
+  const memberRaw =
+    allMembers.find((m) => m.id === memberInput.id) ||
+    allMembers.find((m) => memberInput.linkedUid && m.linkedUid === memberInput.linkedUid) ||
+    memberInput;
   const member: FamilyMember = curatedDraft
     ? {
-        ...memberInput,
+        ...memberRaw,
         biography:
-          curatedDraft.bioText !== undefined ? curatedDraft.bioText : memberInput.biography,
+          curatedDraft.bioText !== undefined ? curatedDraft.bioText : memberRaw.biography,
         autobiography:
           curatedDraft.autobiographyText !== undefined
             ? curatedDraft.autobiographyText
-            : memberInput.autobiography,
+            : memberRaw.autobiography,
       }
-    : memberInput;
+    : memberRaw;
 
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   let y = await addDocumentHeader(
     doc,
     curatedDraft?.documentTitle || `História Pessoal, Biografia & Linhagem — ${member.fullName}`,
     curatedDraft?.documentSubtitle ||
-      `Código Único: ${member.memberCode} · ${member.generation}ª Geração · ${member.originVillage}`,
+      `Código Único: ${member.memberCode} · ${member.generation}ª Geração · ${formatGenderLabel(member.gender)} · ${member.originVillage}`,
     settings,
     'member'
   );
@@ -787,22 +810,14 @@ export async function generateMemberLineagePDF(
     return undefined;
   };
 
-  const father = findMember(member.fatherId, member.fatherName);
-  const mother = findMember(member.motherId, member.motherName);
-  const { linkedSpouses, externalSpouseNames } = getMemberSpouses(member, allMembers);
-  const children = allMembers.filter(
-    (m) => m.fatherId === member.id || m.motherId === member.id
-  );
-  const childIds = new Set(children.map((c) => c.id));
-  const grandchildren = allMembers.filter(
-    (m) => (m.fatherId && childIds.has(m.fatherId)) || (m.motherId && childIds.has(m.motherId))
-  );
-  const siblings = allMembers.filter(
-    (m) =>
-      m.id !== member.id &&
-      ((member.fatherId && m.fatherId === member.fatherId) ||
-        (member.motherId && m.motherId === member.motherId))
-  );
+  const directRelations = getDirectFamilyRelations(member, allMembers);
+  const father = directRelations.father;
+  const mother = directRelations.mother;
+  const linkedSpouses = directRelations.linkedSpouses;
+  const externalSpouseNames = directRelations.externalSpouseNames;
+  const siblings = directRelations.siblings.map((s) => s.member);
+  const children = directRelations.children.map((c) => c.member);
+  const grandchildren = directRelations.grandchildren.map((g) => g.member);
 
   const computedRelations = getKinshipRelationsForMember(member.id, allMembers, 4);
   const memberKinships = (options.kinshipAssertions || []).filter(
@@ -831,22 +846,22 @@ export async function generateMemberLineagePDF(
   const [avatarMap, fatherDirectPhoto, motherDirectPhoto] = await Promise.all([
     preloadMemberAvatarMap(avatarCandidates),
     !father?.photoUrl && member.fatherPhotoUrl
-      ? fetchImageAsJpegDataUrl(member.fatherPhotoUrl, 280).catch(() => null)
+      ? fetchImageAsJpegDataUrl(member.fatherPhotoUrl, 560).catch(() => null)
       : Promise.resolve(null),
     !mother?.photoUrl && member.motherPhotoUrl
-      ? fetchImageAsJpegDataUrl(member.motherPhotoUrl, 280).catch(() => null)
+      ? fetchImageAsJpegDataUrl(member.motherPhotoUrl, 560).catch(() => null)
       : Promise.resolve(null),
   ]);
   const memberPhoto = avatarMap.get(member.id);
 
-  // Member Hero Card with Crisp Profile Photo
+  // Member Hero Card with Crisp High-Resolution Profile Photo
   doc.setFillColor(...LIGHT_SLATE);
   doc.setDrawColor(147, 197, 253);
-  doc.roundedRect(14, y, 182, 52, 2.5, 2.5, 'FD');
+  doc.roundedRect(14, y, 182, 56, 2.5, 2.5, 'FD');
 
-  drawPdfAvatarCell(doc, memberPhoto, member.fullName, 18, y + 11, 28, 28, 27);
+  drawPdfAvatarCell(doc, memberPhoto, member.fullName, 17, y + 10, 36, 36, 34);
 
-  const textX = 50;
+  const textX = 57;
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(13.5);
   doc.setTextColor(...DEEP_NAVY);
@@ -861,7 +876,7 @@ export async function generateMemberLineagePDF(
     y + 18.5
   );
   doc.text(
-    `Nascimento: ${member.birthDate || '—'}${member.vitalStatus === 'deceased' && member.deathDate ? ` · Falecimento: ${member.deathDate}` : ''} · Género: ${member.gender === 'M' ? 'Masculino' : 'Feminino'}`,
+    `Nascimento: ${member.birthDate || '—'}${member.vitalStatus === 'deceased' && member.deathDate ? ` · Falecimento: ${member.deathDate}` : ''} · Género: ${formatGenderLabel(member.gender)}`,
     textX,
     y + 24.5
   );
@@ -876,12 +891,17 @@ export async function generateMemberLineagePDF(
     y + 36.5
   );
   doc.text(
-    `Estado: ${member.vitalStatus === 'alive' ? 'Vivo' : 'Falecido (Em Memória)'}${member.username ? ` · Utilizador: @${member.username}` : ''}`,
+    `Estado: ${formatVitalStatusLabel(member.vitalStatus, member.gender)}${member.username ? ` · Utilizador: @${member.username}` : ''}`,
     textX,
     y + 42.5
   );
+  doc.text(
+    `Resumo Familiar: ${siblings.length} irmão(s)/irmã(s) · ${children.length} filho(s)/filha(s) · ${grandchildren.length} neto(s)/neta(s)`,
+    textX,
+    y + 48.5
+  );
 
-  y += 58;
+  y += 62;
 
   if (contact) {
     autoTable(doc, {
@@ -927,11 +947,13 @@ export async function generateMemberLineagePDF(
 
   const parentSpouseRows: LineageLinkRow[] = [
     {
-      role: 'Pai',
+      role: 'Pai (Masculino)',
       targetMember: father,
       fallbackPhoto: fatherDirectPhoto,
       displayName: [
-        father ? `${father.fullName} (${father.memberCode})` : member.fatherName || 'Não associado',
+        father
+          ? `${father.fullName} (${father.memberCode}) · ${formatVitalBadgeShort(father.vitalStatus, 'M')}`
+          : member.fatherName || 'Não associado',
         member.fatherFamilyName || father?.familyName
           ? `Família ${member.fatherFamilyName || father?.familyName}`
           : null,
@@ -942,11 +964,13 @@ export async function generateMemberLineagePDF(
       location: fatherLocationParts.length > 0 ? fatherLocationParts.join(', ') : '—',
     },
     {
-      role: 'Mãe',
+      role: 'Mãe (Feminino)',
       targetMember: mother,
       fallbackPhoto: motherDirectPhoto,
       displayName: [
-        mother ? `${mother.fullName} (${mother.memberCode})` : member.motherName || 'Não associada',
+        mother
+          ? `${mother.fullName} (${mother.memberCode}) · ${formatVitalBadgeShort(mother.vitalStatus, 'F')}`
+          : member.motherName || 'Não associada',
         member.motherFamilyName || mother?.familyName
           ? `Família ${member.motherFamilyName || mother?.familyName}`
           : null,
@@ -960,9 +984,9 @@ export async function generateMemberLineagePDF(
 
   for (const sp of linkedSpouses) {
     parentSpouseRows.push({
-      role: 'Cônjuge',
+      role: sp.gender === 'F' ? 'Esposa (Cônjuge)' : 'Esposo (Cônjuge)',
       targetMember: sp,
-      displayName: `${sp.fullName} (${sp.memberCode})${sp.familyName ? ` · Família ${sp.familyName}` : ''}`,
+      displayName: `${sp.fullName} (${sp.memberCode}) · ${formatGenderLabel(sp.gender)} · ${formatVitalBadgeShort(sp.vitalStatus, sp.gender)}${sp.familyName ? ` · Família ${sp.familyName}` : ''}`,
       location: `${sp.originVillage ? `Aldeia ${sp.originVillage} · ` : ''}${[sp.municipality, sp.provinceOrCity, sp.country].filter(Boolean).join(', ')}`,
     });
   }
@@ -983,17 +1007,17 @@ export async function generateMemberLineagePDF(
 
   autoTable(doc, {
     startY: y,
-    head: [['Vínculo Genealógico', 'Foto', 'Membro / Família Associada', 'Aldeia & Naturalidade / Localização']],
+    head: [['Vínculo Genealógico', 'Foto', 'Pais / Cônjuge & Filiação', 'Aldeia & Naturalidade / Localização']],
     body: parentSpouseRows.map((row) => [
       row.role,
       '',
       row.displayName,
       row.location,
     ]),
-    styles: { fontSize: 8.6, cellPadding: 2.6, valign: 'middle', minCellHeight: 12 },
+    styles: { fontSize: 8.5, cellPadding: 2.6, valign: 'middle', minCellHeight: 16 },
     columnStyles: {
-      0: { cellWidth: 26, fontStyle: 'bold' },
-      1: { cellWidth: 14, halign: 'center' },
+      0: { cellWidth: 30, fontStyle: 'bold' },
+      1: { cellWidth: 18, halign: 'center' },
     },
     headStyles: { fillColor: ROYAL_BLUE, textColor: [255, 255, 255] },
     margin: { left: 14, right: 14, bottom: 20 },
@@ -1013,7 +1037,7 @@ export async function generateMemberLineagePDF(
             data.cell.y,
             data.cell.width,
             data.cell.height,
-            9.5
+            13.5
           );
         }
       }
@@ -1035,54 +1059,46 @@ export async function generateMemberLineagePDF(
       return '';
     };
 
-    const sortedSiblings = [...siblings].sort((a, b) => compareDateAsc(a.birthDate, b.birthDate));
-    const sortedChildren = [...children].sort((a, b) => compareDateAsc(a.birthDate, b.birthDate));
-    const sortedGrandchildren = [...grandchildren].sort((a, b) =>
-      compareDateAsc(a.birthDate, b.birthDate)
+    const sortedSiblings = [...directRelations.siblings].sort((a, b) =>
+      compareDateAsc(a.member.birthDate, b.member.birthDate)
+    );
+    const sortedChildren = [...directRelations.children].sort((a, b) =>
+      compareDateAsc(a.member.birthDate, b.member.birthDate)
+    );
+    const sortedGrandchildren = [...directRelations.grandchildren].sort((a, b) =>
+      compareDateAsc(a.member.birthDate, b.member.birthDate)
     );
 
     const relativeRows: Array<{
       role: string;
       target: FamilyMember;
       label: string;
+      genderStatus: string;
       genBirth: string;
       res: string;
     }> = [
-      ...sortedSiblings.map((s) => {
-        const sameFather = Boolean(member.fatherId && s.fatherId === member.fatherId);
-        const sameMother = Boolean(member.motherId && s.motherId === member.motherId);
-        const siblingLabel =
-          sameFather && sameMother
-            ? s.gender === 'F'
-              ? 'Irmã'
-              : 'Irmão'
-            : sameFather
-            ? s.gender === 'F'
-              ? 'Meia-Irmã (mesmo Pai)'
-              : 'Meio-Irmão (mesmo Pai)'
-            : s.gender === 'F'
-            ? 'Meia-Irmã (mesma Mãe)'
-            : 'Meio-Irmão (mesma Mãe)';
-        return {
-          role: siblingLabel,
-          target: s,
-          label: `${s.fullName} (${s.memberCode})`,
-          genBirth: `${s.generation}ª Ger. (${s.birthDate || '—'})`,
-          res: `${s.provinceOrCity}, ${s.country}`,
-        };
-      }),
-      ...sortedChildren.map((c) => ({
-        role: c.gender === 'F' ? 'Filha' : 'Filho',
+      ...sortedSiblings.map(({ member: s, relationLabel }) => ({
+        role: relationLabel,
+        target: s,
+        label: `${s.fullName} (${s.memberCode})`,
+        genderStatus: `${formatGenderLabel(s.gender)}\n${formatVitalBadgeShort(s.vitalStatus, s.gender)}`,
+        genBirth: `${s.generation}ª Ger.\n${s.birthDate || '—'}`,
+        res: `${s.provinceOrCity}, ${s.country}`,
+      })),
+      ...sortedChildren.map(({ member: c, relationLabel }) => ({
+        role: relationLabel,
         target: c,
         label: `${c.fullName} (${c.memberCode})${getCoParentSuffix(c)}`,
-        genBirth: `${c.generation}ª Ger. (${c.birthDate || '—'})`,
+        genderStatus: `${formatGenderLabel(c.gender)}\n${formatVitalBadgeShort(c.vitalStatus, c.gender)}`,
+        genBirth: `${c.generation}ª Ger.\n${c.birthDate || '—'}`,
         res: `${c.provinceOrCity}, ${c.country}`,
       })),
-      ...sortedGrandchildren.map((g) => ({
-        role: g.gender === 'F' ? 'Neta' : 'Neto',
+      ...sortedGrandchildren.map(({ member: g, relationLabel }) => ({
+        role: relationLabel,
         target: g,
         label: `${g.fullName} (${g.memberCode})`,
-        genBirth: `${g.generation}ª Ger. (${g.birthDate || '—'})`,
+        genderStatus: `${formatGenderLabel(g.gender)}\n${formatVitalBadgeShort(g.vitalStatus, g.gender)}`,
+        genBirth: `${g.generation}ª Ger.\n${g.birthDate || '—'}`,
         res: `${g.provinceOrCity}, ${g.country}`,
       })),
     ];
@@ -1090,13 +1106,14 @@ export async function generateMemberLineagePDF(
     autoTable(doc, {
       startY: y,
       head: [
-        ['Parentesco', 'Foto', 'Irmão / Descendente & Filiação', 'Geração / Nasc.', 'Residência'],
+        ['Parentesco', 'Foto', 'Irmão/Irmã, Filho/Filha ou Neto/Neta', 'Género & Estado', 'Geração / Nasc.', 'Residência'],
       ],
-      body: relativeRows.map((r) => [r.role, '', r.label, r.genBirth, r.res]),
-      styles: { fontSize: 8.4, cellPadding: 2.6, valign: 'middle', minCellHeight: 12 },
+      body: relativeRows.map((r) => [r.role, '', r.label, r.genderStatus, r.genBirth, r.res]),
+      styles: { fontSize: 8.1, cellPadding: 2.5, valign: 'middle', minCellHeight: 16 },
       columnStyles: {
-        0: { cellWidth: 32, fontStyle: 'bold' },
-        1: { cellWidth: 14, halign: 'center' },
+        0: { cellWidth: 28, fontStyle: 'bold' },
+        1: { cellWidth: 18, halign: 'center' },
+        3: { cellWidth: 24 },
       },
       headStyles: { fillColor: GOLD_ACCENT, textColor: [15, 23, 42] },
       margin: { left: 14, right: 14, bottom: 20 },
@@ -1112,7 +1129,7 @@ export async function generateMemberLineagePDF(
               data.cell.y,
               data.cell.width,
               data.cell.height,
-              9.5
+              13.5
             );
           }
         }
@@ -1199,54 +1216,54 @@ export async function generateMemberLineagePDF(
     });
   }
 
-  for (const rel of computedRelations) {
-    if (seenKinshipTargetIds.has(rel.targetMember.id)) continue;
-    combinedKinships.push({
-      targetMember: rel.targetMember,
-      displayName: `${rel.targetMember.fullName} (${rel.targetMember.memberCode})`,
-      relationLabel: `${rel.relationLabel} · ${rel.degreeLabel}`,
-      detail: `${rel.targetMember.generation}ª Geração · ${rel.targetMember.originVillage}`,
-      sourceLabel: 'Árvore Genealógica',
-    });
-  }
+    for (const rel of computedRelations) {
+      if (seenKinshipTargetIds.has(rel.targetMember.id)) continue;
+      combinedKinships.push({
+        targetMember: rel.targetMember,
+        displayName: `${rel.targetMember.fullName} (${rel.targetMember.memberCode})\n${formatGenderLabel(rel.targetMember.gender)} · ${formatVitalBadgeShort(rel.targetMember.vitalStatus, rel.targetMember.gender)}`,
+        relationLabel: `${rel.relationLabel} · ${rel.degreeLabel}`,
+        detail: `${rel.targetMember.generation}ª Geração · ${rel.targetMember.originVillage}`,
+        sourceLabel: 'Árvore Genealógica',
+      });
+    }
 
-  if (combinedKinships.length > 0) {
-    autoTable(doc, {
-      startY: y,
-      head: [['Foto', 'Familiar Relacionado', 'Grau de Parentesco', 'Detalhe / Observação', 'Origem']],
-      body: combinedKinships.map((row) => [
-        '',
-        row.displayName,
-        row.relationLabel,
-        row.detail,
-        row.sourceLabel,
-      ]),
-      styles: { fontSize: 8.3, cellPadding: 2.5, valign: 'middle', minCellHeight: 12 },
-      columnStyles: {
-        0: { cellWidth: 14, halign: 'center' },
-      },
-      headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
-      margin: { left: 14, right: 14, bottom: 20 },
-      didDrawCell: (data) => {
-        if (data.section === 'body' && data.column.index === 0) {
-          const row = combinedKinships[data.row.index];
-          if (row) {
-            drawPdfAvatarCell(
-              doc,
-              row.targetMember ? avatarMap.get(row.targetMember.id) : null,
-              row.targetMember?.fullName || row.displayName,
-              data.cell.x,
-              data.cell.y,
-              data.cell.width,
-              data.cell.height,
-              9.5
-            );
+    if (combinedKinships.length > 0) {
+      autoTable(doc, {
+        startY: y,
+        head: [['Foto', 'Familiar Relacionado & Género', 'Grau de Parentesco', 'Detalhe / Observação', 'Origem']],
+        body: combinedKinships.map((row) => [
+          '',
+          row.displayName,
+          row.relationLabel,
+          row.detail,
+          row.sourceLabel,
+        ]),
+        styles: { fontSize: 8.2, cellPadding: 2.5, valign: 'middle', minCellHeight: 16 },
+        columnStyles: {
+          0: { cellWidth: 18, halign: 'center' },
+        },
+        headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
+        margin: { left: 14, right: 14, bottom: 20 },
+        didDrawCell: (data) => {
+          if (data.section === 'body' && data.column.index === 0) {
+            const row = combinedKinships[data.row.index];
+            if (row) {
+              drawPdfAvatarCell(
+                doc,
+                row.targetMember ? avatarMap.get(row.targetMember.id) : null,
+                row.targetMember?.fullName || row.displayName,
+                data.cell.x,
+                data.cell.y,
+                data.cell.width,
+                data.cell.height,
+                13.5
+              );
+            }
           }
-        }
-      },
-    });
-    y = getLastTableY(doc, y);
-  }
+        },
+      });
+      y = getLastTableY(doc, y);
+    }
 
   const normMemberName = normalizeText(member.fullName);
   const normCode = normalizeText(member.memberCode);
@@ -2178,6 +2195,7 @@ async function buildUnifiedHistoricalOfficialPDF(
   documents: FamilyDocument[],
   settings: FamilySettings,
   options: {
+    members?: FamilyMember[];
     posts?: SocialPost[];
     stories?: FamilyStory[];
     memberDocuments?: MemberUploadedDocument[];
@@ -2759,7 +2777,88 @@ async function buildUnifiedHistoricalOfficialPDF(
     }
   }
 
-  // SECTION 5: Standalone Approved Photo Documents not already shown inside Events, Stories, or Posts
+  // SECTION 5: Family Members, Genealogical Tree & Direct Relations (Parents, Siblings, Children & Grandchildren)
+  const uniqueMembers = deduplicateFamilyMembers(options.members || []);
+  let nextSectionNumber = 5;
+  if (uniqueMembers.length > 0) {
+    const memberAvatars = await preloadMemberAvatarMap(uniqueMembers);
+    const generationGroups = organizeMembersByGeneration(uniqueMembers);
+
+    y = ensurePageSpace(doc, y, 28);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11.5);
+    doc.setTextColor(...DEEP_NAVY);
+    doc.text(
+      `5. Árvore Genealógica, Membros & Relações Familiares (${uniqueMembers.length} membros · ${generationGroups.length} gerações)`,
+      14,
+      y
+    );
+    y += 5;
+
+    for (const group of generationGroups) {
+      y = ensurePageSpace(doc, y, 24);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.5);
+      doc.setTextColor(...ROYAL_BLUE);
+      doc.text(`${group.label} (${group.members.length})`, 14, y);
+      y += 3;
+
+      autoTable(doc, {
+        startY: y,
+        head: [
+          [
+            'Foto',
+            'Membro, Género & Estado',
+            'Relações Familiares (Pais, Irmãos/Irmãs, Filhos/Filhas & Netos/Netas)',
+          ],
+        ],
+        body: group.members.map((m) => {
+          const rel = getDirectFamilyRelations(m, uniqueMembers);
+          return [
+            '',
+            `${m.fullName} (${m.memberCode})\n${formatGenderLabel(m.gender)} · ${formatVitalBadgeShort(m.vitalStatus, m.gender)}\n${getLineageShortLabel(m.lineageType)} · Aldeia ${m.originVillage}`,
+            rel.compactBlockText,
+          ];
+        }),
+        styles: {
+          fontSize: 7.8,
+          cellPadding: 2.5,
+          valign: 'middle',
+          minCellHeight: 16,
+          textColor: TEXT_DARK,
+        },
+        columnStyles: {
+          0: { cellWidth: 18, halign: 'center' },
+          1: { cellWidth: 52 },
+          2: { cellWidth: 112 },
+        },
+        headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
+        alternateRowStyles: { fillColor: LIGHT_SLATE },
+        margin: { left: 14, right: 14, bottom: 20 },
+        didDrawCell: (data) => {
+          if (data.section === 'body' && data.column.index === 0) {
+            const rowMember = group.members[data.row.index];
+            if (rowMember) {
+              drawPdfAvatarCell(
+                doc,
+                memberAvatars.get(rowMember.id),
+                rowMember.fullName,
+                data.cell.x,
+                data.cell.y,
+                data.cell.width,
+                data.cell.height,
+                13.5
+              );
+            }
+          }
+        },
+      });
+      y = getLastTableY(doc, y);
+    }
+    nextSectionNumber = 6;
+  }
+
+  // Standalone Approved Photo Documents not already shown inside Events, Stories, or Posts
   const rawStandaloneGallery: ApprovedPhotoGalleryItem[] = curatedDraft?.photos
     ? curatedDraft.photos.map((ph) => ({
         url: ph.url,
@@ -2784,7 +2883,7 @@ async function buildUnifiedHistoricalOfficialPDF(
   if (orderedGallery.length > 0) {
     await renderOfficialPhotoGallerySection(
       doc,
-      '5. Registos Visuais & Documentos Fotográficos Anexos (Mais Antigo -> Mais Novo)',
+      `${nextSectionNumber}. Registos Visuais & Documentos Fotográficos Anexos (Mais Antigo -> Mais Novo)`,
       orderedGallery,
       y
     );
@@ -2806,6 +2905,7 @@ export async function generateHistoryEventsPDF(
     documents,
     settings,
     {
+      members: options.members,
       posts: options.posts,
       stories: options.stories,
       memberDocuments: options.memberDocuments,
@@ -2818,7 +2918,7 @@ export async function generateHistoryEventsPDF(
 }
 
 export async function generateOfficialElderDossierPDF(
-  _members: FamilyMember[],
+  members: FamilyMember[],
   posts: SocialPost[],
   events: FamilyEvent[],
   documents: FamilyDocument[],
@@ -2831,6 +2931,7 @@ export async function generateOfficialElderDossierPDF(
     documents,
     settings,
     {
+      members,
       posts,
       stories: options.stories,
       memberDocuments: options.memberDocuments,
@@ -2932,21 +3033,29 @@ export async function generateSingleStoryPDF(
   }
   y += 6;
 
-  // Linked member avatars if available
-  const relatedMembers = members.filter((m) => (story.relatedMemberIds || []).includes(m.id));
+  // Linked member avatars & relations if available
+  const cleanMembers = deduplicateFamilyMembers(members);
+  const relatedMembers = cleanMembers.filter((m) => (story.relatedMemberIds || []).includes(m.id));
   if (relatedMembers.length > 0) {
     const avatarMap = await preloadMemberAvatarMap(relatedMembers);
     autoTable(doc, {
       startY: y,
-      head: [['Foto', 'Membro Citado na História', 'Geração', 'Linhagem']],
-      body: relatedMembers.map((m) => [
-        '',
-        `${m.fullName} (${m.memberCode})`,
-        `${m.generation}ª Geração`,
-        getLineageShortLabel(m.lineageType),
-      ]),
-      styles: { fontSize: 8.4, cellPadding: 2.5, valign: 'middle', minCellHeight: 12 },
-      columnStyles: { 0: { cellWidth: 14, halign: 'center' } },
+      head: [['Foto', 'Membro Citado & Género', 'Geração / Linhagem', 'Pais, Irmãos/Irmãs, Filhos/Filhas & Netos/Netas']],
+      body: relatedMembers.map((m) => {
+        const rel = getDirectFamilyRelations(m, cleanMembers);
+        return [
+          '',
+          `${m.fullName} (${m.memberCode})\n${formatGenderLabel(m.gender)} · ${formatVitalBadgeShort(m.vitalStatus, m.gender)}`,
+          `${m.generation}ª Geração\n${getLineageShortLabel(m.lineageType)}`,
+          rel.compactBlockText,
+        ];
+      }),
+      styles: { fontSize: 7.8, cellPadding: 2.5, valign: 'middle', minCellHeight: 16 },
+      columnStyles: {
+        0: { cellWidth: 18, halign: 'center' },
+        1: { cellWidth: 42 },
+        2: { cellWidth: 32 },
+      },
       headStyles: { fillColor: [88, 28, 135], textColor: [255, 255, 255] },
       margin: { left: 14, right: 14, bottom: 20 },
       didDrawCell: (data) => {
@@ -2961,7 +3070,7 @@ export async function generateSingleStoryPDF(
               data.cell.y,
               data.cell.width,
               data.cell.height,
-              9.5
+              13.5
             );
           }
         }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
 import {
   deleteDoc,
   deleteField,
@@ -97,8 +98,12 @@ let activeToast: SyncToastMessage | null = null;
 let toastClearTimer: ReturnType<typeof setTimeout> | null = null;
 let syncResetTimer: ReturnType<typeof setTimeout> | null = null;
 let onlineDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let autoSyncAttempt = 0;
 let initializedListeners = false;
 let replayingInFlight = false;
+
+const AUTO_SYNC_RETRY_DELAYS_MS = [1800, 3500, 7000, 15000] as const;
 
 const listeners = new Set<() => void>();
 
@@ -222,6 +227,14 @@ export async function hydrateReplayQueueFromIDB(): Promise<void> {
       await persistReplayOpsToIDB(replayOps);
     }
     notify();
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.onLine &&
+      (replayOps.length > 0 ||
+        queueItems.some((i) => i.status === 'pending' || i.status === 'syncing'))
+    ) {
+      scheduleAutoSync(250);
+    }
   })();
 
   return replayHydrationPromise;
@@ -280,9 +293,12 @@ export function enqueueOfflineReplay(
   if (!options?.silentToast) {
     emitSyncToast(
       'Guardado offline no dispositivo',
-      `"${op.label}" será sincronizado automaticamente quando houver internet.`,
+      `"${op.label}" será sincronizado automaticamente em segundo plano assim que houver internet.`,
       'queued'
     );
+  }
+  if (typeof navigator === 'undefined' || navigator.onLine) {
+    scheduleAutoSync(250);
   }
   return id;
 }
@@ -541,11 +557,66 @@ export function dismissSyncToast(): void {
   notify();
 }
 
+function hasPendingSyncWork(): boolean {
+  return (
+    replayOps.length > 0 ||
+    queueItems.some((i) => i.status === 'pending' || i.status === 'syncing')
+  );
+}
+
+function scheduleAutoSync(delayMs = 300): void {
+  if (typeof window === 'undefined') return;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  if (autoSyncTimer) {
+    clearTimeout(autoSyncTimer);
+  }
+  autoSyncTimer = setTimeout(() => {
+    autoSyncTimer = null;
+    void runAutoSyncCycle();
+  }, delayMs);
+}
+
+async function runAutoSyncCycle(): Promise<void> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  await hydrateReplayQueueFromIDB();
+  if (!hasPendingSyncWork()) {
+    autoSyncAttempt = 0;
+    return;
+  }
+
+  if (!auth.currentUser) {
+    if (autoSyncAttempt < 8) {
+      autoSyncAttempt += 1;
+      scheduleAutoSync(1500);
+    }
+    return;
+  }
+
+  await syncPendingWritesNow();
+
+  if (hasPendingSyncWork() && (typeof navigator === 'undefined' || navigator.onLine)) {
+    const delay =
+      AUTO_SYNC_RETRY_DELAYS_MS[
+        Math.min(autoSyncAttempt, AUTO_SYNC_RETRY_DELAYS_MS.length - 1)
+      ];
+    autoSyncAttempt += 1;
+    scheduleAutoSync(delay);
+  } else {
+    autoSyncAttempt = 0;
+  }
+}
+
 function markAllPendingAsSyncedIfOnline() {
+  if (replayOps.length > 0) {
+    syncStateValue = 'idle';
+    notify();
+    scheduleAutoSync(1800);
+    return;
+  }
   const hasPending = queueItems.some((i) => i.status === 'pending' || i.status === 'syncing');
   const now = Date.now();
   lastSyncedAtValue = recordLastSyncedNow();
-  if (hasPending && replayOps.length === 0) {
+  if (hasPending) {
     queueItems = queueItems.map((item) =>
       item.status === 'pending' || item.status === 'syncing'
         ? { ...item, status: 'synced', updatedAt: now }
@@ -553,8 +624,8 @@ function markAllPendingAsSyncedIfOnline() {
     );
     persistQueue();
     emitSyncToast(
-      'Dados sincronizados',
-      'As alterações guardadas offline foram enviadas para o servidor.',
+      'Dados sincronizados automaticamente',
+      'As alterações guardadas offline foram enviadas para o servidor sem precisar de ação.',
       'synced'
     );
   }
@@ -573,7 +644,7 @@ export async function syncPendingWritesNow(): Promise<boolean> {
   if (!onlineNow) {
     emitSyncToast(
       'Sem ligação à internet',
-      'Os dados continuam guardados neste dispositivo e serão enviados assim que houver rede.',
+      'Os dados continuam guardados neste dispositivo e serão sincronizados automaticamente quando houver rede.',
       'offline'
     );
     notify();
@@ -586,6 +657,12 @@ export async function syncPendingWritesNow(): Promise<boolean> {
   try {
     await hydrateReplayQueueFromIDB();
     await ensureFreshAuthToken(false);
+    if (!auth.currentUser && replayOps.length > 0) {
+      syncStateValue = 'idle';
+      notify();
+      scheduleAutoSync(1200);
+      return false;
+    }
     if (auth.currentUser && replayOps.length > 0) {
       await replayOfflineMutationsNow();
     }
@@ -593,11 +670,18 @@ export async function syncPendingWritesNow(): Promise<boolean> {
       waitForPendingWrites(db),
       new Promise<void>((resolve) => setTimeout(resolve, 6000)),
     ]);
+    if (replayOps.length > 0) {
+      syncStateValue = 'idle';
+      notify();
+      scheduleAutoSync(1800);
+      return false;
+    }
     markAllPendingAsSyncedIfOnline();
     return true;
   } catch {
     syncStateValue = 'idle';
     notify();
+    scheduleAutoSync(3500);
     return false;
   }
 }
@@ -605,6 +689,15 @@ export async function syncPendingWritesNow(): Promise<boolean> {
 function ensureGlobalSyncListeners() {
   if (initializedListeners || typeof window === 'undefined') return;
   initializedListeners = true;
+
+  void hydrateReplayQueueFromIDB();
+
+  onAuthStateChanged(auth, (user) => {
+    if (user && (typeof navigator === 'undefined' || navigator.onLine)) {
+      autoSyncAttempt = 0;
+      scheduleAutoSync(200);
+    }
+  });
 
   onSnapshotsInSync(db, () => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
@@ -616,7 +709,7 @@ function ensureGlobalSyncListeners() {
       );
       persistQueue();
       emitSyncToast(
-        'Sincronização concluída',
+        'Sincronização automática concluída',
         'A fila offline foi sincronizada com o Firebase.',
         'synced'
       );
@@ -626,9 +719,10 @@ function ensureGlobalSyncListeners() {
 
   window.addEventListener('online', () => {
     isOnlineState = true;
+    autoSyncAttempt = 0;
     emitSyncToast(
       'Internet restabelecida',
-      'A sincronizar automaticamente os dados guardados no dispositivo...',
+      'Sincronização automática iniciada em segundo plano...',
       'queued',
       3500
     );
@@ -637,13 +731,20 @@ function ensureGlobalSyncListeners() {
       void (async () => {
         await ensureFreshAuthToken(true);
         await syncPendingWritesNow();
+        if (hasPendingSyncWork()) {
+          scheduleAutoSync(1500);
+        }
       })();
-    }, 900);
+    }, 500);
   });
 
   window.addEventListener('offline', () => {
     isOnlineState = false;
     syncStateValue = 'idle';
+    if (autoSyncTimer) {
+      clearTimeout(autoSyncTimer);
+      autoSyncTimer = null;
+    }
     emitSyncToast(
       'Modo offline ativo',
       'Pode continuar a trabalhar; tudo será guardado no dispositivo e sincronizado automaticamente.',
@@ -656,12 +757,8 @@ function ensureGlobalSyncListeners() {
   const tryAutoSync = () => {
     const online = typeof navigator === 'undefined' ? true : navigator.onLine;
     isOnlineState = online;
-    if (
-      online &&
-      auth.currentUser &&
-      (replayOps.length > 0 || queueItems.some((i) => i.status === 'pending'))
-    ) {
-      void syncPendingWritesNow();
+    if (online && auth.currentUser && hasPendingSyncWork()) {
+      scheduleAutoSync(200);
     }
   };
 
@@ -671,16 +768,28 @@ function ensureGlobalSyncListeners() {
     }
   });
   window.addEventListener('focus', tryAutoSync);
+
+  const navConnection = (
+    navigator as Navigator & {
+      connection?: {
+        addEventListener?: (type: string, listener: () => void) => void;
+      };
+    }
+  ).connection;
+  if (navConnection?.addEventListener) {
+    navConnection.addEventListener('change', tryAutoSync);
+  }
+
   setInterval(() => {
     if (
       typeof navigator !== 'undefined' &&
       navigator.onLine &&
       auth.currentUser &&
-      (replayOps.length > 0 || queueItems.some((i) => i.status === 'pending'))
+      hasPendingSyncWork()
     ) {
-      void syncPendingWritesNow();
+      void runAutoSyncCycle();
     }
-  }, 20000);
+  }, 12000);
 }
 
 // Register global listeners eagerly so reconnect auto-sync works from any screen
@@ -798,6 +907,7 @@ export async function fastCommit<T>(
             msg.toLowerCase().includes('network');
           if (isTransientOffline) {
             updateItemStatus(itemId, 'pending');
+            scheduleAutoSync(1500);
           } else {
             updateItemStatus(itemId, 'error', msg.slice(0, 180));
             emitSyncToast('Erro ao sincronizar', `${label}: ${msg.slice(0, 140)}`, 'error', 7000);

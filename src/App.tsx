@@ -72,6 +72,7 @@ import {
   cacheKnownFamilyNames,
   cacheKnownPersonEntries,
   cacheKnownVillages,
+  deduplicateFamilyMembers,
   extractUniqueFamilyNames,
   extractUniqueVillages,
 } from './lib/familyIntelligence';
@@ -264,9 +265,9 @@ function FamilyPlatformApp() {
     () => readOfflineSnapshot<PublicEvent[]>('publicEvents') ?? []
   );
 
-  // Internal family platform state (offline-first hydrated)
+  // Internal family platform state (offline-first hydrated & deduplicated)
   const [members, setMembers] = useState<FamilyMember[]>(
-    () => readOfflineSnapshot<FamilyMember[]>('members') ?? []
+    () => deduplicateFamilyMembers(readOfflineSnapshot<FamilyMember[]>('members') ?? [])
   );
   const [membersLoaded, setMembersLoaded] = useState(
     () => (readOfflineSnapshot<FamilyMember[]>('members')?.length ?? 0) > 0
@@ -904,7 +905,7 @@ function FamilyPlatformApp() {
         case 'members': {
           const next = readOfflineSnapshot<FamilyMember[]>('members');
           if (next) {
-            setMembers(next);
+            setMembers(deduplicateFamilyMembers(next));
             setMembersLoaded(true);
           }
           break;
@@ -1001,7 +1002,7 @@ function FamilyPlatformApp() {
         }
         case '__all__': {
           const mems = readOfflineSnapshot<FamilyMember[]>('members');
-          if (mems) setMembers(mems);
+          if (mems) setMembers(deduplicateFamilyMembers(mems));
           const dir = readOfflineSnapshot<MemberDirectoryEntry[]>('memberDirectory');
           if (dir) setDirectory(dir);
           const pos = readOfflineSnapshot<SocialPost[]>('posts');
@@ -1414,10 +1415,11 @@ function FamilyPlatformApp() {
       unsubMembers = onSnapshot(
         query(collection(db, 'members'), where('familyId', '==', FAMILY_ID), limit(250)),
         (snap) => {
-          const list = snap.docs.map((d) => ({
+          const rawList = snap.docs.map((d) => ({
             id: d.id,
             ...(d.data() as Omit<FamilyMember, 'id'>),
           }));
+          const list = deduplicateFamilyMembers(rawList);
           setMembers(list);
           setMembersLoaded(true);
           writeOfflineSnapshot('members', list);

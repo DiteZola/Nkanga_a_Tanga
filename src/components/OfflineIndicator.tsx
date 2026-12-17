@@ -65,12 +65,19 @@ export const OfflineIndicator: React.FC = () => {
     pendingCount,
     toast,
     dismissToast,
-    syncNow,
   } = useSyncQueue();
-  const { needRefresh, updating, remoteVersion, applyUpdate } = usePWAUpdate();
+  const {
+    needRefresh,
+    updating,
+    localVersion,
+    remoteVersion,
+    remoteBuiltAt,
+    applyUpdate,
+  } = usePWAUpdate();
 
   const [offlineBarDismissed, setOfflineBarDismissed] = useState(false);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [deferredUpdateKey, setDeferredUpdateKey] = useState<string | null>(null);
   const [position, setPosition] = useState<WidgetPosition | null>(() => readSavedPosition());
   const [isDragging, setIsDragging] = useState(false);
 
@@ -105,8 +112,11 @@ export const OfflineIndicator: React.FC = () => {
   useEffect(() => {
     if (!needRefresh) {
       setUpdateBannerDismissed(false);
+      setDeferredUpdateKey(null);
+    } else {
+      setUpdateBannerDismissed(false);
     }
-  }, [needRefresh]);
+  }, [needRefresh, remoteVersion]);
 
   // Keep custom position clamped inside viewport on window resize
   useEffect(() => {
@@ -194,75 +204,194 @@ export const OfflineIndicator: React.FC = () => {
     }
   };
 
+  const activeUpdateKey = remoteVersion || '__sw_update__';
+  const showUpdateConfirmModal = needRefresh && deferredUpdateKey !== activeUpdateKey;
   const showOfflineBar =
     !offlineBarDismissed && (!isOnline || pendingCount > 0 || syncState === 'syncing');
-  const showUpdateBanner = needRefresh && !updateBannerDismissed;
+  const showUpdateBanner = needRefresh && !updateBannerDismissed && !showUpdateConfirmModal;
 
-  if (!showOfflineBar && !showUpdateBanner && !toast) {
+  if (!showUpdateConfirmModal && !showOfflineBar && !showUpdateBanner && !toast) {
     return null;
   }
 
   const timeLabel = formatSyncTime(lastSyncedAt);
+  const formattedRemoteDate = remoteBuiltAt
+    ? (() => {
+        try {
+          return new Date(remoteBuiltAt).toLocaleString('pt-PT', {
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+          });
+        } catch {
+          return '';
+        }
+      })()
+    : '';
 
   return (
-    <div
-      ref={containerRef}
-      style={
-        position
-          ? {
-              left: `${position.x}px`,
-              top: `${position.y}px`,
-              right: 'auto',
-              bottom: 'auto',
-            }
-          : undefined
-      }
-      className={`fixed z-[60] flex flex-col gap-2 w-[calc(100vw-1.5rem)] max-w-sm select-none ${
-        position ? '' : 'bottom-4 right-4'
-      } ${isDragging ? 'cursor-grabbing' : ''}`}
-    >
-      {showUpdateBanner && (
+    <>
+      {showUpdateConfirmModal && (
         <div
-          role="alert"
-          onPointerDown={handleDragPointerDown}
-          className="rounded-xl border-2 border-[#F4B400] bg-[#0A2E6E] px-3 py-2.5 text-xs font-medium text-white shadow-2xl backdrop-blur-md cursor-grab active:cursor-grabbing touch-none"
+          className="fixed inset-0 z-[140] bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="pwa-update-modal-title"
+          aria-describedby="pwa-update-modal-desc"
         >
-          <div className="flex items-start justify-between gap-2">
-            <div className="flex items-start gap-2 min-w-0">
-              <GripVertical className="h-4 w-4 shrink-0 text-blue-200/70 mt-0.5" />
-              <DownloadCloud className="h-4 w-4 shrink-0 text-[#F4B400] mt-0.5" />
-              <div className="min-w-0">
-                <p className="font-bold text-white leading-tight">
-                  Nova atualização disponível!
-                </p>
-                <p className="text-[11px] text-blue-100 mt-0.5 leading-snug">
-                  Clique para carregar a versão mais recente da plataforma
-                  {remoteVersion ? ` (${remoteVersion.slice(0, 16)})` : ''}.
-                </p>
+          <div className="bg-white border-2 border-[#F4B400] rounded-2xl w-full max-w-md shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 bg-[#0A2E6E] text-white flex items-center justify-between gap-3 border-b-4 border-[#F4B400]">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="p-2 rounded-xl bg-[#F4B400] text-[#0A2E6E] shrink-0">
+                  <DownloadCloud className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-[10px] font-extrabold uppercase tracking-wider text-amber-300">
+                    Atualização da Plataforma
+                  </p>
+                  <h2
+                    id="pwa-update-modal-title"
+                    className="text-base font-extrabold text-white leading-tight"
+                  >
+                    Nova Versão Publicada Disponível
+                  </h2>
+                </div>
               </div>
-            </div>
-            <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
                 disabled={updating}
-                onClick={() => void applyUpdate()}
-                className="rounded-lg bg-[#F4B400] px-2.5 py-1.5 text-[11px] font-bold text-[#0A2E6E] hover:bg-amber-300 disabled:opacity-60"
+                onClick={() => setDeferredUpdateKey(activeUpdateKey)}
+                aria-label="Lembrar mais tarde"
+                className="p-1.5 rounded-lg text-blue-200 hover:text-white hover:bg-white/10 disabled:opacity-50"
               >
-                {updating ? 'A atualizar...' : 'Atualizar'}
+                <X className="w-4 h-4" />
               </button>
-              <button
-                type="button"
-                onClick={() => setUpdateBannerDismissed(true)}
-                aria-label="Fechar aviso de atualização"
-                title="Fechar aviso"
-                className="p-1 rounded text-blue-200 hover:text-white hover:bg-white/10"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <p id="pwa-update-modal-desc" className="text-sm text-slate-700 leading-relaxed">
+                Uma nova versão do aplicativo da <strong>Família Ne Nkanga</strong> foi publicada no GitHub. Confirme abaixo para aplicar as melhorias e correções mais recentes.
+              </p>
+
+              <div className="rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] p-3 text-xs space-y-1">
+                {localVersion && (
+                  <p className="text-slate-600">
+                    Versão instalada:{' '}
+                    <span className="font-mono font-bold text-[#0A2E6E]">
+                      {localVersion.slice(0, 18)}
+                    </span>
+                  </p>
+                )}
+                {remoteVersion && (
+                  <p className="text-slate-700">
+                    Nova versão publicada:{' '}
+                    <span className="font-mono font-extrabold text-emerald-700">
+                      {remoteVersion.slice(0, 18)}
+                    </span>
+                  </p>
+                )}
+                {formattedRemoteDate && (
+                  <p className="text-slate-500">Publicada em: {formattedRemoteDate}</p>
+                )}
+              </div>
+
+              {!isOnline && (
+                <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 font-medium">
+                  Está sem internet neste momento. Assim que restabelecer a ligação, clique em confirmar para atualizar.
+                </div>
+              )}
+
+              <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={updating}
+                  onClick={() => setDeferredUpdateKey(activeUpdateKey)}
+                  className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-bold hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Mais tarde
+                </button>
+                <button
+                  type="button"
+                  disabled={updating || !isOnline}
+                  onClick={() => void applyUpdate()}
+                  className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#155EEF] text-white text-xs font-extrabold hover:bg-[#0A2E6E] disabled:opacity-50 shadow-sm"
+                >
+                  {updating ? (
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <DownloadCloud className="w-4 h-4" />
+                  )}
+                  <span>
+                    {updating ? 'A atualizar aplicativo...' : 'Confirmar e Atualizar Agora'}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
       )}
+
+      {(showOfflineBar || showUpdateBanner || toast) && (
+        <div
+          ref={containerRef}
+          style={
+            position
+              ? {
+                  left: `${position.x}px`,
+                  top: `${position.y}px`,
+                  right: 'auto',
+                  bottom: 'auto',
+                }
+              : undefined
+          }
+          className={`fixed z-[60] flex flex-col gap-2 w-[calc(100vw-1.5rem)] max-w-sm select-none ${
+            position ? '' : 'bottom-4 right-4'
+          } ${isDragging ? 'cursor-grabbing' : ''}`}
+        >
+          {showUpdateBanner && (
+            <div
+              role="alert"
+              onPointerDown={handleDragPointerDown}
+              className="rounded-xl border-2 border-[#F4B400] bg-[#0A2E6E] px-3 py-2.5 text-xs font-medium text-white shadow-2xl backdrop-blur-md cursor-grab active:cursor-grabbing touch-none"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2 min-w-0">
+                  <GripVertical className="h-4 w-4 shrink-0 text-blue-200/70 mt-0.5" />
+                  <DownloadCloud className="h-4 w-4 shrink-0 text-[#F4B400] mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="font-bold text-white leading-tight">
+                      Nova atualização disponível!
+                    </p>
+                    <p className="text-[11px] text-blue-100 mt-0.5 leading-snug">
+                      Confirme para carregar a versão mais recente da plataforma
+                      {remoteVersion ? ` (${remoteVersion.slice(0, 16)})` : ''}.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    disabled={updating || !isOnline}
+                    onClick={() => void applyUpdate()}
+                    className="rounded-lg bg-[#F4B400] px-2.5 py-1.5 text-[11px] font-bold text-[#0A2E6E] hover:bg-amber-300 disabled:opacity-60"
+                  >
+                    {updating ? 'A atualizar...' : 'Atualizar'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setUpdateBannerDismissed(true)}
+                    aria-label="Fechar aviso de atualização"
+                    title="Fechar aviso"
+                    className="p-1 rounded text-blue-200 hover:text-white hover:bg-white/10"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
       {toast && (
         <div
@@ -341,23 +470,14 @@ export const OfflineIndicator: React.FC = () => {
                 <>
                   <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-blue-300" />
                   <span className="leading-snug">
-                    A sincronizar {pendingCount > 0 ? `${pendingCount} registo(s)` : 'dados'} com a nuvem...
+                    A sincronizar automaticamente{' '}
+                    {pendingCount > 0 ? `${pendingCount} registo(s)` : 'dados'} em segundo plano...
                   </span>
                 </>
               )}
             </div>
 
             <div className="flex items-center gap-1 shrink-0">
-              {isOnline && syncState !== 'syncing' && (
-                <button
-                  type="button"
-                  onClick={() => void syncNow()}
-                  title="Forçar sincronização agora"
-                  className="rounded-md bg-white/15 px-2 py-1 text-[11px] font-bold text-white hover:bg-white/25 transition-colors"
-                >
-                  Sincronizar
-                </button>
-              )}
               {position && (
                 <button
                   type="button"
@@ -382,6 +502,8 @@ export const OfflineIndicator: React.FC = () => {
           </div>
         </div>
       )}
-    </div>
+        </div>
+      )}
+    </>
   );
 };
