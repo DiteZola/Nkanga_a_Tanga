@@ -45,6 +45,8 @@ export interface OfflineReplayOperation {
   merge?: boolean;
   createdAt: number;
   retryCount?: number;
+  failedPermanent?: boolean;
+  lastError?: string;
 }
 
 export interface SyncToastMessage {
@@ -66,8 +68,8 @@ export interface SyncSnapshot {
 
 const STORAGE_KEY = 'nkanga_sync_queue_v1';
 const LEGACY_REPLAY_STORAGE_KEY = 'nkanga_offline_replay_v1';
-const MAX_STORED_ITEMS = 15;
-const MAX_REPLAY_ITEMS = 80;
+const MAX_STORED_ITEMS = 30;
+const MAX_REPLAY_ITEMS = 120;
 const FAMILY_ID_CONST = 'ne-nkanga';
 
 const OWNER_UID_FIELDS_ON_SET = [
@@ -120,9 +122,21 @@ function loadStoredQueue(): SyncQueueItem[] {
   }
 }
 
+function pruneQueueItems(items: SyncQueueItem[]): SyncQueueItem[] {
+  if (items.length <= MAX_STORED_ITEMS) return items;
+  const active = items.filter(
+    (item) => item.status === 'pending' || item.status === 'syncing' || item.status === 'error'
+  );
+  const completed = items.filter((item) => item.status === 'synced');
+  const allowedCompleted = Math.max(0, MAX_STORED_ITEMS - active.length);
+  const keepSet = new Set([...active.slice(0, MAX_STORED_ITEMS), ...completed.slice(0, allowedCompleted)].map((i) => i.id));
+  return items.filter((i) => keepSet.has(i.id));
+}
+
 function persistQueue() {
   if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
   try {
+    queueItems = pruneQueueItems(queueItems);
     const compact = queueItems.slice(0, MAX_STORED_ITEMS).map((item) => ({
       id: item.id,
       label: String(item.label || '').slice(0, 80),
@@ -230,7 +244,7 @@ export async function hydrateReplayQueueFromIDB(): Promise<void> {
     if (
       typeof navigator !== 'undefined' &&
       navigator.onLine &&
-      (replayOps.length > 0 ||
+      (replayOps.some((op) => !op.failedPermanent) ||
         queueItems.some((i) => i.status === 'pending' || i.status === 'syncing'))
     ) {
       scheduleAutoSync(250);
@@ -286,7 +300,7 @@ export function enqueueOfflineReplay(
     createdAt: now,
     updatedAt: now,
   };
-  queueItems = [syncItem, ...queueItems].slice(0, MAX_STORED_ITEMS);
+  queueItems = pruneQueueItems([syncItem, ...queueItems]);
   persistQueue();
   notify();
 
@@ -431,6 +445,10 @@ export async function replayOfflineMutationsNow(): Promise<number> {
     }
 
     for (const op of replayOps) {
+      if (op.failedPermanent) {
+        remaining.push(op);
+        continue;
+      }
       try {
         await executeReplayOp(op, currentUid);
         syncedCount += 1;
@@ -489,12 +507,14 @@ export async function replayOfflineMutationsNow(): Promise<number> {
           lower.includes('failed to fetch');
 
         const retries = op.retryCount ?? 0;
-        if (isTransient || (isPermissionDeniedError(finalErr) && retries < 1)) {
-          remaining.push({ ...op, retryCount: retries + 1 });
+        if (isTransient || (isPermissionDeniedError(finalErr) && retries < 2)) {
+          remaining.push({ ...op, retryCount: retries + 1, failedPermanent: false, lastError: msg.slice(0, 160) });
           updateItemStatus(op.id, 'pending');
         } else {
           errorCount += 1;
           lastErrorMsg = msg;
+          // Keep failed operation in IndexedDB queue marked failedPermanent so user never loses offline work
+          remaining.push({ ...op, retryCount: retries + 1, failedPermanent: true, lastError: msg.slice(0, 160) });
           updateItemStatus(op.id, 'error', msg.slice(0, 160));
         }
       }
@@ -525,7 +545,8 @@ export async function replayOfflineMutationsNow(): Promise<number> {
       'synced'
     );
   }
-  syncStateValue = remaining.length === 0 ? 'synced' : 'idle';
+  const activeRemaining = replayOps.filter((op) => !op.failedPermanent).length;
+  syncStateValue = activeRemaining === 0 ? 'synced' : 'idle';
   notify();
   return syncedCount;
 }
@@ -559,7 +580,7 @@ export function dismissSyncToast(): void {
 
 function hasPendingSyncWork(): boolean {
   return (
-    replayOps.length > 0 ||
+    replayOps.some((op) => !op.failedPermanent) ||
     queueItems.some((i) => i.status === 'pending' || i.status === 'syncing')
   );
 }
@@ -607,7 +628,7 @@ async function runAutoSyncCycle(): Promise<void> {
 }
 
 function markAllPendingAsSyncedIfOnline() {
-  if (replayOps.length > 0) {
+  if (replayOps.some((op) => !op.failedPermanent)) {
     syncStateValue = 'idle';
     notify();
     scheduleAutoSync(1800);
@@ -657,23 +678,27 @@ export async function syncPendingWritesNow(): Promise<boolean> {
   try {
     await hydrateReplayQueueFromIDB();
     await ensureFreshAuthToken(false);
-    if (!auth.currentUser && replayOps.length > 0) {
+    const hasActiveReplay = replayOps.some((op) => !op.failedPermanent);
+    if (!auth.currentUser && hasActiveReplay) {
       syncStateValue = 'idle';
       notify();
       scheduleAutoSync(1200);
       return false;
     }
-    if (auth.currentUser && replayOps.length > 0) {
+    if (auth.currentUser && hasActiveReplay) {
       await replayOfflineMutationsNow();
     }
+    let pendingWritesFinished = false;
     await Promise.race([
-      waitForPendingWrites(db),
+      waitForPendingWrites(db).then(() => {
+        pendingWritesFinished = true;
+      }),
       new Promise<void>((resolve) => setTimeout(resolve, 6000)),
     ]);
-    if (replayOps.length > 0) {
+    if (replayOps.some((op) => !op.failedPermanent) || !pendingWritesFinished) {
       syncStateValue = 'idle';
       notify();
-      scheduleAutoSync(1800);
+      scheduleAutoSync(2500);
       return false;
     }
     markAllPendingAsSyncedIfOnline();
@@ -703,7 +728,7 @@ function ensureGlobalSyncListeners() {
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
     lastSyncedAtValue = recordLastSyncedNow();
     const hadPending = queueItems.some((i) => i.status === 'pending');
-    if (hadPending && replayOps.length === 0) {
+    if (hadPending && !replayOps.some((op) => !op.failedPermanent)) {
       queueItems = queueItems.map((i) =>
         i.status === 'pending' ? { ...i, status: 'synced', updatedAt: Date.now() } : i
       );
@@ -799,18 +824,18 @@ if (typeof window !== 'undefined') {
 
 function updateItemStatus(id: string, status: SyncItemStatus, error?: string) {
   const now = Date.now();
-  queueItems = queueItems
-    .map((item) =>
+  queueItems = pruneQueueItems(
+    queueItems.map((item) =>
       item.id === id
         ? {
             ...item,
             status,
             updatedAt: now,
-            ...(error ? { error } : {}),
+            ...(error ? { error } : status === 'synced' || status === 'pending' ? { error: undefined } : {}),
           }
         : item
     )
-    .slice(0, MAX_STORED_ITEMS);
+  );
   persistQueue();
   notify();
 }
@@ -843,7 +868,7 @@ export async function fastCommit<T>(
     updatedAt: now,
   };
 
-  queueItems = [newItem, ...queueItems].slice(0, MAX_STORED_ITEMS);
+  queueItems = pruneQueueItems([newItem, ...queueItems]);
   persistQueue();
   notify();
 
@@ -856,6 +881,26 @@ export async function fastCommit<T>(
         'queued'
       );
     }
+    // Always attach settlement handlers so offline Firestore writes never emit unhandled rejections
+    void writePromise
+      .then(() => {
+        lastSyncedAtValue = recordLastSyncedNow();
+        updateItemStatus(itemId, 'synced');
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        const lower = msg.toLowerCase();
+        const isTransientOffline =
+          (typeof navigator !== 'undefined' && !navigator.onLine) ||
+          lower.includes('offline') ||
+          lower.includes('unavailable') ||
+          lower.includes('network');
+        if (isTransientOffline) {
+          updateItemStatus(itemId, 'pending');
+        } else {
+          updateItemStatus(itemId, 'error', msg.slice(0, 180));
+        }
+      });
     return;
   }
 
@@ -947,8 +992,35 @@ export async function fastCommit<T>(
 
 export function clearSyncedQueueItems(): void {
   queueItems = queueItems.filter((item) => item.status === 'pending' || item.status === 'syncing');
+  // Clear permanently failed replay entries explicitly when user clears history
+  replayOps = replayOps.filter((op) => !op.failedPermanent);
+  persistReplayOps();
   persistQueue();
   notify();
+}
+
+export async function retryFailedSyncItems(): Promise<boolean> {
+  let resetCount = 0;
+  replayOps = replayOps.map((op) => {
+    if (op.failedPermanent) {
+      resetCount += 1;
+      return { ...op, failedPermanent: false, retryCount: 0, lastError: undefined };
+    }
+    return op;
+  });
+  if (resetCount > 0) {
+    persistReplayOps();
+  }
+  const errorIds = new Set(queueItems.filter((i) => i.status === 'error').map((i) => i.id));
+  if (errorIds.size > 0) {
+    queueItems = queueItems.map((i) =>
+      errorIds.has(i.id) ? { ...i, status: 'pending', error: undefined, updatedAt: Date.now() } : i
+    );
+    persistQueue();
+  }
+  autoSyncAttempt = 0;
+  notify();
+  return syncPendingWritesNow();
 }
 
 export function getSyncSnapshot(): SyncSnapshot {
@@ -958,7 +1030,7 @@ export function getSyncSnapshot(): SyncSnapshot {
     syncState: syncStateValue,
     lastSyncedAt: lastSyncedAtValue,
     toast: activeToast,
-    replayCount: replayOps.length,
+    replayCount: replayOps.filter((op) => !op.failedPermanent).length,
   };
 }
 
@@ -979,8 +1051,14 @@ export function useSyncQueue() {
     return syncPendingWritesNow();
   }, []);
 
-  const pendingCount =
-    snapshot.items.filter((i) => i.status === 'pending' || i.status === 'syncing').length;
+  const retryFailed = useCallback(async () => {
+    return retryFailedSyncItems();
+  }, []);
+
+  const pendingFromItems = snapshot.items.filter(
+    (i) => i.status === 'pending' || i.status === 'syncing'
+  ).length;
+  const pendingCount = Math.max(pendingFromItems, snapshot.replayCount);
   const errorCount = snapshot.items.filter((i) => i.status === 'error').length;
 
   return {
@@ -988,6 +1066,7 @@ export function useSyncQueue() {
     pendingCount,
     errorCount,
     syncNow,
+    retryFailed,
     clearCompleted: clearSyncedQueueItems,
     dismissToast: dismissSyncToast,
   };

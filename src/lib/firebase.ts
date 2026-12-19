@@ -1,12 +1,14 @@
-import { initializeApp } from 'firebase/app';
+import { getApp, getApps, initializeApp, type FirebaseApp } from 'firebase/app';
 import {
   browserLocalPersistence,
   getAuth,
   GoogleAuthProvider,
   indexedDBLocalPersistence,
   setPersistence,
+  type Auth,
 } from 'firebase/auth';
 import {
+  CACHE_SIZE_UNLIMITED,
   doc,
   Firestore,
   getDocFromServer,
@@ -122,12 +124,25 @@ function reclaimLocalStorageForFirestore(currentProjectId: string) {
 
 reclaimLocalStorageForFirestore(FIREBASE_WEB_CONFIG.projectId);
 
-const app = initializeApp(FIREBASE_WEB_CONFIG);
+const globalScope = globalThis as typeof globalThis & {
+  __nkangaFirebaseApp__?: FirebaseApp;
+  __nkangaFirestoreDb__?: Firestore;
+  __nkangaFirebaseAuth__?: Auth;
+};
+
+const app =
+  globalScope.__nkangaFirebaseApp__ ||
+  (getApps().length > 0 ? getApp() : initializeApp(FIREBASE_WEB_CONFIG));
+globalScope.__nkangaFirebaseApp__ = app;
 
 function createFirestoreClient(): Firestore {
+  if (globalScope.__nkangaFirestoreDb__) {
+    return globalScope.__nkangaFirestoreDb__;
+  }
   try {
     return initializeFirestore(app, {
       localCache: persistentLocalCache({
+        cacheSizeBytes: CACHE_SIZE_UNLIMITED,
         tabManager: persistentMultipleTabManager(),
       }),
     });
@@ -135,6 +150,7 @@ function createFirestoreClient(): Firestore {
     try {
       return initializeFirestore(app, {
         localCache: persistentLocalCache({
+          cacheSizeBytes: CACHE_SIZE_UNLIMITED,
           tabManager: persistentSingleTabManager({ forceOwnership: false }),
         }),
       });
@@ -145,7 +161,10 @@ function createFirestoreClient(): Firestore {
 }
 
 export const db = createFirestoreClient();
-export const auth = getAuth(app);
+globalScope.__nkangaFirestoreDb__ = db;
+
+export const auth = globalScope.__nkangaFirebaseAuth__ || getAuth(app);
+globalScope.__nkangaFirebaseAuth__ = auth;
 export const authPersistenceReady: Promise<void> =
   typeof window === 'undefined'
     ? Promise.resolve()

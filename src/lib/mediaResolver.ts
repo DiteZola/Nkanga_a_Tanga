@@ -132,9 +132,12 @@ export async function prewarmFamilyMedia(
 ): Promise<void> {
   const unique = Array.from(
     new Set(urls.filter((u): u is string => Boolean(u && isFsMediaUrl(u))))
-  );
+  ).slice(0, 80);
   if (unique.length === 0) return;
-  await Promise.allSettled(unique.slice(0, 24).map((u) => resolveFamilyMediaUrl(u)));
+  const batchSize = 8;
+  for (let i = 0; i < unique.length; i += batchSize) {
+    await Promise.allSettled(unique.slice(i, i + batchSize).map((u) => resolveFamilyMediaUrl(u)));
+  }
 }
 
 export async function markFsMediaPublic(

@@ -165,15 +165,33 @@ export function initPWAUpdater(): void {
         if (!registration) return;
         swRegistration = registration;
         runVersionCheck();
+        // Drop legacy runtime caches that could hold mixed Vite dev dep hashes
+        if ('caches' in window) {
+          void caches
+            .keys()
+            .then((names) =>
+              Promise.allSettled(
+                names
+                  .filter(
+                    (name) =>
+                      name === 'nkanga-app-runtime-v1' || name === 'nkanga-pages-shell-v1'
+                  )
+                  .map((name) => caches.delete(name))
+              )
+            )
+            .catch(() => undefined);
+        }
         // Ensure root document and core manifest icons are warmed into SW runtime cache for offline cold-start
         if (navigator.onLine) {
           const root = getAppRootUrl();
           void Promise.allSettled([
             fetch(root, { credentials: 'same-origin' }),
+            fetch(window.location.href, { credentials: 'same-origin' }),
             fetch(new URL('index.html', root).toString(), { credentials: 'same-origin' }),
             fetch(new URL('manifest.webmanifest', root).toString(), { credentials: 'same-origin' }),
             fetch(new URL('icon.svg', root).toString(), { credentials: 'same-origin' }),
             fetch(new URL('pwa-192x192.png', root).toString(), { credentials: 'same-origin' }),
+            fetch(new URL('pwa-512x512.png', root).toString(), { credentials: 'same-origin' }),
           ]);
         }
       },

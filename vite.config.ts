@@ -95,8 +95,8 @@ export default defineConfig(() => {
                 !url.pathname.endsWith('/version.json'),
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'nkanga-pages-shell-v1',
-                networkTimeoutSeconds: 2,
+                cacheName: 'nkanga-pages-shell-v2',
+                networkTimeoutSeconds: 1,
                 expiration: {
                   maxEntries: 20,
                   maxAgeSeconds: 60 * 60 * 24 * 30,
@@ -111,10 +111,16 @@ export default defineConfig(() => {
                 url.origin === self.location.origin &&
                 !url.pathname.startsWith('/api/') &&
                 !url.pathname.endsWith('/version.json') &&
+                !url.pathname.includes('/node_modules/') &&
+                !url.pathname.includes('/.vite/') &&
+                !url.pathname.startsWith('/@') &&
+                !url.pathname.startsWith('/src/') &&
+                !url.searchParams.has('v') &&
+                !url.searchParams.has('t') &&
                 request.destination !== 'document',
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'nkanga-app-runtime-v1',
+                cacheName: 'nkanga-app-runtime-v2',
                 networkTimeoutSeconds: 2,
                 expiration: {
                   maxEntries: 400,
@@ -228,9 +234,22 @@ export default defineConfig(() => {
       },
     ],
     resolve: {
+      dedupe: [
+        'firebase',
+        '@firebase/app',
+        '@firebase/auth',
+        '@firebase/firestore',
+        '@firebase/util',
+        '@firebase/component',
+        'react',
+        'react-dom',
+      ],
       alias: {
         '@': path.resolve(ROOT_DIR, '.'),
       },
+    },
+    optimizeDeps: {
+      include: ['firebase/app', 'firebase/auth', 'firebase/firestore'],
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

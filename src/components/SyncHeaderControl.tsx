@@ -35,6 +35,7 @@ export const SyncHeaderControl: React.FC = () => {
     syncState,
     lastSyncedAt,
     syncNow,
+    retryFailed,
     clearCompleted,
   } = useSyncQueue();
   const {
@@ -109,6 +110,15 @@ export const SyncHeaderControl: React.FC = () => {
     setSyncingManual(true);
     try {
       await syncNow();
+    } finally {
+      setSyncingManual(false);
+    }
+  };
+
+  const handleRetryFailed = async () => {
+    setSyncingManual(true);
+    try {
+      await retryFailed();
     } finally {
       setSyncingManual(false);
     }
@@ -263,6 +273,17 @@ export const SyncHeaderControl: React.FC = () => {
                   <DownloadCloud className="w-3 h-3" />
                   <span>{checkingVersion ? 'A ver...' : 'Versão'}</span>
                 </button>
+                {errorCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={!isOnline || isWorking}
+                    onClick={() => void handleRetryFailed()}
+                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-red-600 text-white text-[11px] font-bold hover:bg-red-700 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isWorking ? 'animate-spin' : ''}`} />
+                    <span>Tentar novamente</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={!isOnline || isWorking}

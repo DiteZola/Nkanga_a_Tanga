@@ -368,6 +368,9 @@ function FamilyPlatformApp() {
           const tb = (b.publishedAt as { seconds?: number })?.seconds || 0;
           return tb - ta;
         });
+        if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<PublicHighlight[]>('publicHighlights')?.length ?? 0) > 0) {
+          return;
+        }
         setPublicHighlights(list);
         writeOfflineSnapshot('publicHighlights', list);
       },
@@ -390,6 +393,9 @@ function FamilyPlatformApp() {
           ...(d.data() as Omit<PublicEvent, 'id'>),
         }));
         list.sort((a, b) => b.date.localeCompare(a.date));
+        if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<PublicEvent[]>('publicEvents')?.length ?? 0) > 0) {
+          return;
+        }
         setPublicEvents(list);
         writeOfflineSnapshot('publicEvents', list);
       },
@@ -420,6 +426,17 @@ function FamilyPlatformApp() {
     const urls = publicHighlights.flatMap((h) => [h.imageUrl, ...(h.imageUrls || [])]);
     void prewarmFamilyMedia(urls);
   }, [publicHighlights]);
+
+  useEffect(() => {
+    if (members.length === 0 && posts.length === 0 && stories.length === 0) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    const urls = [
+      ...members.slice(0, 40).map((m) => m.photoUrl),
+      ...posts.slice(0, 20).flatMap((p) => [p.imageUrl, ...(p.imageUrls || [])]),
+      ...stories.slice(0, 20).flatMap((s) => (s.photos || []).map((ph) => ph.url)),
+    ];
+    void prewarmFamilyMedia(urls);
+  }, [members, posts, stories]);
 
   useEffect(() => {
     const onOnline = () => setIsDeviceOnline(true);
@@ -1002,11 +1019,16 @@ function FamilyPlatformApp() {
         }
         case '__all__': {
           const mems = readOfflineSnapshot<FamilyMember[]>('members');
-          if (mems) setMembers(deduplicateFamilyMembers(mems));
+          if (mems) {
+            setMembers(deduplicateFamilyMembers(mems));
+            if (mems.length > 0) setMembersLoaded(true);
+          }
           const dir = readOfflineSnapshot<MemberDirectoryEntry[]>('memberDirectory');
           if (dir) setDirectory(dir);
           const pos = readOfflineSnapshot<SocialPost[]>('posts');
           if (pos) setPosts(pos);
+          const pPos = readOfflineSnapshot<PendingPost[]>('pendingPosts');
+          if (pPos) setPendingPosts(pPos);
           const cons = readOfflineSnapshot<Contribution[]>('contributions');
           if (cons) setContributions(cons);
           const exps = readOfflineSnapshot<Expense[]>('expenses');
@@ -1132,6 +1154,7 @@ function FamilyPlatformApp() {
 
     const dirRef = doc(db, 'memberDirectory', activeUid);
     const setPresence = (online: boolean) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       void setDoc(
         dirRef,
         {
@@ -1235,6 +1258,9 @@ function FamilyPlatformApp() {
         if (!snap.metadata.fromCache || list.length > 0) {
           directoryHydratedRef.current = true;
         }
+        if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<MemberDirectoryEntry[]>('memberDirectory')?.length ?? 0) > 0) {
+          return;
+        }
         setDirectory(list);
         writeOfflineSnapshot('memberDirectory', list);
       },
@@ -1311,6 +1337,9 @@ function FamilyPlatformApp() {
           id: d.id,
           ...(d.data() as Omit<SocialPost, 'id'>),
         }));
+        if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<SocialPost[]>('posts')?.length ?? 0) > 0) {
+          return;
+        }
         setPosts(list);
         writeOfflineSnapshot('posts', list);
       },
@@ -1329,6 +1358,9 @@ function FamilyPlatformApp() {
           id: d.id,
           ...(d.data() as Omit<FamilyEvent, 'id'>),
         }));
+        if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<FamilyEvent[]>('events')?.length ?? 0) > 0) {
+          return;
+        }
         setEvents(list);
         writeOfflineSnapshot('events', list);
       },
@@ -1347,6 +1379,9 @@ function FamilyPlatformApp() {
           id: d.id,
           ...(d.data() as Omit<FamilyCommunication, 'id'>),
         }));
+        if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<FamilyCommunication[]>('communications')?.length ?? 0) > 0) {
+          return;
+        }
         setCommunications(list);
         writeOfflineSnapshot('communications', list);
       },
@@ -1374,6 +1409,9 @@ function FamilyPlatformApp() {
           id: d.id,
           ...(d.data() as Omit<PendingPost, 'id'>),
         }));
+        if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<PendingPost[]>('pendingPosts')?.length ?? 0) > 0) {
+          return;
+        }
         setPendingPosts(list);
         writeOfflineSnapshot('pendingPosts', list);
       },
@@ -1407,6 +1445,9 @@ function FamilyPlatformApp() {
             id: d.id,
             ...(d.data() as Omit<MemberUploadedDocument, 'id'>),
           }));
+          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<MemberUploadedDocument[]>('memberDocuments')?.length ?? 0) > 0) {
+            return;
+          }
           setMemberDocuments(list);
           writeOfflineSnapshot('memberDocuments', list);
         },
@@ -1419,6 +1460,10 @@ function FamilyPlatformApp() {
             id: d.id,
             ...(d.data() as Omit<FamilyMember, 'id'>),
           }));
+          if (snap.metadata.fromCache && rawList.length === 0 && (readOfflineSnapshot<FamilyMember[]>('members')?.length ?? 0) > 0) {
+            setMembersLoaded(true);
+            return;
+          }
           const list = deduplicateFamilyMembers(rawList);
           setMembers(list);
           setMembersLoaded(true);
@@ -1441,6 +1486,9 @@ function FamilyPlatformApp() {
             id: d.id,
             ...(d.data() as Omit<Contribution, 'id'>),
           }));
+          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<Contribution[]>('contributions')?.length ?? 0) > 0) {
+            return;
+          }
           setContributions(list);
           writeOfflineSnapshot('contributions', list);
         },
@@ -1454,6 +1502,9 @@ function FamilyPlatformApp() {
             id: d.id,
             ...(d.data() as Omit<Expense, 'id'>),
           }));
+          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<Expense[]>('expenses')?.length ?? 0) > 0) {
+            return;
+          }
           setExpenses(list);
           writeOfflineSnapshot('expenses', list);
         },
@@ -1467,6 +1518,9 @@ function FamilyPlatformApp() {
             id: d.id,
             ...(d.data() as Omit<FamilyLoan, 'id'>),
           }));
+          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<FamilyLoan[]>('loans')?.length ?? 0) > 0) {
+            return;
+          }
           setLoans(list);
           writeOfflineSnapshot('loans', list);
         },
@@ -1480,6 +1534,9 @@ function FamilyPlatformApp() {
             id: d.id,
             ...(d.data() as Omit<FamilyEnterprise, 'id'>),
           }));
+          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<FamilyEnterprise[]>('enterprises')?.length ?? 0) > 0) {
+            return;
+          }
           setEnterprises(list);
           writeOfflineSnapshot('enterprises', list);
         },
@@ -1493,6 +1550,9 @@ function FamilyPlatformApp() {
             id: d.id,
             ...(d.data() as Omit<FamilyDocument, 'id'>),
           }));
+          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<FamilyDocument[]>('documents')?.length ?? 0) > 0) {
+            return;
+          }
           setDocuments(list);
           writeOfflineSnapshot('documents', list);
         },
@@ -1506,6 +1566,9 @@ function FamilyPlatformApp() {
             id: d.id,
             ...(d.data() as Omit<FamilyStory, 'id'>),
           }));
+          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<FamilyStory[]>('stories')?.length ?? 0) > 0) {
+            return;
+          }
           setStories(list);
           writeOfflineSnapshot('stories', list);
         },
@@ -1533,6 +1596,9 @@ function FamilyPlatformApp() {
             id: d.id,
             ...(d.data() as Omit<FileDownloadRequest, 'id'>),
           }));
+          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<FileDownloadRequest[]>('fileDownloadRequests')?.length ?? 0) > 0) {
+            return;
+          }
           setFileRequests(list);
           writeOfflineSnapshot('fileDownloadRequests', list);
         },
@@ -1546,6 +1612,9 @@ function FamilyPlatformApp() {
             id: d.id,
             ...(d.data() as Omit<DeathReport, 'id'>),
           }));
+          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<DeathReport[]>('deathReports')?.length ?? 0) > 0) {
+            return;
+          }
           setDeathReports(list);
           writeOfflineSnapshot('deathReports', list);
         },
@@ -1559,6 +1628,9 @@ function FamilyPlatformApp() {
             id: d.id,
             ...(d.data() as Omit<KinshipAssertion, 'id'>),
           }));
+          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<KinshipAssertion[]>('kinshipAssertions')?.length ?? 0) > 0) {
+            return;
+          }
           setKinshipAssertions(list);
           writeOfflineSnapshot('kinshipAssertions', list);
         },
@@ -1574,6 +1646,9 @@ function FamilyPlatformApp() {
             id: d.id,
             ...(d.data() as Omit<TraditionalDisease, 'id'>),
           }));
+          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<TraditionalDisease[]>('traditionalDiseases')?.length ?? 0) > 0) {
+            return;
+          }
           setTraditionalDiseases(list);
           writeOfflineSnapshot('traditionalDiseases', list);
         },
@@ -1587,6 +1662,9 @@ function FamilyPlatformApp() {
             id: d.id,
             ...(d.data() as Omit<TraditionalRemedy, 'id'>),
           }));
+          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<TraditionalRemedy[]>('traditionalRemedies')?.length ?? 0) > 0) {
+            return;
+          }
           setTraditionalRemedies(list);
           writeOfflineSnapshot('traditionalRemedies', list);
         },
