@@ -98,7 +98,7 @@ export const AnimatedCommentTicker: React.FC<AnimatedCommentTickerProps> = ({
                     className="w-full h-full object-cover"
                   />
                 ) : (
-                  item.authorName.slice(0, 2).toUpperCase()
+                  (item.authorName || 'MF').slice(0, 2).toUpperCase()
                 )}
               </div>
               <div className="min-w-0 flex-1 text-xs">

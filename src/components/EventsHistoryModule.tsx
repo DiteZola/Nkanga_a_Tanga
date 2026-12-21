@@ -505,12 +505,9 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
           });
         setAttendances(list);
       },
-      (err) =>
-        handleFirestoreError(
-          err,
-          OperationType.LIST,
-          `events/${attendanceEvent.id}/attendances`
-        )
+      (err) => {
+        console.warn(`events/${attendanceEvent.id}/attendances snapshot warning:`, err.message);
+      }
     );
     return unsub;
   }, [attendanceEvent]);

@@ -7,7 +7,6 @@ import {
   increment,
   limit,
   onSnapshot,
-  orderBy,
   query,
   serverTimestamp,
   where,
@@ -208,7 +207,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
     >();
 
     for (const m of members) {
-      const norm = m.normalizedName || m.fullName.toLowerCase();
+      const norm = m.normalizedName || (m.fullName || '').toLowerCase();
       map.set(norm, {
         key: `mem_${m.id}`,
         fullName: m.fullName,
@@ -222,7 +221,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
     }
 
     for (const d of directory) {
-      const norm = d.displayName.trim().toLowerCase();
+      const norm = (d.displayName || '').trim().toLowerCase();
       if (!norm) continue;
       const existing = map.get(norm);
       if (existing) {
@@ -246,7 +245,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
       const aHasPhoto = a.photoUrl ? 0 : 1;
       const bHasPhoto = b.photoUrl ? 0 : 1;
       if (aHasPhoto !== bHasPhoto) return aHasPhoto - bHasPhoto;
-      return a.fullName.localeCompare(b.fullName);
+      return (a.fullName || '').localeCompare(b.fullName || '');
     });
   }, [members, directory, settings.familyName, settings.village]);
 
@@ -357,20 +356,22 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
     const q = query(
       collection(db, 'posts', expandedPostId, 'comments'),
       where('familyId', '==', FAMILY_ID),
-      orderBy('createdAt', 'asc')
+      limit(100)
     );
     const unsub = onSnapshot(
       q,
       (snap) => {
-        const list = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<PostComment, 'id'>),
-        }));
+        const list = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<PostComment, 'id'>),
+          }))
+          .sort((a, b) => getSeconds(a.createdAt) - getSeconds(b.createdAt));
         setExpandedComments(list);
         setPreviewCommentsByPost((prev) => ({ ...prev, [expandedPostId]: list }));
       },
-      () => {
-        setExpandedComments([]);
+      (err) => {
+        console.warn('home post comments snapshot warning:', err.message);
       }
     );
     return () => unsub();

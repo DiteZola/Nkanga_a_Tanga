@@ -384,7 +384,7 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
           mergeAuditLogs(list);
         }
       } catch (error) {
-        handleFirestoreError(error, OperationType.LIST, 'users');
+        console.warn('governance users load warning:', error instanceof Error ? error.message : String(error));
       } finally {
         if (!cancelled) setLoadingUsers(false);
       }

@@ -43,7 +43,7 @@ import {
 import { normalizeText, sanitizeField } from '../lib/antiDuplication';
 import { recordAuditLog } from '../lib/auditLogger';
 import { parseChronologicalSlices } from '../lib/chronology';
-import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { auth, db } from '../lib/firebase';
 import { getLineageBadgeClasses, getLineageShortLabel } from '../lib/lineage';
 import { markFsMediaPublic } from '../lib/mediaResolver';
 import {
@@ -164,6 +164,31 @@ function formatRelativeOrDate(ts: unknown): string {
     month: 'short',
     year: 'numeric',
   });
+}
+
+function formatSocialError(err: unknown, fallback: string): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const lower = msg.toLowerCase();
+
+  if (code === 'permission-denied' || lower.includes('permission')) {
+    return 'Sem permissão para concluir esta ação. Verifique se a sua sessão e conta estão ativas.';
+  }
+  if (code === 'failed-precondition' || lower.includes('index')) {
+    return 'Configuração de índice pendente no servidor. Tente novamente em instantes.';
+  }
+  if (
+    code === 'unavailable' ||
+    lower.includes('offline') ||
+    lower.includes('network') ||
+    lower.includes('failed to fetch')
+  ) {
+    return 'Sem ligação à internet no momento. Os seus dados em cache permanecem disponíveis.';
+  }
+  return fallback;
 }
 
 export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
@@ -318,14 +343,14 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
           displayName: d.displayName,
           normalizedName: norm,
           uid: d.uid,
-          subtitle: `${ROLE_DISPLAY[d.role]} · ${d.provinceOrCity || d.village}`,
+          subtitle: `${ROLE_DISPLAY[d.role] || 'Membro'} · ${d.provinceOrCity || d.village || ''}`,
           ...(d.photoUrl ? { photoUrl: d.photoUrl } : {}),
         });
       }
     }
 
     return Array.from(byNorm.values()).sort((a, b) =>
-      a.displayName.localeCompare(b.displayName)
+      (a.displayName || '').localeCompare(b.displayName || '')
     );
   }, [members, directory]);
 
@@ -359,18 +384,19 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   };
 
   const renderTextWithMentions = (text: string) => {
+    const safeText = text || '';
     const names = mentionCatalog
       .map((c) => c.displayName)
-      .filter((n) => n.length >= 2)
+      .filter((n) => n && n.length >= 2)
       .sort((a, b) => b.length - a.length);
 
-    if (names.length === 0 || !text.includes('@')) {
-      return text;
+    if (names.length === 0 || !safeText.includes('@')) {
+      return safeText;
     }
 
     const escaped = names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
     const regex = new RegExp(`(@(?:${escaped.join('|')}))`, 'gi');
-    const parts = text.split(regex);
+    const parts = safeText.split(regex);
 
     return parts.map((part, idx) => {
       if (part.startsWith('@') && part.length > 1) {
@@ -461,15 +487,28 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
           id: d.id,
           ...(d.data() as Omit<SocialPost, 'id'>),
         }));
+        if (
+          snap.metadata.fromCache &&
+          list.length === 0 &&
+          (readOfflineSnapshot<SocialPost[]>('posts')?.length ?? 0) > 0
+        ) {
+          return;
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
         list.sort((a, b) => {
-          const ta = (a.createdAt as { seconds?: number })?.seconds || 0;
-          const tb = (b.createdAt as { seconds?: number })?.seconds || 0;
+          const ta = (a.createdAt as { seconds?: number } | null | undefined)?.seconds ?? nowSec;
+          const tb = (b.createdAt as { seconds?: number } | null | undefined)?.seconds ?? nowSec;
           return tb - ta;
         });
         writeOfflineSnapshot('posts', list);
         setPosts(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'posts')
+      (err) => {
+        console.warn('posts snapshot warning:', err.message);
+        if (typeof navigator !== 'undefined' && navigator.onLine) {
+          setPostError((prev) => prev || formatSocialError(err, 'Não foi possível atualizar o mural neste momento.'));
+        }
+      }
     );
     return () => {
       window.removeEventListener('nkanga-offline-cache-updated', onCacheUpdated);
@@ -477,24 +516,36 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
     };
   }, []);
 
-  // Load user's reactions for visible posts
+  // Load user's reactions for visible posts (avoid re-reading unchanged posts)
+  const loadedReactionKeysRef = useRef<Set<string>>(new Set());
   useEffect(() => {
+    if (posts.length === 0) return;
+    if ((typeof navigator !== 'undefined' && !navigator.onLine) || !auth.currentUser) return;
+    const toLoad = posts
+      .slice(0, 25)
+      .filter((p) => !loadedReactionKeysRef.current.has(`${currentUser.uid}:${p.id}`));
+    if (toLoad.length === 0) return;
+
     let cancelled = false;
     async function loadMyReactions() {
       const next: Record<string, PostReaction | null> = {};
       await Promise.all(
-        posts.slice(0, 25).map(async (p) => {
+        toLoad.map(async (p) => {
+          const key = `${currentUser.uid}:${p.id}`;
+          loadedReactionKeysRef.current.add(key);
           try {
             const snap = await getDoc(doc(db, 'posts', p.id, 'reactions', currentUser.uid));
             next[p.id] = snap.exists() ? (snap.data() as PostReaction) : null;
           } catch {
-            next[p.id] = null;
+            loadedReactionKeysRef.current.delete(key);
           }
         })
       );
-      if (!cancelled) setMyReactions(next);
+      if (!cancelled && Object.keys(next).length > 0) {
+        setMyReactions((prev) => ({ ...prev, ...next }));
+      }
     }
-    if (posts.length > 0) void loadMyReactions();
+    void loadMyReactions();
     return () => {
       cancelled = true;
     };
@@ -575,8 +626,9 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
           [expandedPostId]: list,
         }));
       },
-      (err) =>
-        handleFirestoreError(err, OperationType.LIST, `posts/${expandedPostId}/comments`)
+      (err) => {
+        console.warn(`posts/${expandedPostId}/comments snapshot warning:`, err.message);
+      }
     );
 
     const qReactions = query(
@@ -626,7 +678,12 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
           }))
         );
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'conversations')
+      (err) => {
+        console.warn('conversations snapshot warning:', err.message);
+        if (typeof navigator !== 'undefined' && navigator.onLine) {
+          setChatError((prev) => prev || formatSocialError(err, 'Não foi possível carregar as conversas no momento.'));
+        }
+      }
     );
     return unsub;
   }, [currentUser.uid, isCoreFamilyMember]);
@@ -684,12 +741,12 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
             });
           setMessages(list);
         },
-        (err) =>
-          handleFirestoreError(
-            err,
-            OperationType.LIST,
-            `conversations/${activeConvId}/messages`
-          )
+        (err) => {
+          console.warn(`conversations/${activeConvId}/messages snapshot warning:`, err.message);
+          if (typeof navigator !== 'undefined' && navigator.onLine) {
+            setChatError((prev) => prev || formatSocialError(err, 'Não foi possível carregar as mensagens desta conversa.'));
+          }
+        }
       );
     }
 
@@ -808,7 +865,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       const basePayload: Record<string, unknown> = {
         familyId: FAMILY_ID,
         authorUid: effectiveActorUid,
-        authorName: currentUser.displayName,
+        authorName: safeCurrentAuthorName,
         authorRole: currentUser.role,
         ...(postLocation.trim()
           ? { authorLocation: sanitizeField(postLocation, 100) }
@@ -1039,7 +1096,8 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         prev.map((p) => (p.id === post.id ? { ...p, reactionsCount: nextCount } : p))
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `posts/${post.id}/reactions`);
+      console.error('Reaction error:', error);
+      setPostError(formatSocialError(error, 'Não foi possível registar a reação.'));
     }
   };
 
@@ -1116,7 +1174,8 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       setCommentInputs((prev) => ({ ...prev, [post.id]: '' }));
       setActiveCommentPostId(null);
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, `posts/${post.id}/comments`);
+      console.error('Comment error:', error);
+      setPostError(formatSocialError(error, 'Não foi possível publicar o comentário.'));
     }
   };
 
@@ -1138,16 +1197,75 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
 
     try {
       const nextApproved = !post.approvedForHome;
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'posts', post.id), {
-        approvedForHome: nextApproved,
-        approvedBy: currentUser.uid,
-        updatedAt: serverTimestamp(),
-      });
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      const safeReactionsCount = post.reactionsCount || 0;
+      const safeCommentsCount = post.commentsCount || 0;
 
-      if (nextApproved) {
-        let topCommentText: string | undefined;
-        if (navigator.onLine) {
+      const rawTitle = sanitizeField(post.title || '', 160);
+      const safeHighlightTitle =
+        rawTitle.length >= 2 ? rawTitle : sanitizeField(`Momento por ${post.authorName || 'Familiar'}`, 160);
+      const rawCaption = sanitizeField(post.content || '', 580);
+      const safeHighlightCaption =
+        rawCaption.length >= 2 ? rawCaption : 'Registo fotográfico da Família Ne Nkanga.';
+      const rawPostAuthor = sanitizeField(post.authorName || '', 120);
+      const safePostAuthor = rawPostAuthor.length >= 2 ? rawPostAuthor : 'Membro Familiar';
+
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: nextApproved ? 'Aprovar para página inicial' : 'Remover da página inicial',
+          collectionName: 'posts',
+          docId: post.id,
+          opType: 'update',
+          payload: { approvedForHome: nextApproved, approvedBy: currentUser.uid },
+          timestampFields: ['updatedAt'],
+        });
+        if (nextApproved) {
+          enqueueOfflineReplay(
+            {
+              label: 'Publicar destaque na página inicial',
+              collectionName: 'publicHighlights',
+              docId: post.id,
+              opType: 'set',
+              payload: {
+                familyId: FAMILY_ID,
+                sourcePostId: post.id,
+                title: safeHighlightTitle,
+                caption: safeHighlightCaption,
+                imageUrl: postImages[0],
+                imageUrls: postImages,
+                authorName: safePostAuthor,
+                reactionsCount: safeReactionsCount,
+                commentsCount: safeCommentsCount,
+                approvedForPublic: true,
+                approvedByUid: currentUser.uid,
+                approvedByName: safeCurrentAuthorName,
+              },
+              timestampFields: ['publishedAt'],
+            },
+            { silentToast: true }
+          );
+        } else {
+          enqueueOfflineReplay(
+            {
+              label: 'Remover destaque da página inicial',
+              collectionName: 'publicHighlights',
+              docId: post.id,
+              opType: 'delete',
+            },
+            { silentToast: true }
+          );
+        }
+      } else {
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'posts', post.id), {
+          approvedForHome: nextApproved,
+          approvedBy: currentUser.uid,
+          updatedAt: serverTimestamp(),
+        });
+
+        if (nextApproved) {
+          let topCommentText: string | undefined;
           try {
             const cmtSnap = await getDocs(
               query(
@@ -1158,48 +1276,45 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
             );
             if (!cmtSnap.empty) {
               const c = cmtSnap.docs[0].data() as PostComment;
-              topCommentText = `${c.authorName}: ${c.text.slice(0, 140)}`;
+              topCommentText = `${c.authorName || 'Membro'}: ${(c.text || '').slice(0, 140)}`;
             }
           } catch {
             topCommentText = undefined;
           }
+
+          batch.set(doc(db, 'publicHighlights', post.id), {
+            familyId: FAMILY_ID,
+            sourcePostId: post.id,
+            title: safeHighlightTitle,
+            caption: safeHighlightCaption,
+            imageUrl: postImages[0],
+            imageUrls: postImages,
+            authorName: safePostAuthor,
+            reactionsCount: safeReactionsCount,
+            commentsCount: safeCommentsCount,
+            ...(topCommentText ? { featuredComment: topCommentText } : {}),
+            approvedForPublic: true,
+            approvedByUid: currentUser.uid,
+            approvedByName: safeCurrentAuthorName,
+            publishedAt: serverTimestamp(),
+          });
+        } else {
+          batch.delete(doc(db, 'publicHighlights', post.id));
         }
 
-        const rawTitle = sanitizeField(post.title || '', 160);
-        const safeHighlightTitle =
-          rawTitle.length >= 2 ? rawTitle : sanitizeField(`Momento por ${post.authorName || 'Familiar'}`, 160);
-        const rawCaption = sanitizeField(post.content || '', 580);
-        const safeHighlightCaption =
-          rawCaption.length >= 2 ? rawCaption : 'Registo fotográfico da Família Ne Nkanga.';
-        const rawPostAuthor = sanitizeField(post.authorName || '', 120);
-        const safePostAuthor = rawPostAuthor.length >= 2 ? rawPostAuthor : 'Membro Familiar';
-
-        batch.set(doc(db, 'publicHighlights', post.id), {
-          familyId: FAMILY_ID,
-          sourcePostId: post.id,
-          title: safeHighlightTitle,
-          caption: safeHighlightCaption,
-          imageUrl: postImages[0],
-          imageUrls: postImages,
-          authorName: safePostAuthor,
-          reactionsCount: post.reactionsCount,
-          commentsCount: post.commentsCount,
-          ...(topCommentText ? { featuredComment: topCommentText } : {}),
-          approvedForPublic: true,
-          approvedByUid: currentUser.uid,
-          approvedByName: safeCurrentAuthorName,
-          publishedAt: serverTimestamp(),
-        });
-      } else {
-        batch.delete(doc(db, 'publicHighlights', post.id));
+        await fastCommit(
+          nextApproved ? 'Aprovação para página inicial' : 'Remoção da página inicial',
+          `publicHighlights/${post.id}`,
+          batch.commit()
+        );
       }
 
-      await fastCommit(
-        nextApproved ? 'Aprovação para página inicial' : 'Remoção da página inicial',
-        `publicHighlights/${post.id}`,
-        batch.commit()
+      applyOptimisticCollectionCache<SocialPost>('posts', (prev) =>
+        prev.map((p) => (p.id === post.id ? { ...p, approvedForHome: nextApproved } : p))
       );
-      void markFsMediaPublic(postImages, nextApproved);
+      if (isOnline) {
+        void markFsMediaPublic(postImages, nextApproved);
+      }
       void recordAuditLog(
         { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
         nextApproved ? 'APROVAR_DESTAQUE_INICIO' : 'REMOVER_DESTAQUE_INICIO',
@@ -1207,7 +1322,8 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         post.id
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `publicHighlights/${post.id}`);
+      console.error('Home approval error:', error);
+      setPostError(formatSocialError(error, 'Não foi possível atualizar a aprovação da página inicial.'));
     }
   };
 
@@ -1219,14 +1335,30 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
     }
     try {
       const nextOfficial = !post.approvedForOfficialDoc;
-      await fastCommit(
-        'Documento oficial da família',
-        `posts/${post.id}`,
-        updateDoc(doc(db, 'posts', post.id), {
-          approvedForOfficialDoc: nextOfficial,
-          approvedBy: currentUser.uid,
-          updatedAt: serverTimestamp(),
-        })
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay({
+          label: 'Documento oficial da família',
+          collectionName: 'posts',
+          docId: post.id,
+          opType: 'update',
+          payload: { approvedForOfficialDoc: nextOfficial, approvedBy: currentUser.uid },
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          'Documento oficial da família',
+          `posts/${post.id}`,
+          updateDoc(doc(db, 'posts', post.id), {
+            approvedForOfficialDoc: nextOfficial,
+            approvedBy: currentUser.uid,
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+      applyOptimisticCollectionCache<SocialPost>('posts', (prev) =>
+        prev.map((p) => (p.id === post.id ? { ...p, approvedForOfficialDoc: nextOfficial } : p))
       );
       void recordAuditLog(
         { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
@@ -1235,7 +1367,8 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         post.id
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `posts/${post.id}`);
+      console.error('Official approval error:', error);
+      setPostError(formatSocialError(error, 'Não foi possível atualizar o estado no Documento Oficial.'));
     }
   };
 
@@ -1340,7 +1473,8 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         post.id
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `posts/${post.id}`);
+      console.error('Post edit error:', error);
+      setPostError(formatSocialError(error, 'Não foi possível guardar a edição da publicação.'));
     } finally {
       setSavingPostEdit(false);
     }
@@ -1373,11 +1507,12 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       void recordAuditLog(
         { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
         'ELIMINAR_PUBLICACAO',
-        `Publicação de ${post.authorName} removida (${post.title || post.content.slice(0, 60)}).`,
+        `Publicação de ${post.authorName || 'Membro'} removida (${post.title || (post.content || '').slice(0, 60)}).`,
         post.id
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `posts/${post.id}`);
+      console.error('Delete post error:', error);
+      setPostError(formatSocialError(error, 'Não foi possível apagar a publicação.'));
     }
   };
 
@@ -1472,7 +1607,8 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
           : `Publicação de ${pp.authorName} aprovada e publicada no mural.`
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `posts/${pp.id}`);
+      console.error('Approve pending post error:', error);
+      setPostError(formatSocialError(error, 'Não foi possível aprovar a publicação pendente.'));
     } finally {
       setProcessingPendingId(null);
     }
@@ -1508,7 +1644,8 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         pp.id
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `pendingPosts/${pp.id}`);
+      console.error('Reject pending post error:', error);
+      setPostError(formatSocialError(error, 'Não foi possível remover a publicação pendente.'));
     } finally {
       setProcessingPendingId(null);
     }
@@ -1671,11 +1808,8 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       setChatFile(null);
       setChatFilePreview(null);
     } catch (error) {
-      if (error instanceof Error && !error.message.includes('Firestore')) {
-        setChatError(error.message);
-      } else {
-        handleFirestoreError(error, OperationType.WRITE, `conversations/${activeConvId}`);
-      }
+      console.error('Send chat message error:', error);
+      setChatError(formatSocialError(error, 'Não foi possível enviar a mensagem.'));
     } finally {
       setSendingChat(false);
     }
@@ -1684,7 +1818,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
   const conversationByPeerUid = useMemo(() => {
     const map = new Map<string, Conversation>();
     for (const c of conversations) {
-      const peerUid = c.participants.find((uid) => uid !== currentUser.uid);
+      const peerUid = (c.participants || []).find((uid) => uid !== currentUser.uid);
       if (peerUid) map.set(peerUid, c);
     }
     return map;
@@ -1720,8 +1854,8 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       const hay = normalizeText(
         [
           p.title || '',
-          p.content,
-          p.authorName,
+          p.content || '',
+          p.authorName || '',
           p.authorLocation || '',
           ...(p.mentionedNames || []),
           ...(p.relatedMemberNames || []),
@@ -1738,9 +1872,9 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
       .filter(
         (m) =>
           !q ||
-          m.displayName.toLowerCase().includes(q) ||
+          (m.displayName || '').toLowerCase().includes(q) ||
           (m.username || '').toLowerCase().includes(q) ||
-          m.village.toLowerCase().includes(q) ||
+          (m.village || '').toLowerCase().includes(q) ||
           (m.country || '').toLowerCase().includes(q) ||
           (m.provinceOrCity || '').toLowerCase().includes(q)
       )
@@ -1748,7 +1882,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
         const oa = isPeerOnline(a) ? 1 : 0;
         const ob = isPeerOnline(b) ? 1 : 0;
         if (oa !== ob) return ob - oa;
-        return a.displayName.localeCompare(b.displayName);
+        return (a.displayName || '').localeCompare(b.displayName || '');
       });
   }, [activeDirectoryPeers, presenceFilter, memberSearch]);
 
@@ -2328,13 +2462,13 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                             className="w-full h-full object-cover"
                           />
                         ) : (
-                          post.authorName.slice(0, 2).toUpperCase()
+                          (post.authorName || 'MF').slice(0, 2).toUpperCase()
                         )}
                       </div>
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
                           <span className="font-bold text-[#0A2E6E] text-sm">
-                            {post.authorName}
+                            {post.authorName || 'Membro'}
                           </span>
                           {authorMeta?.username && (
                             <span className="font-mono text-[11px] text-slate-500">
@@ -2343,7 +2477,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                           )}
                           <span aria-hidden="true">·</span>
                           <span className="font-semibold text-[#155EEF]">
-                            {ROLE_DISPLAY[post.authorRole]}
+                            {ROLE_DISPLAY[post.authorRole] || 'Membro'}
                           </span>
                           {post.authorLocation && (
                             <>
@@ -2381,7 +2515,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                               setEditingPostId(post.id);
                               setEditPostTitle(post.title || '');
                               setEditPostReferenceDate(post.referenceDate || '');
-                              setEditPostContent(post.content);
+                              setEditPostContent(post.content || '');
                               setEditPostRelatedToSelf(Boolean(post.relatedToSelf));
                               setEditPostRelatedMemberIds(post.relatedMemberIds || []);
                               setEditPostVisibility(post.visibility || 'family');
@@ -2568,11 +2702,11 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                             <span>Privado · Apenas Membros Mencionados</span>
                           </div>
                         )}
-                        {parseChronologicalSlices(post.content).some((s) => s.hasExplicitDate) ? (
-                          <ChronologicalTextView text={post.content} compact />
+                        {parseChronologicalSlices(post.content || '').some((s) => s.hasExplicitDate) ? (
+                          <ChronologicalTextView text={post.content || ''} compact />
                         ) : (
                           <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">
-                            {renderTextWithMentions(post.content)}
+                            {renderTextWithMentions(post.content || '')}
                           </p>
                         )}
                         {(post.relatedToSelf ||
@@ -2730,7 +2864,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                     <div className="flex items-center gap-4 text-xs text-slate-600 tabular-nums">
                       <span className="inline-flex items-center gap-1 font-semibold">
                         <ThumbsUp className="w-3.5 h-3.5 text-[#155EEF]" />
-                        {post.reactionsCount}
+                        {post.reactionsCount || 0}
                       </span>
                       <button
                         type="button"
@@ -2740,7 +2874,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                         className="inline-flex items-center gap-1 font-semibold text-[#0A2E6E] hover:underline"
                       >
                         <MessageCircle className="w-3.5 h-3.5" />
-                        <span>{post.commentsCount} comentários</span>
+                        <span>{post.commentsCount || 0} comentários</span>
                       </button>
                     </div>
                   </div>
@@ -2805,29 +2939,29 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                                       className="w-full h-full object-cover"
                                     />
                                   ) : (
-                                    c.authorName.slice(0, 2).toUpperCase()
+                                    (c.authorName || 'MF').slice(0, 2).toUpperCase()
                                   )}
                                 </div>
                                 <div className="min-w-0 flex-1">
                                   <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                                     <span className="font-bold text-[#0A2E6E]">
-                                      {c.authorName}
+                                      {c.authorName || 'Membro'}
                                     </span>
                                     <span className="text-[#155EEF] font-medium">
-                                      · {ROLE_DISPLAY[c.authorRole]}
+                                      · {ROLE_DISPLAY[c.authorRole] || 'Membro'}
                                     </span>
                                     <span className="text-slate-400">
                                       · {formatRelativeOrDate(c.createdAt)}
                                     </span>
                                   </div>
                                   <p className="text-slate-700 mt-1 leading-relaxed">
-                                    {renderTextWithMentions(c.text)}
+                                    {renderTextWithMentions(c.text || '')}
                                   </p>
                                   {isCoreFamilyMember && (
                                     <button
                                       type="button"
                                       onClick={() => {
-                                        const prefix = `@${c.authorName} `;
+                                        const prefix = `@${c.authorName || 'Membro'} `;
                                         setCommentInputs((prev) => ({
                                           ...prev,
                                           [post.id]: prev[post.id]
@@ -2849,20 +2983,61 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                                 <button
                                   type="button"
                                   onClick={async () => {
-                                    const batch = writeBatch(db);
-                                    batch.delete(
-                                      doc(db, 'posts', post.id, 'comments', c.id)
-                                    );
-                                    batch.update(doc(db, 'posts', post.id), {
-                                      commentsCount: increment(-1),
-                                      updatedAt: serverTimestamp(),
-                                    });
-                                    await fastCommit(
-                                      'Remoção de comentário',
-                                      `posts/${post.id}/comments/${c.id}`,
-                                      batch.commit(),
-                                      { silentToast: true }
-                                    );
+                                    const nextCount = Math.max(0, (post.commentsCount || 1) - 1);
+                                    const isOnline =
+                                      (typeof navigator === 'undefined' || navigator.onLine) &&
+                                      Boolean(auth.currentUser);
+                                    try {
+                                      if (!isOnline) {
+                                        enqueueOfflineReplay(
+                                          {
+                                            label: 'Remoção de comentário',
+                                            collectionName: `posts/${post.id}/comments`,
+                                            docId: c.id,
+                                            opType: 'delete',
+                                          },
+                                          { silentToast: true }
+                                        );
+                                        enqueueOfflineReplay(
+                                          {
+                                            label: 'Atualizar contador de comentários',
+                                            collectionName: 'posts',
+                                            docId: post.id,
+                                            opType: 'update',
+                                            payload: { commentsCount: nextCount },
+                                            timestampFields: ['updatedAt'],
+                                          },
+                                          { silentToast: true }
+                                        );
+                                      } else {
+                                        const batch = writeBatch(db);
+                                        batch.delete(
+                                          doc(db, 'posts', post.id, 'comments', c.id)
+                                        );
+                                        batch.update(doc(db, 'posts', post.id), {
+                                          commentsCount: increment(-1),
+                                          updatedAt: serverTimestamp(),
+                                        });
+                                        await fastCommit(
+                                          'Remoção de comentário',
+                                          `posts/${post.id}/comments/${c.id}`,
+                                          batch.commit(),
+                                          { silentToast: true }
+                                        );
+                                      }
+                                      setCommentsByPost((prev) => ({
+                                        ...prev,
+                                        [post.id]: (prev[post.id] || []).filter((item) => item.id !== c.id),
+                                      }));
+                                      applyOptimisticCollectionCache<SocialPost>('posts', (prev) =>
+                                        prev.map((p) => (p.id === post.id ? { ...p, commentsCount: nextCount } : p))
+                                      );
+                                    } catch (error) {
+                                      console.error('Delete comment error:', error);
+                                      setPostError(
+                                        formatSocialError(error, 'Não foi possível remover o comentário.')
+                                      );
+                                    }
                                   }}
                                   aria-label="Remover comentário"
                                   className="text-slate-400 hover:text-red-600 shrink-0"
@@ -3064,7 +3239,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                             className="w-full h-full object-cover"
                           />
                         ) : (
-                          peer.displayName.slice(0, 2).toUpperCase()
+                          (peer.displayName || 'MF').slice(0, 2).toUpperCase()
                         )}
                       </div>
                       <span
@@ -3078,7 +3253,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
                         <p className="font-bold text-sm text-[#0A2E6E] truncate">
-                          {peer.displayName}
+                          {peer.displayName || 'Membro'}
                         </p>
                         <span
                           className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ${getLineageBadgeClasses(
@@ -3089,7 +3264,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                         </span>
                       </div>
                       <p className="text-xs text-slate-500 mt-0.5 truncate">
-                        <span>{ROLE_DISPLAY[peer.role]}</span>
+                        <span>{ROLE_DISPLAY[peer.role] || 'Membro'}</span>
                         <span className="mx-1" aria-hidden="true">·</span>
                         <span>
                           {peer.provinceOrCity || peer.village}
@@ -3142,12 +3317,12 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                           className="w-full h-full object-cover"
                         />
                       ) : (
-                        selectedPeer.displayName.slice(0, 2).toUpperCase()
+                        (selectedPeer.displayName || 'MF').slice(0, 2).toUpperCase()
                       )}
                     </div>
                     <div className="min-w-0">
                       <h3 className="font-bold text-sm text-[#0A2E6E] truncate">
-                        {selectedPeer.displayName}
+                        {selectedPeer.displayName || 'Membro'}
                       </h3>
                       <p className="text-xs text-slate-500 truncate">
                         {isPeerOnline(selectedPeer) ? (
@@ -3156,7 +3331,7 @@ export const SocialNetworkModule: React.FC<SocialNetworkModuleProps> = ({
                           <span>Offline</span>
                         )}
                         <span className="mx-1.5" aria-hidden="true">·</span>
-                        <span>{ROLE_DISPLAY[selectedPeer.role]}</span>
+                        <span>{ROLE_DISPLAY[selectedPeer.role] || 'Membro'}</span>
                         <span className="mx-1.5" aria-hidden="true">·</span>
                         <span>
                           {selectedPeer.provinceOrCity || selectedPeer.village}
