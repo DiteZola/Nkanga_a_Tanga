@@ -138,26 +138,26 @@ async function uploadImageToFirestore(
 ): Promise<{ url: string; sizeBytes: number }> {
   // Progressive high-clarity compression passes staying safely below the 900,000 char Firestore document budget
   const attempts: Array<{ maxSide: number; quality: number }> = [
+    { maxSide: 2200, quality: 0.94 },
     { maxSide: 1920, quality: 0.92 },
     { maxSide: 1640, quality: 0.88 },
-    { maxSide: 1360, quality: 0.82 },
-    { maxSide: 1080, quality: 0.74 },
-    { maxSide: 840, quality: 0.62 },
-    { maxSide: 680, quality: 0.55 },
-    { maxSide: 520, quality: 0.5 },
+    { maxSide: 1360, quality: 0.84 },
+    { maxSide: 1080, quality: 0.78 },
+    { maxSide: 880, quality: 0.68 },
+    { maxSide: 680, quality: 0.58 },
   ];
 
   let finalDataUrl = '';
   let finalMime: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif' = 'image/jpeg';
 
-  if (mimeType === 'image/gif' && file.size <= 550 * 1024) {
+  if (mimeType === 'image/gif' && file.size <= 580 * 1024) {
     const candidate = await blobToDataUrl(file, 'image/gif');
     if (candidate.length <= 860000) {
       finalDataUrl = candidate;
       finalMime = 'image/gif';
     }
   } else if (
-    file.size <= 580 * 1024 &&
+    file.size <= 620 * 1024 &&
     (mimeType === 'image/jpeg' || mimeType === 'image/webp' || mimeType === 'image/png')
   ) {
     const candidate = await blobToDataUrl(file, mimeType);

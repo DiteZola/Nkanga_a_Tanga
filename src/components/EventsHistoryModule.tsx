@@ -50,7 +50,7 @@ import {
   cloneFileToMemory,
   uploadFamilyImage,
 } from '../lib/mediaUpload';
-import { writeOfflineSnapshot } from '../lib/offlineCache';
+import { readOfflineSnapshot, writeOfflineSnapshot } from '../lib/offlineCache';
 import {
   applyOptimisticCollectionCache,
   enqueueOfflineReplay,
@@ -259,7 +259,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
 
   const canModerate =
     userRole === 'super_admin' || userRole === 'elder' || userRole === 'secretary';
-  const isTreasurer = userRole === 'super_admin' || userRole === 'treasurer';
+  const canManageTreasury = userRole === 'super_admin' || userRole === 'elder';
 
   const eventFinancesMap = useMemo(() => {
     const map = new Map<
@@ -504,6 +504,20 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
             return ta - tb;
           });
         setAttendances(list);
+        try {
+          const prevMap =
+            readOfflineSnapshot<Record<string, EventAttendance[]>>('meetingAttendancesByEvent') ||
+            {};
+          const nextMap = { ...prevMap, [attendanceEvent.id]: list };
+          writeOfflineSnapshot('meetingAttendancesByEvent', nextMap);
+          window.dispatchEvent(
+            new CustomEvent('nkanga-offline-cache-updated', {
+              detail: { key: 'meetingAttendancesByEvent' },
+            })
+          );
+        } catch {
+          // Non-critical offline cache mirror
+        }
       },
       (err) => {
         console.warn(`events/${attendanceEvent.id}/attendances snapshot warning:`, err.message);
@@ -1346,7 +1360,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
 
   const handleAddEventContribution = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!financeEvent || !isCoreFamilyMember) return;
+    if (!financeEvent || !canManageTreasury) return;
     setFinanceError(null);
     const numeric = Number(evContribAmount);
     const cleanOrigin = sanitizeField(
@@ -1379,7 +1393,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
         date: evContribDate,
         fundOrigin: cleanOrigin,
         ...(evContribNotes.trim() ? { notes: sanitizeField(evContribNotes, 300) } : {}),
-        status: (isTreasurer ? 'confirmed' : 'pending') as 'confirmed' | 'pending',
+        status: 'confirmed' as 'confirmed' | 'pending',
         eventId: financeEvent.id,
         eventTitle: sanitizeField(financeEvent.title, 160),
         recordedBy: currentUid,
@@ -1428,7 +1442,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
 
   const handleAddEventExpense = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!financeEvent || !isTreasurer) return;
+    if (!financeEvent || !canManageTreasury) return;
     setFinanceError(null);
     const numeric = Number(evExpAmount);
     if (!evExpTitle.trim() || !evExpBeneficiary.trim() || Number.isNaN(numeric) || numeric <= 0) {
@@ -3060,7 +3074,8 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                     </div>
                   )}
 
-                  {/* Add Event Revenue / Contribution */}
+                  {/* Add Event Revenue / Contribution (Admin & Elder Only) */}
+                  {canManageTreasury && (
                   <form
                     onSubmit={handleAddEventContribution}
                     className="bg-[#F2F6FC] border border-[#DCE6F5] rounded-xl p-4 space-y-3"
@@ -3070,7 +3085,7 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                         Registar Contribuição ou Receita do Evento (Caixa)
                       </h3>
                       <span className="text-[11px] text-slate-500">
-                        {isTreasurer ? 'Confirmado imediatamente' : 'Aguarda validação Tesouraria'}
+                        Confirmado imediatamente
                       </span>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -3175,9 +3190,10 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                       </button>
                     </div>
                   </form>
+                  )}
 
-                  {/* Add Event Expense (Treasurer / Admin Only) */}
-                  {isTreasurer && (
+                  {/* Add Event Expense (Admin & Elder Only) */}
+                  {canManageTreasury && (
                     <form
                       onSubmit={handleAddEventExpense}
                       className="bg-white border border-slate-200 rounded-xl p-4 space-y-3"

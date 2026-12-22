@@ -101,4 +101,6 @@ export interface PdfPreviewSourcePayload {
   postCommentsByPost?: Record<string, PostComment[]>;
   remedies?: TraditionalRemedy[];
   diseases?: TraditionalDisease[];
+  treasuryReportMode?: 'detailed' | 'summary';
+  treasuryMemberRows?: import('./treasuryUtils').MemberTreasuryReportRow[];
 }

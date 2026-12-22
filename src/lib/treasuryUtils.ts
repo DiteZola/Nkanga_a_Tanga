@@ -1,6 +1,8 @@
 import {
   Contribution,
+  EventAttendance,
   Expense,
+  FamilyEvent,
   FamilyLoan,
   FamilyMember,
   MemberDirectoryEntry,
@@ -70,16 +72,48 @@ export interface MonthlyTreasuryRow {
   movementsCount: number;
 }
 
+export interface MemberTreasuryReportRow {
+  memberKey: string;
+  memberId?: string;
+  linkedUid?: string;
+  displayName: string;
+  confirmedAOA: number;
+  pendingAOA: number;
+  totalContributedAOA: number;
+  contributionCount: number;
+  meetingsAttended: number;
+  totalMeetings: number;
+  attendancePct: number;
+  lastContributionDate: string;
+  regions: string[];
+  treasuryAccessRevoked: boolean;
+}
+
+export function isMeetingEvent(event: Pick<FamilyEvent, 'eventType' | 'title'>): boolean {
+  if (event.eventType === 'Assembleia') return true;
+  const normTitle = normalizeText(event.title || '');
+  return normTitle.includes('reuni') || normTitle.includes('assembleia');
+}
+
+export function canManageTreasuryRole(role?: UserAccount['role'] | null): boolean {
+  return role === 'super_admin' || role === 'elder';
+}
+
 export function canViewTreasuryOverview(
-  account?: Pick<UserAccount, 'role' | 'status' | 'profileCategory' | 'treasuryAccessRevoked'> | null
+  account?: Pick<UserAccount, 'role' | 'status' | 'profileCategory' | 'treasuryAccessRevoked'> | null,
+  options?: { isContributor?: boolean }
 ): boolean {
   if (!account) return false;
   if (account.status !== 'active') return false;
   if (account.profileCategory === 'amigo' || account.profileCategory === 'convidado') {
     return false;
   }
-  if (account.role === 'super_admin') return true;
-  return account.treasuryAccessRevoked !== true;
+  if (account.role === 'super_admin' || account.role === 'elder') return true;
+  if (account.treasuryAccessRevoked === true) return false;
+  if (options && typeof options.isContributor === 'boolean') {
+    return options.isContributor;
+  }
+  return true;
 }
 
 export function resolveContributionMemberKey(
@@ -257,11 +291,142 @@ export function buildMemberContributionSummaries(
     grouped.set(key, existing);
   }
 
-  return Array.from(grouped.values()).sort(
-    (a, b) =>
-      b.confirmedAOA - a.confirmedAOA ||
-      b.pendingAOA - a.pendingAOA ||
-      a.displayName.localeCompare(b.displayName, 'pt')
+  return Array.from(grouped.values()).sort((a, b) =>
+    a.displayName.localeCompare(b.displayName, 'pt', { sensitivity: 'base' })
+  );
+}
+
+export function buildMemberTreasuryReportRows(
+  contributions: readonly Contribution[],
+  members: readonly Pick<FamilyMember, 'id' | 'fullName' | 'linkedUid' | 'residesInAngola' | 'country'>[],
+  directory: readonly Pick<MemberDirectoryEntry, 'uid' | 'displayName' | 'treasuryAccessRevoked'>[] = [],
+  events: readonly Pick<FamilyEvent, 'id' | 'eventType' | 'title' | 'eventStatus'>[] = [],
+  attendancesByEvent: Record<string, readonly Pick<EventAttendance, 'memberId' | 'uid' | 'fullName'>[]> = {}
+): MemberTreasuryReportRow[] {
+  const memberById = new Map(members.map((m) => [m.id, m]));
+  const memberByNormName = new Map(members.map((m) => [normalizeText(m.fullName), m]));
+  const dirByUid = new Map(directory.map((d) => [d.uid, d]));
+  const dirByNormName = new Map(directory.map((d) => [normalizeText(d.displayName), d]));
+
+  const meetingEvents = events.filter(
+    (ev) => ev.eventStatus !== 'cancelled' && isMeetingEvent(ev)
+  );
+  const totalMeetings = meetingEvents.length;
+
+  const grouped = new Map<string, MemberTreasuryReportRow>();
+
+  const ensureRow = (
+    key: string,
+    info: {
+      memberId?: string;
+      linkedUid?: string;
+      displayName: string;
+      region?: string;
+    }
+  ): MemberTreasuryReportRow => {
+    const existing = grouped.get(key);
+    if (existing) {
+      if (!existing.memberId && info.memberId) existing.memberId = info.memberId;
+      if (!existing.linkedUid && info.linkedUid) existing.linkedUid = info.linkedUid;
+      if (info.region && !existing.regions.includes(info.region)) {
+        existing.regions.push(info.region);
+      }
+      return existing;
+    }
+    const dirMatch =
+      (info.linkedUid ? dirByUid.get(info.linkedUid) : undefined) ||
+      dirByNormName.get(normalizeText(info.displayName));
+    const row: MemberTreasuryReportRow = {
+      memberKey: key,
+      memberId: info.memberId,
+      linkedUid: info.linkedUid || dirMatch?.uid,
+      displayName: info.displayName.trim() || 'Membro',
+      confirmedAOA: 0,
+      pendingAOA: 0,
+      totalContributedAOA: 0,
+      contributionCount: 0,
+      meetingsAttended: 0,
+      totalMeetings,
+      attendancePct: 0,
+      lastContributionDate: '',
+      regions: info.region ? [info.region] : [],
+      treasuryAccessRevoked: Boolean(dirMatch?.treasuryAccessRevoked),
+    };
+    grouped.set(key, row);
+    return row;
+  };
+
+  // Seed all registered family members so attendance % and 0-contribution members are tracked
+  for (const m of members) {
+    if (!m.fullName?.trim()) continue;
+    ensureRow(`id:${m.id}`, {
+      memberId: m.id,
+      linkedUid: m.linkedUid,
+      displayName: m.fullName.trim(),
+      region: m.residesInAngola ? 'Angola' : m.country ? 'Diaspora' : undefined,
+    });
+  }
+
+  // Merge contributions
+  for (const c of contributions) {
+    const key = resolveContributionMemberKey(c, members);
+    const linkedMember =
+      (c.memberId ? memberById.get(c.memberId) : undefined) ||
+      memberByNormName.get(normalizeText(c.memberName));
+    const row = ensureRow(key, {
+      memberId: linkedMember?.id || c.memberId,
+      linkedUid: linkedMember?.linkedUid,
+      displayName: linkedMember?.fullName || c.memberName || 'Membro',
+      region: c.originRegion,
+    });
+    row.contributionCount += 1;
+    if (c.status === 'confirmed') {
+      row.confirmedAOA += c.amountAOA;
+    } else {
+      row.pendingAOA += c.amountAOA;
+    }
+    row.totalContributedAOA = row.confirmedAOA + row.pendingAOA;
+    if (c.date && c.date > row.lastContributionDate) {
+      row.lastContributionDate = c.date;
+    }
+  }
+
+  // Count unique meetings attended per member
+  const attendedEventsByKey = new Map<string, Set<string>>();
+  for (const ev of meetingEvents) {
+    const list = attendancesByEvent[ev.id] || [];
+    for (const att of list) {
+      const matchedMember =
+        (att.memberId ? memberById.get(att.memberId) : undefined) ||
+        (att.uid ? members.find((m) => m.linkedUid === att.uid) : undefined) ||
+        memberByNormName.get(normalizeText(att.fullName || ''));
+      const key = matchedMember
+        ? `id:${matchedMember.id}`
+        : `name:${normalizeText(att.fullName || 'desconhecido')}`;
+      ensureRow(key, {
+        memberId: matchedMember?.id || att.memberId,
+        linkedUid: matchedMember?.linkedUid || att.uid,
+        displayName: matchedMember?.fullName || att.fullName || 'Membro',
+      });
+      let set = attendedEventsByKey.get(key);
+      if (!set) {
+        set = new Set<string>();
+        attendedEventsByKey.set(key, set);
+      }
+      set.add(ev.id);
+    }
+  }
+
+  for (const row of grouped.values()) {
+    const attended = attendedEventsByKey.get(row.memberKey)?.size || 0;
+    row.meetingsAttended = attended;
+    row.totalMeetings = totalMeetings;
+    row.attendancePct =
+      totalMeetings > 0 ? Math.min(100, Math.round((attended / totalMeetings) * 100)) : 0;
+  }
+
+  return Array.from(grouped.values()).sort((a, b) =>
+    a.displayName.localeCompare(b.displayName, 'pt', { sensitivity: 'base' })
   );
 }
 
@@ -465,4 +630,39 @@ export function buildExpensesCsv(expenses: readonly Expense[]): string {
       .join(';')
   );
   return `\uFEFF${[header.join(';'), ...rows].join('\n')}`;
+}
+
+export function buildTreasurySummaryCsv(rows: readonly MemberTreasuryReportRow[]): string {
+  const header = [
+    'Membro',
+    'Total Contribuido AOA',
+    'Confirmado AOA',
+    'Pendente AOA',
+    'N. Contribuicoes',
+    'Reunioes Participadas',
+    'Total Reunioes',
+    'Assiduidade (%)',
+    'Ultima Data',
+    'Regiao',
+  ];
+  const sorted = [...rows].sort((a, b) =>
+    a.displayName.localeCompare(b.displayName, 'pt', { sensitivity: 'base' })
+  );
+  const body = sorted.map((r) =>
+    [
+      r.displayName,
+      r.totalContributedAOA,
+      r.confirmedAOA,
+      r.pendingAOA,
+      r.contributionCount,
+      r.meetingsAttended,
+      r.totalMeetings,
+      `${r.attendancePct}%`,
+      r.lastContributionDate || '',
+      r.regions.join(', '),
+    ]
+      .map(escapeCsvCell)
+      .join(';')
+  );
+  return `\uFEFF${[header.join(';'), ...body].join('\n')}`;
 }

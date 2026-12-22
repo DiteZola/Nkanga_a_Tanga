@@ -25,14 +25,26 @@ import {
   buildExpenseSummaryBreakdown,
   buildExpensesCsv,
   buildMemberContributionSummaries,
+  buildMemberTreasuryReportRows,
   buildMonthlyTreasurySummary,
+  buildTreasurySummaryCsv,
+  canManageTreasuryRole,
   canViewTreasuryOverview,
   computePersonalTreasurySummary,
   filterContributions,
   filterExpenses,
+  isMeetingEvent,
   resolveContributionMemberKey,
 } from '../src/lib/treasuryUtils';
-import type { Contribution, Expense, FamilyLoan, FamilyMember, UserAccount } from '../src/types/family';
+import type {
+  Contribution,
+  EventAttendance,
+  Expense,
+  FamilyEvent,
+  FamilyLoan,
+  FamilyMember,
+  UserAccount,
+} from '../src/types/family';
 
 // ---------------------------------------------------------------------------
 // 1. PDF Photo Deduplication Tests
@@ -233,11 +245,13 @@ test('treasuryUtils filters per-member contributions, summarizes expenses and mo
     { uid: 'u2', displayName: 'Maria Tanga', treasuryAccessRevoked: true },
   ]);
   assert.equal(summaries.length, 2);
-  assert.equal(summaries[0].displayName, 'Maria Tanga');
-  assert.equal(summaries[0].confirmedAOA, 100000);
-  assert.equal(summaries[0].treasuryAccessRevoked, true);
-  assert.equal(summaries[1].confirmedAOA, 50000);
-  assert.equal(summaries[1].pendingAOA, 25000);
+  // Strictly sorted alphabetically (Manuel Ngonga before Maria Tanga)
+  assert.equal(summaries[0].displayName, 'Manuel Ngonga');
+  assert.equal(summaries[0].confirmedAOA, 50000);
+  assert.equal(summaries[0].pendingAOA, 25000);
+  assert.equal(summaries[1].displayName, 'Maria Tanga');
+  assert.equal(summaries[1].confirmedAOA, 100000);
+  assert.equal(summaries[1].treasuryAccessRevoked, true);
 
   const paidEventExpenses = filterExpenses(SAMPLE_EXPENSES, {
     category: 'Eventos Familiares',
@@ -307,11 +321,126 @@ test('canViewTreasuryOverview enforces super_admin revocation and visitor exclus
   assert.equal(canViewTreasuryOverview({ ...activeMember, profileCategory: 'amigo' }), false);
   assert.equal(canViewTreasuryOverview({ ...activeMember, profileCategory: 'convidado' }), false);
 
-  // super_admin retains access even if flag were somehow set
+  // super_admin and elder retain access even if flag were somehow set or non-contributor
   assert.equal(
     canViewTreasuryOverview({ ...activeMember, role: 'super_admin', treasuryAccessRevoked: true }),
     true
   );
+  assert.equal(
+    canViewTreasuryOverview({ ...activeMember, role: 'elder', treasuryAccessRevoked: true }),
+    true
+  );
+
+  // Regular member without contributions sees NO treasury info
+  assert.equal(canViewTreasuryOverview(activeMember, { isContributor: false }), false);
+  assert.equal(canViewTreasuryOverview(activeMember, { isContributor: true }), true);
+
+  // Only super_admin and elder can register/edit treasury records
+  assert.equal(canManageTreasuryRole('super_admin'), true);
+  assert.equal(canManageTreasuryRole('elder'), true);
+  assert.equal(canManageTreasuryRole('treasurer'), false);
+  assert.equal(canManageTreasuryRole('secretary'), false);
+  assert.equal(canManageTreasuryRole('member'), false);
+});
+
+test('buildMemberTreasuryReportRows orders members alphabetically and merges contribution & meeting attendance stats', () => {
+  const members: Array<Pick<FamilyMember, 'id' | 'fullName' | 'linkedUid' | 'residesInAngola' | 'country'>> = [
+    { id: 'm_z', fullName: 'Zacarias Nkanga', linkedUid: 'uz', residesInAngola: true, country: 'Angola' },
+    { id: 'm_a', fullName: 'Ana Tanga', linkedUid: 'ua', residesInAngola: true, country: 'Angola' },
+    { id: 'm1', fullName: 'Manuel Ngonga', linkedUid: 'u1', residesInAngola: true, country: 'Angola' },
+  ];
+
+  const events: FamilyEvent[] = [
+    {
+      id: 'ev_mtg_1',
+      familyId: 'ne-nkanga',
+      title: 'Assembleia Geral 2026',
+      eventType: 'Assembleia',
+      date: '2026-03-01',
+      location: 'Luanda',
+      isHistorical: false,
+      summary: 'Reunião anual',
+      eventStatus: 'planned',
+      imageUrls: [],
+      createdBy: 'u1',
+    },
+    {
+      id: 'ev_mtg_2',
+      familyId: 'ne-nkanga',
+      title: 'Reunião da Diáspora',
+      eventType: 'Encontro Diaspora',
+      date: '2026-04-01',
+      location: 'Lisboa',
+      isHistorical: false,
+      summary: 'Encontro trimestral',
+      eventStatus: 'planned',
+      imageUrls: [],
+      createdBy: 'u1',
+    },
+    {
+      id: 'ev_wedding',
+      familyId: 'ne-nkanga',
+      title: 'Casamento Familiar',
+      eventType: 'Casamento',
+      date: '2026-05-01',
+      location: 'Tanga',
+      isHistorical: false,
+      summary: 'Celebração',
+      eventStatus: 'planned',
+      imageUrls: [],
+      createdBy: 'u1',
+    },
+  ];
+
+  assert.equal(isMeetingEvent(events[0]), true);
+  assert.equal(isMeetingEvent(events[1]), true);
+  assert.equal(isMeetingEvent(events[2]), false);
+
+  const attendancesByEvent: Record<string, EventAttendance[]> = {
+    ev_mtg_1: [
+      { id: 'a1', familyId: 'ne-nkanga', eventId: 'ev_mtg_1', memberId: 'm1', fullName: 'Manuel Ngonga', familyName: 'Ngonga', markedByUid: 'u1' },
+      { id: 'a2', familyId: 'ne-nkanga', eventId: 'ev_mtg_1', memberId: 'm_a', fullName: 'Ana Tanga', familyName: 'Tanga', markedByUid: 'u1' },
+    ],
+    ev_mtg_2: [
+      { id: 'a3', familyId: 'ne-nkanga', eventId: 'ev_mtg_2', memberId: 'm1', fullName: 'Manuel Ngonga', familyName: 'Ngonga', markedByUid: 'u1' },
+      // Duplicate entry for same meeting should only count once
+      { id: 'a4', familyId: 'ne-nkanga', eventId: 'ev_mtg_2', memberId: 'm1', fullName: 'Manuel Ngonga', familyName: 'Ngonga', markedByUid: 'u1' },
+    ],
+  };
+
+  const rows = buildMemberTreasuryReportRows(
+    SAMPLE_CONTRIBUTIONS,
+    members,
+    [],
+    events,
+    attendancesByEvent
+  );
+
+  // Alphabetical order: Ana Tanga, Manuel Ngonga, Maria Tanga (from contribution), Zacarias Nkanga
+  assert.deepEqual(
+    rows.map((r) => r.displayName),
+    ['Ana Tanga', 'Manuel Ngonga', 'Maria Tanga', 'Zacarias Nkanga']
+  );
+
+  const manuel = rows.find((r) => r.displayName === 'Manuel Ngonga')!;
+  assert.equal(manuel.totalContributedAOA, 75000);
+  assert.equal(manuel.confirmedAOA, 50000);
+  assert.equal(manuel.pendingAOA, 25000);
+  assert.equal(manuel.contributionCount, 2);
+  assert.equal(manuel.meetingsAttended, 2);
+  assert.equal(manuel.totalMeetings, 2);
+  assert.equal(manuel.attendancePct, 100);
+
+  const ana = rows.find((r) => r.displayName === 'Ana Tanga')!;
+  assert.equal(ana.totalContributedAOA, 0);
+  assert.equal(ana.contributionCount, 0);
+  assert.equal(ana.meetingsAttended, 1);
+  assert.equal(ana.attendancePct, 50);
+
+  const csv = buildTreasurySummaryCsv(rows);
+  assert.ok(csv.includes('Ana Tanga'));
+  assert.ok(csv.includes('100%'));
+  assert.ok(csv.includes('75000'));
 });
 
 // ---------------------------------------------------------------------------

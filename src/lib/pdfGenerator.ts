@@ -40,6 +40,7 @@ import { isFsMediaUrl, resolveFamilyMediaUrl } from './mediaResolver';
 import { readOfflineSnapshot, writeOfflineSnapshot } from './offlineCache';
 import { PdfCuratedDraft } from './pdfPreviewTypes';
 import { claimUniquePhotos, deduplicatePhotos } from './pdfPhotoUtils';
+import type { MemberTreasuryReportRow } from './treasuryUtils';
 import {
   isEventEligibleForFamilyDossier,
   isPostEligibleForFamilyDossier,
@@ -148,7 +149,7 @@ async function preloadMemberAvatarMap(
       }
       let pending = urlPromiseCache.get(m.photoUrl);
       if (!pending) {
-        pending = fetchImageAsJpegDataUrl(m.photoUrl, 560).catch(() => null);
+        pending = fetchImageAsJpegDataUrl(m.photoUrl, 900).catch(() => null);
         urlPromiseCache.set(m.photoUrl, pending);
       }
       result.set(m.id, await pending);
@@ -237,7 +238,7 @@ async function addDocumentHeader(
 
   // High-clarity Custom Family Logo Badge
   const rawLogo = resolveBundledAssetPath(settings.logoImageUrl) || defaultEmblemImg;
-  const loadedLogo = await fetchImageAsJpegDataUrl(rawLogo, 320).catch(() => null);
+  const loadedLogo = await fetchImageAsJpegDataUrl(rawLogo, 600).catch(() => null);
 
   doc.setFillColor(255, 255, 255);
   doc.roundedRect(11.5, 8.5, 17, 17, 2.5, 2.5, 'F');
@@ -846,10 +847,10 @@ export async function generateMemberLineagePDF(
   const [avatarMap, fatherDirectPhoto, motherDirectPhoto] = await Promise.all([
     preloadMemberAvatarMap(avatarCandidates),
     !father?.photoUrl && member.fatherPhotoUrl
-      ? fetchImageAsJpegDataUrl(member.fatherPhotoUrl, 560).catch(() => null)
+      ? fetchImageAsJpegDataUrl(member.fatherPhotoUrl, 900).catch(() => null)
       : Promise.resolve(null),
     !mother?.photoUrl && member.motherPhotoUrl
-      ? fetchImageAsJpegDataUrl(member.motherPhotoUrl, 560).catch(() => null)
+      ? fetchImageAsJpegDataUrl(member.motherPhotoUrl, 900).catch(() => null)
       : Promise.resolve(null),
   ]);
   const memberPhoto = avatarMap.get(member.id);
@@ -1882,18 +1883,25 @@ export async function generateMemberLineagePDF(
   doc.save(`Historia_Pessoal_${member.memberCode}_${member.fullName.replace(/\s+/g, '_')}.pdf`);
 }
 
+export interface TreasuryPdfOptions {
+  reportMode?: 'detailed' | 'summary';
+  memberReportRows?: MemberTreasuryReportRow[];
+}
+
 export async function generateTreasuryPDF(
   contributionsInput: Contribution[],
   expensesInput: Expense[],
   enterprisesInput: FamilyEnterprise[],
   settings: FamilySettings,
   loansInput: FamilyLoan[] = [],
-  curatedDraft?: PdfCuratedDraft
+  curatedDraft?: PdfCuratedDraft,
+  options?: TreasuryPdfOptions
 ) {
+  const reportMode = options?.reportMode || 'detailed';
   const rowMap = curatedDraft?.rows
     ? new Map(curatedDraft.rows.map((r) => [r.id, r]))
     : null;
-  const contributions = rowMap
+  const contributions = rowMap && reportMode === 'detailed'
     ? contributionsInput
         .filter((c) => rowMap.has(`contrib:${c.id}`))
         .map((c) => {
@@ -1901,7 +1909,7 @@ export async function generateTreasuryPDF(
           return { ...c, fundOrigin: r.subtitle || c.fundOrigin };
         })
     : contributionsInput;
-  const expenses = rowMap
+  const expenses = rowMap && reportMode === 'detailed'
     ? expensesInput
         .filter((e) => rowMap.has(`expense:${e.id}`))
         .map((e) => {
@@ -1909,10 +1917,10 @@ export async function generateTreasuryPDF(
           return { ...e, title: r.title || e.title };
         })
     : expensesInput;
-  const loans = rowMap
+  const loans = rowMap && reportMode === 'detailed'
     ? loansInput.filter((l) => rowMap.has(`loan:${l.id}`))
     : loansInput;
-  const enterprises = rowMap
+  const enterprises = rowMap && reportMode === 'detailed'
     ? enterprisesInput
         .filter((ent) => rowMap.has(`ent:${ent.id}`))
         .map((ent) => {
@@ -1921,12 +1929,28 @@ export async function generateTreasuryPDF(
         })
     : enterprisesInput;
 
+  const rawSummaryRows = options?.memberReportRows || [];
+  const summaryRows =
+    rowMap && reportMode === 'summary'
+      ? rawSummaryRows.filter((mr) => rowMap.has(`summary:${mr.memberKey}`))
+      : rawSummaryRows;
+  const sortedSummaryRows = [...summaryRows].sort((a, b) =>
+    a.displayName.localeCompare(b.displayName, 'pt', { sensitivity: 'base' })
+  );
+
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const defaultTitle =
+    reportMode === 'summary'
+      ? 'Relatório Resumo da Caixa da Família'
+      : 'Relatório Detalhado da Caixa da Família';
+  const defaultSubtitle =
+    reportMode === 'summary'
+      ? 'Resumo Alfabético por Membro: Contribuições Totais, Nº de Contribuições & Assiduidade em Reuniões'
+      : 'Contribuições (Angola & Diáspora), Origens de Valores, Gastos, Empréstimos, Juros & Empresas';
   let y = await addDocumentHeader(
     doc,
-    curatedDraft?.documentTitle || 'Relatório Financeiro da Caixa da Família',
-    curatedDraft?.documentSubtitle ||
-      'Contribuições (Angola & Diáspora), Origens de Valores, Gastos, Empréstimos, Juros & Empresas',
+    curatedDraft?.documentTitle || defaultTitle,
+    curatedDraft?.documentSubtitle || defaultSubtitle,
     settings,
     'treasury'
   );
@@ -1987,6 +2011,99 @@ export async function generateTreasuryPDF(
   });
 
   y += 24;
+
+  if (sortedSummaryRows.length > 0) {
+    y = ensurePageSpace(doc, y, 22);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.5);
+    doc.setTextColor(...DEEP_NAVY);
+    doc.text(
+      `Resumo por Membro — Ordem Alfabética (${sortedSummaryRows.length} membros)`,
+      14,
+      y
+    );
+    y += 4;
+    const sumTotalAOA = sortedSummaryRows.reduce((s, r) => s + r.totalContributedAOA, 0);
+    const sumConfirmedAOA = sortedSummaryRows.reduce((s, r) => s + r.confirmedAOA, 0);
+    const sumContribCount = sortedSummaryRows.reduce((s, r) => s + r.contributionCount, 0);
+    const totalMeetingsRef = sortedSummaryRows[0]?.totalMeetings || 0;
+    const avgAttendance =
+      totalMeetingsRef > 0
+        ? Math.round(
+            sortedSummaryRows.reduce((s, r) => s + r.attendancePct, 0) /
+              sortedSummaryRows.length
+          )
+        : 0;
+
+    autoTable(doc, {
+      startY: y,
+      head: [
+        [
+          'Membro (Ordem Alfabética)',
+          'Total Contribuído',
+          'Confirmado',
+          'Nº Contrib.',
+          'Reuniões',
+          'Assiduidade',
+          'Última Data',
+        ],
+      ],
+      body: [
+        ...sortedSummaryRows.map((r) => [
+          r.displayName,
+          formatAOA(r.totalContributedAOA),
+          formatAOA(r.confirmedAOA),
+          String(r.contributionCount),
+          r.totalMeetings > 0 ? `${r.meetingsAttended} / ${r.totalMeetings}` : '—',
+          r.totalMeetings > 0 ? `${r.attendancePct}%` : '—',
+          r.lastContributionDate || '—',
+        ]),
+        [
+          'TOTAL / MÉDIA GERAL',
+          formatAOA(sumTotalAOA),
+          formatAOA(sumConfirmedAOA),
+          String(sumContribCount),
+          totalMeetingsRef > 0 ? `${totalMeetingsRef} reuniões` : '—',
+          totalMeetingsRef > 0 ? `${avgAttendance}% média` : '—',
+          '—',
+        ],
+      ],
+      styles: { fontSize: 8, cellPadding: 2.3 },
+      headStyles: { fillColor: [10, 46, 110], textColor: [255, 255, 255] },
+      didParseCell: (data) => {
+        if (data.section === 'body' && data.row.index === sortedSummaryRows.length) {
+          data.cell.styles.fontStyle = 'bold';
+          data.cell.styles.fillColor = [239, 246, 255];
+          data.cell.styles.textColor = [10, 46, 110];
+        }
+      },
+      columnStyles: {
+        1: { halign: 'right' },
+        2: { halign: 'right' },
+        3: { halign: 'center' },
+        4: { halign: 'center' },
+        5: { halign: 'center' },
+      },
+      margin: { left: 14, right: 14, bottom: 20 },
+    });
+
+    y = getLastTableY(doc, y);
+  }
+
+  if (reportMode === 'summary') {
+    y = ensurePageSpace(doc, y, 14);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.2);
+    doc.setTextColor(...TEXT_MUTED);
+    doc.text(
+      `Resumo financeiro global: Pendente contrib.: ${formatAOA(pendingIn)} · Juros acumulados: ${formatAOA(totalInterestAccrued)} · A receber: ${formatAOA(openLoansReceivable)} · Dívidas a pagar: ${formatAOA(openDebtsPayable)}`,
+      14,
+      y
+    );
+    addFooters(doc, settings);
+    doc.save(`Resumo_Caixa_Ne_Nkanga_${new Date().toISOString().slice(0, 10)}.pdf`);
+    return;
+  }
 
   const sortedContributions = [...contributions].sort((a, b) => compareDateAsc(a.date, b.date));
   autoTable(doc, {
@@ -3100,7 +3217,7 @@ async function fetchImageAsJpegDataUrl(
 ): Promise<LoadedPdfImage | null> {
   if (!url) return null;
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 8000);
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
   try {
     const resolvedUrl = isFsMediaUrl(url) ? await resolveFamilyMediaUrl(url) : url;
     if (!resolvedUrl) return null;
@@ -3141,13 +3258,13 @@ async function fetchImageAsJpegDataUrl(
         const sy = Math.max(0, ((img.naturalHeight || img.height) - minSide) / 2);
         ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, squareSize, squareSize);
         return {
-          dataUrl: canvas.toDataURL('image/jpeg', 0.94),
+          dataUrl: canvas.toDataURL('image/jpeg', 0.96),
           width: squareSize,
           height: squareSize,
         };
       }
 
-      const maxDim = 1800;
+      const maxDim = 2400;
       const origW = img.naturalWidth || img.width || 1200;
       const origH = img.naturalHeight || img.height || 900;
       const scale = Math.min(1, maxDim / Math.max(origW, origH));
@@ -3159,7 +3276,7 @@ async function fetchImageAsJpegDataUrl(
       ctx.fillRect(0, 0, targetW, targetH);
       ctx.drawImage(img, 0, 0, targetW, targetH);
       return {
-        dataUrl: canvas.toDataURL('image/jpeg', 0.94),
+        dataUrl: canvas.toDataURL('image/jpeg', 0.96),
         width: targetW,
         height: targetH,
       };
@@ -3236,7 +3353,7 @@ export async function generateEventReportPDF(
   const [avatarResults, eventPhotoResults, eventCommentsMap] = await Promise.all([
     Promise.all(
       attendances.map((att) =>
-        att.photoUrl ? fetchImageAsJpegDataUrl(att.photoUrl, 240) : Promise.resolve(null)
+        att.photoUrl ? fetchImageAsJpegDataUrl(att.photoUrl, 480) : Promise.resolve(null)
       )
     ),
     Promise.all((event.imageUrls || []).map((url) => fetchImageAsJpegDataUrl(url))),

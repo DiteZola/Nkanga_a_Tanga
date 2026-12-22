@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   collection,
   deleteDoc,
@@ -50,6 +50,7 @@ import {
   calculateLoanMetrics,
   formatInterestRateLabel,
 } from '../lib/loanInterest';
+import { readOfflineSnapshot, writeOfflineSnapshot } from '../lib/offlineCache';
 import {
   applyOptimisticCollectionCache,
   enqueueOfflineReplay,
@@ -62,17 +63,23 @@ import {
   buildExpenseSummaryBreakdown,
   buildExpensesCsv,
   buildMemberContributionSummaries,
+  buildMemberTreasuryReportRows,
   buildMonthlyTreasurySummary,
+  buildTreasurySummaryCsv,
+  canManageTreasuryRole,
   computePersonalTreasurySummary,
   filterContributions,
   filterExpenses,
+  isMeetingEvent,
   resolveContributionMemberKey,
 } from '../lib/treasuryUtils';
 import { DocumentPreviewModal } from './DocumentPreviewModal';
+import { SmartSuggestInput, SmartSuggestOption } from './SmartSuggestInput';
 import {
   Contribution,
   ContributionCategory,
   CurrencyCode,
+  EventAttendance,
   Expense,
   ExpenseCategory,
   FAMILY_ID,
@@ -159,8 +166,8 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     'contributions' | 'expenses' | 'loans' | 'enterprises' | 'stats' | 'access'
   >('contributions');
   const isSuperAdmin = userRole === 'super_admin';
-  const isTreasurer = userRole === 'super_admin' || userRole === 'treasurer';
-  const isAccessRevoked = Boolean(currentUser?.treasuryAccessRevoked && !isSuperAdmin);
+  const canManageTreasury = canManageTreasuryRole(userRole);
+  const isAccessRevoked = Boolean(currentUser?.treasuryAccessRevoked && !canManageTreasury);
   const defaultInterestRate = settings.defaultLoanInterestRate ?? 0;
   const defaultInterestPeriod: LoanInterestPeriod =
     settings.defaultLoanInterestPeriod || 'monthly';
@@ -180,6 +187,10 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   const [cDateFrom, setCDateFrom] = useState('');
   const [cDateTo, setCDateTo] = useState('');
   const [showMemberSummaryPanel, setShowMemberSummaryPanel] = useState(true);
+  const [reportMode, setReportMode] = useState<'summary' | 'detailed'>('summary');
+  const [meetingAttendancesByEvent, setMeetingAttendancesByEvent] = useState<
+    Record<string, EventAttendance[]>
+  >(() => readOfflineSnapshot<Record<string, EventAttendance[]>>('meetingAttendancesByEvent') || {});
 
   const [expenseFilter, setExpenseFilter] = useState<'all' | 'events'>('all');
   const [eSearch, setESearch] = useState('');
@@ -538,6 +549,259 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     [contributions, members, directory]
   );
 
+  // Hydrate and refresh meeting attendances for the alphabetical Treasury summary report
+  const meetingEventIdsKey = useMemo(
+    () =>
+      events
+        .filter((ev) => ev.eventStatus !== 'cancelled' && isMeetingEvent(ev))
+        .map((ev) => ev.id)
+        .sort()
+        .join('|'),
+    [events]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const meetingEvents = events.filter(
+      (ev) => ev.eventStatus !== 'cancelled' && isMeetingEvent(ev)
+    );
+
+    const loadFromCache = () => {
+      const cached =
+        readOfflineSnapshot<Record<string, EventAttendance[]>>('meetingAttendancesByEvent') || {};
+      if (!cancelled) {
+        setMeetingAttendancesByEvent(cached);
+      }
+      return cached;
+    };
+
+    const syncFromRemote = async () => {
+      if (
+        meetingEvents.length === 0 ||
+        typeof navigator === 'undefined' ||
+        !navigator.onLine ||
+        !auth.currentUser
+      ) {
+        return;
+      }
+      const cached =
+        readOfflineSnapshot<Record<string, EventAttendance[]>>('meetingAttendancesByEvent') || {};
+      const nextMap: Record<string, EventAttendance[]> = { ...cached };
+      let changed = false;
+      await Promise.all(
+        meetingEvents.map(async (ev) => {
+          try {
+            const snap = await getDocs(
+              query(
+                collection(db, 'events', ev.id, 'attendances'),
+                where('familyId', '==', FAMILY_ID),
+                limit(250)
+              )
+            );
+            nextMap[ev.id] = snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<EventAttendance, 'id'>),
+            }));
+            changed = true;
+          } catch (err) {
+            console.warn(`Treasury attendance fetch skipped for ${ev.id}:`, err);
+          }
+        })
+      );
+      if (changed && !cancelled) {
+        setMeetingAttendancesByEvent(nextMap);
+        writeOfflineSnapshot('meetingAttendancesByEvent', nextMap);
+      }
+    };
+
+    loadFromCache();
+    void syncFromRemote();
+
+    const handleCacheUpdate = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ key?: string }>).detail;
+      if (!detail?.key || detail.key === 'meetingAttendancesByEvent') {
+        loadFromCache();
+      }
+    };
+    const handleSyncDone = () => {
+      void syncFromRemote();
+    };
+    window.addEventListener('nkanga-offline-cache-updated', handleCacheUpdate);
+    window.addEventListener('nkanga-sync-completed', handleSyncDone);
+    window.addEventListener('online', handleSyncDone);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('nkanga-offline-cache-updated', handleCacheUpdate);
+      window.removeEventListener('nkanga-sync-completed', handleSyncDone);
+      window.removeEventListener('online', handleSyncDone);
+    };
+  }, [meetingEventIdsKey, events]);
+
+  const memberReportRows = useMemo(
+    () =>
+      buildMemberTreasuryReportRows(
+        contributions,
+        members,
+        directory,
+        events,
+        meetingAttendancesByEvent
+      ),
+    [contributions, members, directory, events, meetingAttendancesByEvent]
+  );
+
+  // Unified autocomplete option catalogs sourced from registered members & historical treasury entries
+  const memberNameOptions = useMemo<SmartSuggestOption<FamilyMember | undefined>[]>(() => {
+    const out: SmartSuggestOption<FamilyMember | undefined>[] = [];
+    const seen = new Set<string>();
+    const addOpt = (opt: SmartSuggestOption<FamilyMember | undefined>) => {
+      const k = normalizeText(opt.value);
+      if (!k || seen.has(k)) return;
+      seen.add(k);
+      out.push(opt);
+    };
+    for (const m of [...members].sort((a, b) =>
+      a.fullName.localeCompare(b.fullName, 'pt', { sensitivity: 'base' })
+    )) {
+      addOpt({
+        value: m.fullName,
+        subtitle: `${m.memberCode || 'Membro'} · ${m.country || 'Angola'}`,
+        badge: m.residesInAngola ? 'Angola' : 'Diáspora',
+        photoUrl: m.photoUrl,
+        data: m,
+      });
+    }
+    for (const d of directory) {
+      if (d.status !== 'active' || d.profileCategory === 'amigo' || d.profileCategory === 'convidado') continue;
+      addOpt({
+        value: d.displayName,
+        subtitle: d.village ? `Conta · ${d.village}` : 'Conta registada',
+        badge: 'Conta',
+        photoUrl: d.photoUrl,
+      });
+    }
+    for (const c of contributions) {
+      addOpt({
+        value: c.memberName,
+        subtitle: `Registo anterior · ${c.country || c.originRegion}`,
+        badge: 'Histórico',
+      });
+    }
+    return out.sort((a, b) => a.value.localeCompare(b.value, 'pt', { sensitivity: 'base' }));
+  }, [members, directory, contributions]);
+
+  const beneficiaryOptions = useMemo<SmartSuggestOption[]>(() => {
+    const out: SmartSuggestOption[] = [];
+    const seen = new Set<string>();
+    const addOpt = (opt: SmartSuggestOption) => {
+      const k = normalizeText(opt.value);
+      if (!k || seen.has(k)) return;
+      seen.add(k);
+      out.push(opt);
+    };
+    for (const ex of expenses) {
+      addOpt({
+        value: ex.beneficiary,
+        subtitle: `Beneficiário anterior · ${ex.category}`,
+        badge: 'Histórico',
+      });
+    }
+    for (const opt of memberNameOptions) {
+      addOpt({
+        value: opt.value,
+        subtitle: opt.subtitle,
+        badge: opt.badge,
+        photoUrl: opt.photoUrl,
+      });
+    }
+    return out.sort((a, b) => a.value.localeCompare(b.value, 'pt', { sensitivity: 'base' }));
+  }, [expenses, memberNameOptions]);
+
+  const loanPartyOptions = useMemo<
+    SmartSuggestOption<{ memberId?: string; linkedUid?: string } | undefined>[]
+  >(() => {
+    const out: SmartSuggestOption<{ memberId?: string; linkedUid?: string } | undefined>[] = [];
+    const seen = new Set<string>();
+    const addOpt = (
+      opt: SmartSuggestOption<{ memberId?: string; linkedUid?: string } | undefined>
+    ) => {
+      const k = normalizeText(opt.value);
+      if (!k || seen.has(k)) return;
+      seen.add(k);
+      out.push(opt);
+    };
+    for (const m of members) {
+      addOpt({
+        value: m.fullName,
+        subtitle: `${m.memberCode || 'Membro'} · ${m.country || 'Angola'}`,
+        badge: 'Membro',
+        photoUrl: m.photoUrl,
+        data: { memberId: m.id, linkedUid: m.linkedUid },
+      });
+    }
+    for (const d of directory) {
+      if (d.status !== 'active') continue;
+      addOpt({
+        value: d.displayName,
+        subtitle: d.village ? `Conta · ${d.village}` : 'Conta registada',
+        badge: 'Conta',
+        photoUrl: d.photoUrl,
+        data: { linkedUid: d.uid },
+      });
+    }
+    for (const l of loans) {
+      addOpt({
+        value: l.partyName,
+        subtitle:
+          l.loanType === 'emprestimo_concedido'
+            ? 'Mutuário anterior'
+            : 'Credor anterior',
+        badge: 'Histórico',
+        data: { memberId: l.memberId, linkedUid: l.debtorUid },
+      });
+    }
+    return out.sort((a, b) => a.value.localeCompare(b.value, 'pt', { sensitivity: 'base' }));
+  }, [members, directory, loans]);
+
+  const enterpriseManagerOptions = useMemo<SmartSuggestOption[]>(() => {
+    const out: SmartSuggestOption[] = [];
+    const seen = new Set<string>();
+    const addOpt = (opt: SmartSuggestOption) => {
+      const k = normalizeText(opt.value);
+      if (!k || seen.has(k)) return;
+      seen.add(k);
+      out.push(opt);
+    };
+    for (const ent of enterprises) {
+      addOpt({
+        value: ent.managerName,
+        subtitle: `Gestor · ${ent.name}`,
+        badge: 'Histórico',
+      });
+    }
+    for (const opt of memberNameOptions) {
+      addOpt({
+        value: opt.value,
+        subtitle: opt.subtitle,
+        badge: opt.badge,
+        photoUrl: opt.photoUrl,
+      });
+    }
+    return out.sort((a, b) => a.value.localeCompare(b.value, 'pt', { sensitivity: 'base' }));
+  }, [enterprises, memberNameOptions]);
+
+  const contribSearchOptions = useMemo<SmartSuggestOption[]>(
+    () =>
+      memberReportRows.map((mr) => ({
+        value: mr.displayName,
+        subtitle: `${mr.contributionCount} contrib. · ${formatAOA(mr.totalContributedAOA)}`,
+        badge: mr.totalMeetings > 0 ? `${mr.attendancePct}% pres.` : undefined,
+      })),
+    [memberReportRows]
+  );
+
+  const canViewTreasuryContent =
+    canManageTreasury || (personalSummary.isContributor && !isAccessRevoked);
+
   const filteredContributions = useMemo(
     () =>
       filterContributions(contributions, members, {
@@ -784,6 +1048,10 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
   const handleAddContribution = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canManageTreasury) {
+      setActionError('Apenas Administradores e Mais Velhos podem registar contribuições na caixa.');
+      return;
+    }
     setActionError(null);
     setActionSuccess(null);
     const numeric = Number(cAmount);
@@ -802,7 +1070,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       const amountAOA = Math.round(numeric * RATES_TO_AOA[cCurrency]);
       const linkedEvent = cEventId ? events.find((ev) => ev.id === cEventId) : undefined;
       const contribId = makeSafeId('cnt');
-      const statusVal = isTreasurer ? 'confirmed' : 'pending';
+      const statusVal = 'confirmed';
       const plainPayload: Record<string, unknown> = {
         familyId: FAMILY_ID,
         ...(cMemberId ? { memberId: cMemberId } : {}),
@@ -880,7 +1148,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   };
 
   const handleConfirmContribution = async (contrib: Contribution) => {
-    if (!isTreasurer) return;
+    if (!canManageTreasury) return;
     setActionError(null);
     try {
       const isLiveOnline =
@@ -921,7 +1189,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
   const handleAddExpense = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isTreasurer) return;
+    if (!canManageTreasury) return;
     setActionError(null);
     setActionSuccess(null);
     const numeric = Number(eAmount);
@@ -1006,7 +1274,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   };
 
   const handleMarkExpensePaid = async (expense: Expense) => {
-    if (!isTreasurer || expense.status === 'paid') return;
+    if (!canManageTreasury || expense.status === 'paid') return;
     setActionError(null);
     try {
       const isLiveOnline =
@@ -1047,7 +1315,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
   const handleAddEnterprise = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isTreasurer) return;
+    if (!canManageTreasury) return;
     setActionError(null);
     setActionSuccess(null);
     const numeric = Number(entAnnual || 0);
@@ -1122,7 +1390,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
   const handleAddLoan = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isTreasurer) return;
+    if (!canManageTreasury) return;
     setActionError(null);
     setActionSuccess(null);
 
@@ -1422,7 +1690,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
   const handleRecordSettlement = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isTreasurer || !settlingLoan) return;
+    if (!canManageTreasury || !settlingLoan) return;
     setSettlementError(null);
     setActionError(null);
 
@@ -1725,7 +1993,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   // SUPER ADMIN: Edit & Delete Handlers across Treasury Records
   // =========================================================================
   const openEditContribModal = (c: Contribution) => {
-    if (!isSuperAdmin) return;
+    if (!canManageTreasury) return;
     setEditingContrib(c);
     setEcMemberName(c.memberName);
     setEcRegion(c.originRegion);
@@ -1744,7 +2012,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
   const handleSaveEditContrib = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isSuperAdmin || !editingContrib) return;
+    if (!canManageTreasury || !editingContrib) return;
     const numeric = Number(ecAmount);
     const cleanName = sanitizeField(ecMemberName, FIELD_LIMITS.fullName);
     const cleanOrigin = sanitizeField(ecFundOrigin, FIELD_LIMITS.fundOrigin);
@@ -1851,7 +2119,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   };
 
   const openEditExpenseModal = (ex: Expense) => {
-    if (!isSuperAdmin) return;
+    if (!canManageTreasury) return;
     setEditingExpense(ex);
     setEeTitle(ex.title);
     setEeCategory(ex.category);
@@ -1866,7 +2134,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
   const handleSaveEditExpense = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isSuperAdmin || !editingExpense) return;
+    if (!canManageTreasury || !editingExpense) return;
     const numeric = Number(eeAmount);
     const cleanTitle = sanitizeField(eeTitle, 140);
     const cleanBen = sanitizeField(eeBeneficiary, 140);
@@ -1952,7 +2220,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   };
 
   const openEditLoanModal = (loan: FamilyLoan) => {
-    if (!isSuperAdmin) return;
+    if (!canManageTreasury) return;
     setEditingLoan(loan);
     setElType(loan.loanType);
     setElPartyName(loan.partyName);
@@ -1971,7 +2239,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
   const handleSaveEditLoan = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isSuperAdmin || !editingLoan) return;
+    if (!canManageTreasury || !editingLoan) return;
     const cleanParty = sanitizeField(elPartyName, 140);
     const cleanPurpose = sanitizeField(elPurpose, 200);
     const cleanOrigin = sanitizeField(elFundOrigin, FIELD_LIMITS.fundOrigin);
@@ -2080,7 +2348,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   };
 
   const openEditSettlementModal = (loan: FamilyLoan, st: LoanSettlement) => {
-    if (!isSuperAdmin) return;
+    if (!canManageTreasury) return;
     setEditingSettlement({ loan, settlement: st });
     setEsAmount(String(st.amountAOA));
     setEsDate(st.date);
@@ -2122,7 +2390,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
   const handleSaveEditSettlement = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isSuperAdmin || !editingSettlement) return;
+    if (!canManageTreasury || !editingSettlement) return;
     const { loan, settlement } = editingSettlement;
     const numeric = Number(esAmount);
     if (Number.isNaN(numeric) || numeric <= 0) {
@@ -2228,7 +2496,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   };
 
   const openEditEnterpriseModal = (ent: FamilyEnterprise) => {
-    if (!isSuperAdmin) return;
+    if (!canManageTreasury) return;
     setEditingEnterprise(ent);
     setEentName(ent.name);
     setEentSector(ent.sector);
@@ -2243,7 +2511,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
   const handleSaveEditEnterprise = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isSuperAdmin || !editingEnterprise) return;
+    if (!canManageTreasury || !editingEnterprise) return;
     const numeric = Number(eentAnnual || 0);
     const cleanName = sanitizeField(eentName, 140);
     const cleanSector = sanitizeField(eentSector || 'Comércio & Serviços', 80);
@@ -2327,7 +2595,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   };
 
   const handleConfirmPendingDelete = async () => {
-    if (!isSuperAdmin || !pendingDelete) return;
+    if (!canManageTreasury || !pendingDelete) return;
     const target = pendingDelete;
     setSaving(true);
     setActionError(null);
@@ -2525,7 +2793,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     );
   }
 
-  if (isAccessRevoked) {
+  if (!canViewTreasuryContent) {
     return (
       <div className="space-y-6 max-w-2xl mx-auto">
         <div className="bg-white border border-amber-200 rounded-2xl p-8 text-center space-y-4">
@@ -2533,105 +2801,19 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             <ShieldAlert className="w-7 h-7" />
           </div>
           <h2 className="text-xl font-bold text-[#0A2E6E]">
-            Visualização da Caixa Temporariamente Revogada
+            {isAccessRevoked
+              ? 'Visualização da Caixa Temporariamente Revogada'
+              : 'Acesso Reservado a Membros Contribuintes'}
           </h2>
           <p className="text-sm text-slate-600 leading-relaxed">
-            O Administrador Geral suspendeu a visualização dos saldos gerais, dívidas e despesas da Caixa da Família para a sua conta porque não constam contribuições ativas recentes.
+            {isAccessRevoked
+              ? 'O Administrador Geral suspendeu a visualização dos saldos gerais, dívidas, despesas e contribuições da Caixa da Família para a sua conta.'
+              : 'Não existem contribuições registadas em seu nome na Caixa da Família. Para garantir a transparência entre contribuintes, nenhuma informação financeira é exibida até que um Administrador ou Mais Velho registe a sua primeira contribuição.'}
           </p>
           <p className="text-xs text-slate-500">
-            Assim que retomar as suas contribuições familiares, o Administrador Geral poderá restaurar a visualização completa. Pode enviar abaixo um novo comprovativo de contribuição.
+            Apenas Administradores Gerais e Mais Velhos podem registar ou editar informações da Caixa. Contacte a administração da família para regularizar ou atualizar o seu estado.
           </p>
-          <div className="pt-2 flex justify-center">
-            <button
-              type="button"
-              onClick={() => setShowContribForm((v) => !v)}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E]"
-            >
-              <Plus className="w-4 h-4" />
-              <span>{showContribForm ? 'Fechar Formulário' : 'Enviar Comprovativo de Contribuição'}</span>
-            </button>
-          </div>
         </div>
-
-        {actionError && (
-          <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-xl text-xs font-medium">
-            {actionError}
-          </div>
-        )}
-        {actionSuccess && (
-          <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 px-4 py-3 rounded-xl text-xs font-medium">
-            {actionSuccess}
-          </div>
-        )}
-
-        {showContribForm && (
-          <form
-            onSubmit={handleAddContribution}
-            className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 sm:grid-cols-2 gap-4"
-          >
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Nome do Contribuinte *
-              </label>
-              <input
-                type="text"
-                value={cMemberName || currentUserName}
-                onChange={(e) => setCMemberName(e.target.value)}
-                maxLength={FIELD_LIMITS.fullName}
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                required
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Valor ({cCurrency}) *
-              </label>
-              <input
-                type="number"
-                min="1"
-                step="any"
-                value={cAmount}
-                onChange={(e) => setCAmount(e.target.value)}
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
-                required
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Origem / Referência
-              </label>
-              <input
-                type="text"
-                value={cFundOrigin}
-                onChange={(e) => setCFundOrigin(e.target.value)}
-                maxLength={FIELD_LIMITS.fundOrigin}
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                required
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Data *
-              </label>
-              <input
-                type="date"
-                value={cDate}
-                onChange={(e) => setCDate(e.target.value)}
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                required
-              />
-            </div>
-            <div className="sm:col-span-2 flex justify-end gap-2">
-              <button
-                type="submit"
-                disabled={saving}
-                className="px-5 py-2 text-xs font-semibold bg-[#155EEF] text-white rounded-lg hover:bg-[#0A2E6E]"
-              >
-                {saving ? 'A enviar...' : 'Enviar Comprovativo'}
-              </button>
-            </div>
-          </form>
-        )}
       </div>
     );
   }
@@ -2659,6 +2841,8 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                 enterprises,
                 settings,
                 loans,
+                treasuryReportMode: reportMode,
+                treasuryMemberRows: memberReportRows,
               });
             } else {
               onRequestFileAccess();
@@ -2924,18 +3108,18 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           )}
         </div>
 
-        {tab === 'contributions' && (
+        {tab === 'contributions' && canManageTreasury && (
           <button
             type="button"
             onClick={() => setShowContribForm(!showContribForm)}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E] whitespace-nowrap"
           >
             <Plus className="w-4 h-4" />
-            <span>{isTreasurer ? 'Registar Contribuição' : 'Enviar Comprovativo'}</span>
+            <span>Registar Contribuição</span>
           </button>
         )}
 
-        {tab === 'expenses' && isTreasurer && (
+        {tab === 'expenses' && canManageTreasury && (
           <button
             type="button"
             onClick={() => setShowExpenseForm(!showExpenseForm)}
@@ -2946,7 +3130,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           </button>
         )}
 
-        {tab === 'loans' && isTreasurer && (
+        {tab === 'loans' && canManageTreasury && (
           <button
             type="button"
             onClick={() => {
@@ -2963,7 +3147,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           </button>
         )}
 
-        {tab === 'enterprises' && isTreasurer && (
+        {tab === 'enterprises' && canManageTreasury && (
           <button
             type="button"
             onClick={() => setShowEntForm(!showEntForm)}
@@ -2978,7 +3162,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       {/* CONTRIBUTIONS TAB */}
       {tab === 'contributions' && (
         <div className="space-y-4">
-          {showContribForm && (
+          {showContribForm && canManageTreasury && (
             <form
               onSubmit={handleAddContribution}
               className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 sm:grid-cols-3 gap-4"
@@ -3004,12 +3188,32 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Nome do Contribuinte *
                 </label>
-                <input
-                  type="text"
+                <SmartSuggestInput<FamilyMember | undefined>
                   value={cMemberName}
-                  onChange={(e) => setCMemberName(e.target.value)}
+                  onChange={(val) => {
+                    setCMemberName(val);
+                    const exact = members.find(
+                      (m) => normalizeText(m.fullName) === normalizeText(val)
+                    );
+                    if (exact) {
+                      setCMemberId(exact.id);
+                      setCRegion(exact.residesInAngola ? 'Angola' : 'Diaspora');
+                      setCCountry(exact.country || (exact.residesInAngola ? 'Angola' : ''));
+                    } else {
+                      setCMemberId('');
+                    }
+                  }}
+                  options={memberNameOptions}
+                  onSelectOption={(opt) => {
+                    if (opt.data) {
+                      setCMemberId(opt.data.id);
+                      setCRegion(opt.data.residesInAngola ? 'Angola' : 'Diaspora');
+                      setCCountry(opt.data.country || (opt.data.residesInAngola ? 'Angola' : ''));
+                    }
+                  }}
+                  headerLabel="Membros e contribuintes registados"
+                  placeholder="Escreva para filtrar sugestões..."
                   maxLength={FIELD_LIMITS.fullName}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   required
                 />
               </div>
@@ -3191,6 +3395,30 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                 <span>Filtrar Contribuições da Caixa</span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 border border-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => setReportMode('summary')}
+                    className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
+                      reportMode === 'summary'
+                        ? 'bg-[#0A2E6E] text-white shadow-xs'
+                        : 'text-slate-600 hover:text-[#0A2E6E]'
+                    }`}
+                  >
+                    Resumo (A-Z)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReportMode('detailed')}
+                    className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
+                      reportMode === 'detailed'
+                        ? 'bg-[#0A2E6E] text-white shadow-xs'
+                        : 'text-slate-600 hover:text-[#0A2E6E]'
+                    }`}
+                  >
+                    Detalhado
+                  </button>
+                </div>
                 <button
                   type="button"
                   onClick={() => setShowMemberSummaryPanel((v) => !v)}
@@ -3198,21 +3426,25 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                 >
                   <Eye className="w-3.5 h-3.5" />
                   <span>
-                    {showMemberSummaryPanel ? 'Ocultar Resumo por Membro' : `Ver Totais por Membro (${memberSummaries.length})`}
+                    {showMemberSummaryPanel ? 'Ocultar Resumo' : `Ver Resumo (${memberReportRows.length})`}
                   </span>
                 </button>
                 <button
                   type="button"
                   onClick={() =>
                     downloadCsvFile(
-                      `Contribuicoes_Caixa_${new Date().toISOString().slice(0, 10)}.csv`,
-                      buildContributionsCsv(filteredContributions)
+                      reportMode === 'summary'
+                        ? `Resumo_Caixa_Membros_${new Date().toISOString().slice(0, 10)}.csv`
+                        : `Contribuicoes_Caixa_${new Date().toISOString().slice(0, 10)}.csv`,
+                      reportMode === 'summary'
+                        ? buildTreasurySummaryCsv(memberReportRows)
+                        : buildContributionsCsv(filteredContributions)
                     )
                   }
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-emerald-200 bg-emerald-50 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
                 >
                   <FileSpreadsheet className="w-3.5 h-3.5" />
-                  <span>Exportar CSV</span>
+                  <span>{reportMode === 'summary' ? 'CSV Resumo' : 'CSV Detalhado'}</span>
                 </button>
                 {(cMemberFilterKey !== 'all' ||
                   cSearch ||
@@ -3244,16 +3476,15 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={cSearch}
-                  onChange={(e) => setCSearch(e.target.value)}
-                  placeholder="Pesquisar membro, origem, ref..."
-                  className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg"
-                />
-              </div>
+              <SmartSuggestInput
+                value={cSearch}
+                onChange={setCSearch}
+                options={contribSearchOptions}
+                icon={<Search className="w-3.5 h-3.5" />}
+                headerLabel="Filtrar por membro registado"
+                placeholder="Pesquisar membro, origem, ref..."
+                inputClassName="py-1.5 text-xs"
+              />
               <select
                 value={cMemberFilterKey}
                 onChange={(e) => setCMemberFilterKey(e.target.value)}
@@ -3273,12 +3504,14 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               >
                 <option value="all">Todas as Categorias</option>
                 <option value="Quota Mensal">Quota Mensal</option>
-                <option value="Projeto Comunitario">Projeto Comunitário</option>
-                <option value="Fundo Emergencia">Fundo de Emergência</option>
-                <option value="Apoio Educacional">Apoio Educacional</option>
-                <option value="Contribuicao Empresa">Contribuição Empresa</option>
+                <option value="Fundo Aldeia Tanga">Fundo Aldeia Tanga</option>
+                <option value="Fundo Solidario">Fundo Solidário</option>
+                <option value="Fundo Educacao">Fundo Educação</option>
+                <option value="Empresa Familiar">Empresa Familiar</option>
+                <option value="Doacao Especial">Doação Especial</option>
                 <option value="Receita de Evento">Receita de Evento</option>
-                <option value="Reembolso Emprestimo">Reembolso Empréstimo</option>
+                <option value="Liquidacao Emprestimo">Liquidação de Empréstimo</option>
+                <option value="Emprestimo Recebido">Empréstimo Recebido</option>
               </select>
               <div className="grid grid-cols-2 gap-2">
                 <select
@@ -3353,16 +3586,16 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             </div>
           </div>
 
-          {/* Per-Member Contribution Totals Table */}
-          {showMemberSummaryPanel && memberSummaries.length > 0 && (
+          {/* Per-Member Contribution & Meeting Attendance Summary Table (Alphabetical) */}
+          {(showMemberSummaryPanel || reportMode === 'summary') && memberReportRows.length > 0 && (
             <div className="bg-white border border-[#DCE6F5] rounded-xl overflow-hidden">
               <div className="px-4 py-3 bg-[#F8FAFF] border-b border-[#DCE6F5] flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs sm:text-sm font-bold text-[#0A2E6E]">
-                    Contribuições Consolidadas por Membro ({memberSummaries.length})
+                    Resumo por Membro — Ordem Alfabética ({memberReportRows.length})
                   </h3>
                   <p className="text-[11px] text-slate-500">
-                    Clique em qualquer membro para filtrar instantaneamente o extrato abaixo.
+                    Total contribuído, número de contribuições e assiduidade nas reuniões da família. Clique num membro para filtrar os movimentos detalhados.
                   </p>
                 </div>
                 {cMemberFilterKey !== 'all' && (
@@ -3375,69 +3608,103 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                   </button>
                 )}
               </div>
-              <div className="overflow-x-auto max-h-72">
+              <div className={`overflow-x-auto ${reportMode === 'detailed' ? 'max-h-72' : ''}`}>
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                      <th className="py-2.5 px-4">Membro Contribuinte</th>
-                      <th className="py-2.5 px-3">Região</th>
-                      <th className="py-2.5 px-3">Última Data</th>
-                      <th className="py-2.5 px-3 text-right">Registos</th>
-                      <th className="py-2.5 px-4 text-right">Confirmado (Kz)</th>
-                      <th className="py-2.5 px-4 text-right">Pendente (Kz)</th>
-                      <th className="py-2.5 px-4 text-right">Filtro</th>
+                      <th className="py-2.5 px-4">Membro (A-Z)</th>
+                      <th className="py-2.5 px-3 text-right">Total Contribuído</th>
+                      <th className="py-2.5 px-3 text-right">Confirmado</th>
+                      <th className="py-2.5 px-3 text-center">Nº Contrib.</th>
+                      <th className="py-2.5 px-3 text-center">Reuniões</th>
+                      <th className="py-2.5 px-3 text-center">Assiduidade</th>
+                      <th className="py-2.5 px-4">Última Data</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {memberSummaries.map((ms) => {
-                      const activeRow = cMemberFilterKey === ms.memberKey;
-                      return (
-                        <tr
-                          key={ms.memberKey}
-                          onClick={() =>
-                            setCMemberFilterKey(activeRow ? 'all' : ms.memberKey)
-                          }
-                          className={`cursor-pointer transition-colors ${
-                            activeRow ? 'bg-blue-50/80' : 'hover:bg-slate-50'
-                          }`}
-                        >
-                          <td className="py-2.5 px-4 font-bold text-[#0A2E6E]">
-                            {ms.displayName}
-                            {ms.treasuryAccessRevoked && (
-                              <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">
-                                Acesso Revogado
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-600">
-                            {ms.regions.join(', ') || '—'}
-                          </td>
-                          <td className="py-2.5 px-3 font-mono text-slate-500 tabular-nums">
-                            {ms.lastDate || '—'}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                            {ms.count}
-                          </td>
-                          <td className="py-2.5 px-4 text-right font-mono font-bold text-emerald-700 tabular-nums">
-                            {formatAOA(ms.confirmedAOA)}
-                          </td>
-                          <td className="py-2.5 px-4 text-right font-mono text-amber-700 tabular-nums">
-                            {ms.pendingAOA > 0 ? formatAOA(ms.pendingAOA) : '—'}
-                          </td>
-                          <td className="py-2.5 px-4 text-right">
-                            <span className="text-[11px] font-semibold text-[#155EEF]">
-                              {activeRow ? 'Selecionado' : 'Filtrar'}
-                            </span>
-                          </td>
-                        </tr>
-                      );
-                    })}
+                    {memberReportRows
+                      .filter((mr) => {
+                        if (!cSearch.trim()) return true;
+                        return normalizeText(mr.displayName).includes(normalizeText(cSearch));
+                      })
+                      .map((mr) => {
+                        const activeRow = cMemberFilterKey === mr.memberKey;
+                        return (
+                          <tr
+                            key={mr.memberKey}
+                            onClick={() => {
+                              setCMemberFilterKey(activeRow ? 'all' : mr.memberKey);
+                              if (reportMode === 'summary' && !activeRow) {
+                                setReportMode('detailed');
+                              }
+                            }}
+                            className={`cursor-pointer transition-colors ${
+                              activeRow ? 'bg-blue-50/80' : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <td className="py-2.5 px-4 font-bold text-[#0A2E6E]">
+                              {mr.displayName}
+                              {mr.treasuryAccessRevoked && (
+                                <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">
+                                  Revogado
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono font-bold text-[#0A2E6E] tabular-nums whitespace-nowrap">
+                              {formatAOA(mr.totalContributedAOA)}
+                              {mr.pendingAOA > 0 && (
+                                <div className="text-[10px] font-normal text-amber-700">
+                                  Pend.: {formatAOA(mr.pendingAOA)}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono text-emerald-700 tabular-nums whitespace-nowrap">
+                              {formatAOA(mr.confirmedAOA)}
+                            </td>
+                            <td className="py-2.5 px-3 text-center font-mono tabular-nums font-semibold">
+                              {mr.contributionCount}
+                            </td>
+                            <td className="py-2.5 px-3 text-center font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                              {mr.totalMeetings > 0
+                                ? `${mr.meetingsAttended} / ${mr.totalMeetings}`
+                                : '—'}
+                            </td>
+                            <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                              {mr.totalMeetings > 0 ? (
+                                <div className="inline-flex items-center gap-1.5">
+                                  <div className="w-12 h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                                    <div
+                                      className={`h-full rounded-full ${
+                                        mr.attendancePct >= 75
+                                          ? 'bg-emerald-600'
+                                          : mr.attendancePct >= 40
+                                          ? 'bg-amber-500'
+                                          : 'bg-rose-500'
+                                      }`}
+                                      style={{ width: `${Math.min(100, mr.attendancePct)}%` }}
+                                    />
+                                  </div>
+                                  <span className="font-mono font-semibold text-slate-700 tabular-nums">
+                                    {mr.attendancePct}%
+                                  </span>
+                                </div>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-4 font-mono text-slate-500 tabular-nums whitespace-nowrap">
+                              {mr.lastContributionDate || '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
                   </tbody>
                 </table>
               </div>
             </div>
           )}
 
+          {reportMode === 'detailed' && (
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
@@ -3498,7 +3765,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                       </td>
                       <td className="py-3 px-4 text-right">
                         <div className="inline-flex items-center justify-end gap-1.5">
-                          {c.status === 'pending' && isTreasurer && (
+                          {c.status === 'pending' && canManageTreasury && (
                             <button
                               type="button"
                               onClick={() => void handleConfirmContribution(c)}
@@ -3508,12 +3775,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                               <span>Confirmar</span>
                             </button>
                           )}
-                          {isSuperAdmin && (
+                          {canManageTreasury && (
                             <>
                               <button
                                 type="button"
                                 onClick={() => openEditContribModal(c)}
-                                title="Editar contribuição (Admin)"
+                                title="Editar contribuição (Admin / Mais Velho)"
                                 className="p-1.5 rounded-md text-slate-500 hover:text-[#155EEF] hover:bg-blue-50"
                               >
                                 <Edit3 className="w-3.5 h-3.5" />
@@ -3527,14 +3794,14 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                                     label: `${c.memberName} (${formatAOA(c.amountAOA)})`,
                                   })
                                 }
-                                title="Eliminar contribuição (Admin)"
+                                title="Eliminar contribuição (Admin / Mais Velho)"
                                 className="p-1.5 rounded-md text-slate-500 hover:text-red-600 hover:bg-red-50"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             </>
                           )}
-                          {!(c.status === 'pending' && isTreasurer) && !isSuperAdmin && (
+                          {!canManageTreasury && (
                             <span className="text-xs text-slate-400">—</span>
                           )}
                         </div>
@@ -3552,13 +3819,14 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               </table>
             </div>
           </div>
+          )}
         </div>
       )}
 
       {/* EXPENSES TAB */}
       {tab === 'expenses' && (
         <div className="space-y-4">
-          {showExpenseForm && isTreasurer && (
+          {showExpenseForm && canManageTreasury && (
             <form
               onSubmit={handleAddExpense}
               className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 sm:grid-cols-3 gap-4"
@@ -3613,12 +3881,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Beneficiário *
                 </label>
-                <input
-                  type="text"
+                <SmartSuggestInput
                   value={eBeneficiary}
-                  onChange={(e) => setEBeneficiary(e.target.value)}
+                  onChange={setEBeneficiary}
+                  options={beneficiaryOptions}
+                  headerLabel="Beneficiários e membros registados"
+                  placeholder="Escreva para filtrar sugestões..."
                   maxLength={140}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   required
                 />
               </div>
@@ -3745,16 +4014,15 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={eSearch}
-                  onChange={(e) => setESearch(e.target.value)}
-                  placeholder="Pesquisar gasto, beneficiário, notas..."
-                  className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg"
-                />
-              </div>
+              <SmartSuggestInput
+                value={eSearch}
+                onChange={setESearch}
+                options={beneficiaryOptions}
+                icon={<Search className="w-3.5 h-3.5" />}
+                headerLabel="Filtrar por beneficiário registado"
+                placeholder="Pesquisar gasto, beneficiário, notas..."
+                inputClassName="py-1.5 text-xs"
+              />
               <select
                 value={eCategoryFilter}
                 onChange={(e) => setECategoryFilter(e.target.value)}
@@ -3933,7 +4201,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                       </td>
                       <td className="py-3 px-4 text-right">
                         <div className="inline-flex items-center justify-end gap-1.5">
-                          {ex.status !== 'paid' && isTreasurer && (
+                          {ex.status !== 'paid' && canManageTreasury && (
                             <button
                               type="button"
                               onClick={() => void handleMarkExpensePaid(ex)}
@@ -3942,12 +4210,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                               Marcar Pago
                             </button>
                           )}
-                          {isSuperAdmin && (
+                          {canManageTreasury && (
                             <>
                               <button
                                 type="button"
                                 onClick={() => openEditExpenseModal(ex)}
-                                title="Editar despesa (Admin)"
+                                title="Editar despesa (Admin / Mais Velho)"
                                 className="p-1.5 rounded-md text-slate-500 hover:text-[#155EEF] hover:bg-blue-50"
                               >
                                 <Edit3 className="w-3.5 h-3.5" />
@@ -3961,14 +4229,14 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                                     label: `${ex.title} (${formatAOA(ex.amountAOA)})`,
                                   })
                                 }
-                                title="Eliminar despesa (Admin)"
+                                title="Eliminar despesa (Admin / Mais Velho)"
                                 className="p-1.5 rounded-md text-slate-500 hover:text-red-600 hover:bg-red-50"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             </>
                           )}
-                          {!(ex.status !== 'paid' && isTreasurer) && !isSuperAdmin && (
+                          {!canManageTreasury && (
                             <span className="text-xs text-slate-400">—</span>
                           )}
                         </div>
@@ -3992,7 +4260,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       {/* LOANS & DEBTS TAB */}
       {tab === 'loans' && (
         <div className="space-y-4">
-          {showLoanForm && isTreasurer && (
+          {showLoanForm && canManageTreasury && (
             <form
               onSubmit={handleAddLoan}
               className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 sm:grid-cols-3 gap-4"
@@ -4045,13 +4313,17 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                     ? 'Mutuário / Devedor (Quem recebe) *'
                     : 'Credor (A quem se deve) *'}
                 </label>
-                <input
-                  type="text"
+                <SmartSuggestInput<{ memberId?: string; linkedUid?: string } | undefined>
                   value={lPartyName}
-                  onChange={(e) => setLPartyName(e.target.value)}
-                  maxLength={140}
+                  onChange={setLPartyName}
+                  options={loanPartyOptions}
+                  onSelectOption={(opt) => {
+                    if (opt.data?.memberId) setLMemberId(opt.data.memberId);
+                    if (opt.data?.linkedUid) setLDebtorUid(opt.data.linkedUid);
+                  }}
+                  headerLabel="Membros e nomes registados"
                   placeholder="Nome completo ou entidade"
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  maxLength={140}
                   required
                 />
               </div>
@@ -4447,7 +4719,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {isTreasurer && loan.status !== 'settled' && (
+                      {canManageTreasury && loan.status !== 'settled' && (
                         <button
                           type="button"
                           onClick={() => openSettlementModal(loan)}
@@ -4470,7 +4742,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                           <ChevronDown className="w-3.5 h-3.5" />
                         )}
                       </button>
-                      {isSuperAdmin && (
+                      {canManageTreasury && (
                         <>
                           <button
                             type="button"
@@ -4592,7 +4864,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                                 <div className="font-mono font-bold text-emerald-700 tabular-nums">
                                   +{formatAOA(st.amountAOA)}
                                 </div>
-                                {isSuperAdmin && (
+                                {canManageTreasury && (
                                   <>
                                     <button
                                       type="button"
@@ -4642,7 +4914,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       {/* ENTERPRISES TAB */}
       {tab === 'enterprises' && (
         <div className="space-y-4">
-          {showEntForm && isTreasurer && (
+          {showEntForm && canManageTreasury && (
             <form
               onSubmit={handleAddEnterprise}
               className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 sm:grid-cols-3 gap-4"
@@ -4678,12 +4950,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Gestor Responsável *
                 </label>
-                <input
-                  type="text"
+                <SmartSuggestInput
                   value={entManager}
-                  onChange={(e) => setEntManager(e.target.value)}
+                  onChange={setEntManager}
+                  options={enterpriseManagerOptions}
+                  headerLabel="Membros e gestores registados"
+                  placeholder="Escreva para filtrar sugestões..."
                   maxLength={120}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   required
                 />
               </div>
@@ -4777,7 +5050,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                         ? 'Em Planeamento'
                         : 'Pausada'}
                     </span>
-                    {isSuperAdmin && (
+                    {canManageTreasury && (
                       <>
                         <button
                           type="button"
@@ -5371,8 +5644,8 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         );
       })()}
 
-      {/* SUPER ADMIN EDIT CONTRIBUTION MODAL */}
-      {isSuperAdmin && editingContrib && (
+      {/* ADMIN / ELDER EDIT CONTRIBUTION MODAL */}
+      {canManageTreasury && editingContrib && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full p-6 space-y-4 shadow-xl my-6">
             <div className="flex items-start justify-between gap-2">
@@ -5388,11 +5661,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             <form onSubmit={handleSaveEditContrib} className="space-y-3">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Contribuinte *</label>
-                <input
-                  type="text"
+                <SmartSuggestInput<FamilyMember | undefined>
                   value={ecMemberName}
-                  onChange={(e) => setEcMemberName(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  onChange={setEcMemberName}
+                  options={memberNameOptions}
+                  headerLabel="Membros e contribuintes registados"
+                  maxLength={FIELD_LIMITS.fullName}
                   required
                 />
               </div>
@@ -5550,8 +5824,8 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         </div>
       )}
 
-      {/* SUPER ADMIN EDIT EXPENSE MODAL */}
-      {isSuperAdmin && editingExpense && (
+      {/* ADMIN / ELDER EDIT EXPENSE MODAL */}
+      {canManageTreasury && editingExpense && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full p-6 space-y-4 shadow-xl my-6">
             <div className="flex items-start justify-between gap-2">
@@ -5632,11 +5906,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Beneficiário *</label>
-                <input
-                  type="text"
+                <SmartSuggestInput
                   value={eeBeneficiary}
-                  onChange={(e) => setEeBeneficiary(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  onChange={setEeBeneficiary}
+                  options={beneficiaryOptions}
+                  headerLabel="Beneficiários e membros registados"
+                  maxLength={140}
                   required
                 />
               </div>
@@ -5685,8 +5960,8 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         </div>
       )}
 
-      {/* SUPER ADMIN EDIT LOAN MODAL */}
-      {isSuperAdmin && editingLoan && (
+      {/* ADMIN / ELDER EDIT LOAN MODAL */}
+      {canManageTreasury && editingLoan && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full p-6 space-y-4 shadow-xl my-6 max-h-[92vh] overflow-y-auto">
             <div className="flex items-start justify-between gap-2">
@@ -5727,11 +6002,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Mutuário / Credor *</label>
-                <input
-                  type="text"
+                <SmartSuggestInput<{ memberId?: string; linkedUid?: string } | undefined>
                   value={elPartyName}
-                  onChange={(e) => setElPartyName(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  onChange={setElPartyName}
+                  options={loanPartyOptions}
+                  headerLabel="Membros e nomes registados"
+                  maxLength={140}
                   required
                 />
               </div>
@@ -5855,8 +6131,8 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         </div>
       )}
 
-      {/* SUPER ADMIN EDIT SETTLEMENT MODAL */}
-      {isSuperAdmin && editingSettlement && (
+      {/* ADMIN / ELDER EDIT SETTLEMENT MODAL */}
+      {canManageTreasury && editingSettlement && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-6 space-y-4 shadow-xl my-6">
             <div className="flex items-start justify-between gap-2">
@@ -5949,8 +6225,8 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         </div>
       )}
 
-      {/* SUPER ADMIN EDIT ENTERPRISE MODAL */}
-      {isSuperAdmin && editingEnterprise && (
+      {/* ADMIN / ELDER EDIT ENTERPRISE MODAL */}
+      {canManageTreasury && editingEnterprise && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full p-6 space-y-4 shadow-xl my-6">
             <div className="flex items-start justify-between gap-2">
@@ -6001,11 +6277,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Gestor *</label>
-                  <input
-                    type="text"
+                  <SmartSuggestInput
                     value={eentManager}
-                    onChange={(e) => setEentManager(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    onChange={setEentManager}
+                    options={enterpriseManagerOptions}
+                    headerLabel="Membros e gestores registados"
+                    maxLength={120}
                     required
                   />
                 </div>
@@ -6072,8 +6349,8 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         </div>
       )}
 
-      {/* SUPER ADMIN DELETE CONFIRMATION MODAL */}
-      {isSuperAdmin && pendingDelete && (
+      {/* ADMIN / ELDER DELETE CONFIRMATION MODAL */}
+      {canManageTreasury && pendingDelete && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-6 space-y-4 shadow-xl">
             <h3 className="text-lg font-bold text-red-700">Confirmar Eliminação</h3>

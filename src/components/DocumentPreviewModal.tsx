@@ -135,6 +135,32 @@ function buildInitialDraft(
   }
 
   if (payload.kind === 'treasury') {
+    const mode = payload.treasuryReportMode || 'detailed';
+    const memberRows = [...(payload.treasuryMemberRows || [])].sort((a, b) =>
+      a.displayName.localeCompare(b.displayName, 'pt', { sensitivity: 'base' })
+    );
+
+    if (mode === 'summary') {
+      const rows: EditablePreviewRow[] = memberRows.map((mr) => ({
+        id: `summary:${mr.memberKey}`,
+        title: mr.displayName,
+        subtitle:
+          mr.totalMeetings > 0
+            ? `${mr.contributionCount} contrib. · ${mr.meetingsAttended}/${mr.totalMeetings} reuniões (${mr.attendancePct}%)`
+            : `${mr.contributionCount} contrib. · Sem reuniões registadas`,
+        meta: formatAOA(mr.totalContributedAOA),
+        note: mr.lastContributionDate ? `Última: ${mr.lastContributionDate}` : 'Ordem alfabética',
+      }));
+      return {
+        kind: 'treasury',
+        documentTitle: 'Relatório Resumo da Caixa da Família',
+        documentSubtitle:
+          'Resumo Alfabético por Membro: Contribuições Totais, Nº de Contribuições & Assiduidade em Reuniões',
+        rows,
+        photos: [],
+      };
+    }
+
     const contributions = payload.contributions || [];
     const expenses = payload.expenses || [];
     const loans = payload.loans || [];
@@ -178,7 +204,7 @@ function buildInitialDraft(
 
     return {
       kind: 'treasury',
-      documentTitle: 'Relatório Financeiro da Caixa da Família',
+      documentTitle: 'Relatório Detalhado da Caixa da Família',
       documentSubtitle:
         'Contribuições (Angola & Diáspora), Origens de Valores, Gastos, Empréstimos, Juros & Empresas',
       rows,
@@ -673,8 +699,21 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
     Record<string, Array<{ id: string; authorName: string; text: string; createdAt?: unknown }>>
   >({});
   const [activeTab, setActiveTab] = useState<'preview' | 'edit' | 'photos'>('preview');
+  const [treasuryMode, setTreasuryMode] = useState<'summary' | 'detailed'>('detailed');
   const [generating, setGenerating] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const handleSwitchTreasuryMode = (nextMode: 'summary' | 'detailed') => {
+    if (!payload || payload.kind !== 'treasury' || nextMode === treasuryMode) return;
+    setTreasuryMode(nextMode);
+    const nextDraft = buildInitialDraft(
+      { ...payload, treasuryReportMode: nextMode },
+      eventCommentsCache,
+      postCommentsCache
+    );
+    setOriginalDraft(nextDraft);
+    setDraft(nextDraft);
+  };
 
   useEffect(() => {
     if (!payload) {
@@ -688,6 +727,7 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
     setLoadingInitial(true);
     setErrorMsg(null);
     setActiveTab('preview');
+    setTreasuryMode(payload.treasuryReportMode || 'detailed');
 
     const loadCommentsAndInit = async () => {
       try {
@@ -833,7 +873,11 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
           payload.enterprises || [],
           payload.settings,
           payload.loans || [],
-          draft
+          draft,
+          {
+            reportMode: treasuryMode,
+            memberReportRows: payload.treasuryMemberRows,
+          }
         );
       } else if (payload.kind === 'history') {
         await generateHistoryEventsPDF(
@@ -1003,9 +1047,36 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
             </button>
           </div>
 
-          <p className="text-[11px] text-slate-600">
-            Pode editar textos, legendas e comentários ou remover registos e fotos antes de gerar o PDF.
-          </p>
+          {payload.kind === 'treasury' ? (
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-white border border-[#DCE6F5]">
+              <button
+                type="button"
+                onClick={() => handleSwitchTreasuryMode('summary')}
+                className={`px-3 py-1 rounded-md text-xs font-bold transition-colors ${
+                  treasuryMode === 'summary'
+                    ? 'bg-[#0A2E6E] text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                Resumo Alfabético
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSwitchTreasuryMode('detailed')}
+                className={`px-3 py-1 rounded-md text-xs font-bold transition-colors ${
+                  treasuryMode === 'detailed'
+                    ? 'bg-[#0A2E6E] text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                Detalhado
+              </button>
+            </div>
+          ) : (
+            <p className="text-[11px] text-slate-600">
+              Pode editar textos, legendas e comentários ou remover registos e fotos antes de gerar o PDF.
+            </p>
+          )}
         </div>
 
         {/* Body Content */}

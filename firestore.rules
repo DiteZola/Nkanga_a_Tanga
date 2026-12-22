@@ -76,10 +76,6 @@ service cloud.firestore {
       return isAdmin() || (isActive() && userDoc().get('role', '') in ['super_admin', 'elder', 'secretary']);
     }
 
-    function isTreasurer() {
-      return isAdmin() || (isActive() && userDoc().get('role', '') in ['super_admin', 'elder', 'treasurer']);
-    }
-
     function touchesTreasuryRevocation() {
       return incoming().diff(existing()).affectedKeys().hasAny([
         'treasuryAccessRevoked',
@@ -420,37 +416,36 @@ service cloud.firestore {
     match /contributions/{contributionId} {
       allow get: if isCore() && (resource == null || isFamily(existing()));
       allow list: if isCore() && isFamily(existing());
-      allow create: if isCore() && isFamily(incoming()) && incoming().recordedBy == request.auth.uid &&
-        (isTreasurer() || incoming().status == 'pending');
-      allow update, delete: if isTreasurer();
+      allow create, update: if isElder() && isFamily(incoming());
+      allow delete: if isElder();
     }
 
     match /expenses/{expenseId} {
       allow get: if isCore() && (resource == null || isFamily(existing()));
       allow list: if isCore() && isFamily(existing());
-      allow create, update: if isTreasurer() && isFamily(incoming());
-      allow delete: if isAdmin();
+      allow create, update: if isElder() && isFamily(incoming());
+      allow delete: if isElder();
     }
 
     match /loans/{loanId} {
       allow get: if isCore() && (resource == null || isFamily(existing()));
       allow list: if isCore() && isFamily(existing());
-      allow create, update: if isTreasurer() && isFamily(incoming());
-      allow delete: if isAdmin();
+      allow create, update: if isElder() && isFamily(incoming());
+      allow delete: if isElder();
 
       match /settlements/{settlementId} {
         allow get: if isCore() && exists(/databases/$(database)/documents/loans/$(loanId)) && (resource == null || isFamily(existing()));
         allow list: if isCore() && exists(/databases/$(database)/documents/loans/$(loanId)) && isFamily(existing());
-        allow create, update: if isTreasurer() && isFamily(incoming());
-        allow delete: if isAdmin();
+        allow create, update: if isElder() && isFamily(incoming());
+        allow delete: if isElder();
       }
     }
 
     match /enterprises/{enterpriseId} {
       allow get: if isCore() && (resource == null || isFamily(existing()));
       allow list: if isCore() && isFamily(existing());
-      allow create, update: if isTreasurer() && isFamily(incoming());
-      allow delete: if isAdmin();
+      allow create, update: if isElder() && isFamily(incoming());
+      allow delete: if isElder();
     }
 
     match /traditionalDiseases/{diseaseId} {

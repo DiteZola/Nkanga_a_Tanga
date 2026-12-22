@@ -104,6 +104,7 @@ let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let autoSyncAttempt = 0;
 let initializedListeners = false;
 let replayingInFlight = false;
+let replayQueuedAfterCurrent = false;
 
 const AUTO_SYNC_RETRY_DELAYS_MS = [1800, 3500, 7000, 15000] as const;
 
@@ -417,7 +418,11 @@ async function executeReplayOp(op: OfflineReplayOperation, currentUid: string): 
 
 export async function replayOfflineMutationsNow(): Promise<number> {
   await hydrateReplayQueueFromIDB();
-  if (replayingInFlight || replayOps.length === 0) return 0;
+  if (replayingInFlight) {
+    replayQueuedAfterCurrent = true;
+    return 0;
+  }
+  if (replayOps.length === 0) return 0;
   if (typeof navigator !== 'undefined' && !navigator.onLine) return 0;
 
   replayingInFlight = true;
@@ -544,10 +549,21 @@ export async function replayOfflineMutationsNow(): Promise<number> {
       `${syncedCount} registo(s) guardado(s) offline foram sincronizados com o Firebase.`,
       'synced'
     );
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('nkanga-sync-completed', { detail: { syncedCount } })
+      );
+    }
   }
   const activeRemaining = replayOps.filter((op) => !op.failedPermanent).length;
   syncStateValue = activeRemaining === 0 ? 'synced' : 'idle';
   notify();
+  if (replayQueuedAfterCurrent) {
+    replayQueuedAfterCurrent = false;
+    if (hasPendingSyncWork() && (typeof navigator === 'undefined' || navigator.onLine)) {
+      scheduleAutoSync(250);
+    }
+  }
   return syncedCount;
 }
 
