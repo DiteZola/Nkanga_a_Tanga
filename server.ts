@@ -413,7 +413,11 @@ async function startServer() {
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
-    if (fs.existsSync(docsDir) && fs.existsSync(path.resolve(docsDir, 'index.html'))) {
+    const hasDist = fs.existsSync(distDir) && fs.existsSync(path.resolve(distDir, 'index.html'));
+    const hasDocs = fs.existsSync(docsDir) && fs.existsSync(path.resolve(docsDir, 'index.html'));
+    if (hasDist) {
+      mountDocsStaticRoutes(distDir);
+    } else if (hasDocs) {
       mountDocsStaticRoutes(docsDir);
     }
     if (!process.env.DISABLE_HMR) {
@@ -501,7 +505,7 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
       },
       appType: 'spa',
     });
-    if (!fs.existsSync(docsDir) || !fs.existsSync(path.resolve(docsDir, 'index.html'))) {
+    if (!hasDist && !hasDocs) {
       app.use('/docs', (req, res, next) => {
         if (!req.originalUrl.startsWith('/docs/')) {
           res.redirect(302, '/docs/');
@@ -512,7 +516,10 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
     }
     app.use(vite.middlewares);
   } else {
-    const docsStaticDir = fs.existsSync(docsDir) ? docsDir : distDir;
+    const docsStaticDir =
+      fs.existsSync(distDir) && fs.existsSync(path.resolve(distDir, 'index.html'))
+        ? distDir
+        : docsDir;
     mountDocsStaticRoutes(docsStaticDir);
 
     app.use(express.static(distDir));

@@ -9,6 +9,7 @@ import {
   detectBotSubmissionSignals,
   escapeSafeCsvCell,
   formatDisplayVersion,
+  isRemoteVersionNewer,
   isSafeMediaOrLinkUrl,
   validateStrongPassword,
 } from '../src/lib/securityGuard';
@@ -969,6 +970,28 @@ test('securityGuard neutralizes CSV formulas, blocks unsafe URLs, detects bot si
   // Display version formatting
   assert.equal(formatDisplayVersion('1.4.0-2026-12-22T15-00-00-000Z'), 'v1.4.0');
   assert.equal(formatDisplayVersion(''), '');
+
+  // Strict newer-version comparison (never prompt downgrade to stale overwritten version.json)
+  assert.equal(
+    isRemoteVersionNewer('1.4.1-2026-12-22T15-20-00-000Z', '0.0.0-2026-12-17T13-11-54-332Z'),
+    false
+  );
+  assert.equal(
+    isRemoteVersionNewer('1.4.1-2026-12-22T15-20-00-000Z', '1.4.0-2026-12-22T15-07-05-398Z'),
+    false
+  );
+  assert.equal(
+    isRemoteVersionNewer('1.4.1-2026-12-22T15-20-00-000Z', '1.4.1-2026-12-22T15-20-00-000Z'),
+    false
+  );
+  assert.equal(
+    isRemoteVersionNewer('1.4.1-2026-12-22T15-20-00-000Z', '1.4.1-2026-12-22T16-00-00-000Z'),
+    true
+  );
+  assert.equal(
+    isRemoteVersionNewer('1.4.1-2026-12-22T15-20-00-000Z', '1.4.2-2026-12-22T10-00-00-000Z'),
+    true
+  );
 });
 
 

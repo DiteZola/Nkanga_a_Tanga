@@ -171,3 +171,42 @@ export function formatDisplayVersion(buildVersion?: string | null): string {
   const match = buildVersion.match(/^(\d+\.\d+\.\d+)/);
   return match ? `v${match[1]}` : buildVersion.slice(0, 18);
 }
+
+/**
+ * Returns true only when remoteVersion represents a strictly newer build than localVersion.
+ * Compares major.minor.patch numerically first, then the trailing ISO timestamp string.
+ * Prevents stale overwritten version.json files (e.g. from an older branch) from triggering downgrade alerts.
+ */
+export function isRemoteVersionNewer(
+  localVersion?: string | null,
+  remoteVersion?: string | null
+): boolean {
+  const local = (localVersion || '').trim();
+  const remote = (remoteVersion || '').trim();
+  if (!remote || !local || remote === local) return false;
+
+  const parse = (v: string) => {
+    const match = v.match(/^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/);
+    if (!match) return null;
+    return {
+      major: Number(match[1]),
+      minor: Number(match[2]),
+      patch: Number(match[3]),
+      suffix: match[4] || '',
+    };
+  };
+
+  const l = parse(local);
+  const r = parse(remote);
+  if (!l || !r) return true;
+
+  if (r.major !== l.major) return r.major > l.major;
+  if (r.minor !== l.minor) return r.minor > l.minor;
+  if (r.patch !== l.patch) return r.patch > l.patch;
+
+  if (r.suffix && l.suffix) {
+    return r.suffix > l.suffix;
+  }
+  return Boolean(r.suffix && !l.suffix);
+}
+

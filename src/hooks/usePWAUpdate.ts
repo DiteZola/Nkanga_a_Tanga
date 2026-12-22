@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { registerSW } from 'virtual:pwa-register';
+import { isRemoteVersionNewer } from '../lib/securityGuard';
 
 type UpdateListener = (state: PWAUpdateSnapshot) => void;
 
@@ -95,7 +96,7 @@ async function checkRemoteVersionJson(): Promise<boolean> {
       const rawText = await res.text();
       if (!rawText || rawText.trim().startsWith('<')) continue;
       const data = JSON.parse(rawText) as { version?: string; builtAt?: string };
-      if (data?.version && data.version !== LOCAL_VERSION) {
+      if (data?.version && isRemoteVersionNewer(LOCAL_VERSION, data.version)) {
         emitState({
           needRefresh: true,
           remoteVersion: data.version,
@@ -103,7 +104,7 @@ async function checkRemoteVersionJson(): Promise<boolean> {
         });
         return true;
       }
-      if (data?.version && data.version === LOCAL_VERSION) {
+      if (data?.version) {
         return false;
       }
     } catch {
@@ -188,10 +189,16 @@ export function initPWAUpdater(): void {
         if (navigator.onLine) {
           const root = getAppRootUrl();
           void Promise.allSettled([
-            fetch(root, { credentials: 'same-origin' }),
-            fetch(window.location.href, { credentials: 'same-origin' }),
-            fetch(new URL('index.html', root).toString(), { credentials: 'same-origin' }),
-            fetch(new URL('manifest.webmanifest', root).toString(), { credentials: 'same-origin' }),
+            fetch(root, { cache: 'no-cache', credentials: 'same-origin' }),
+            fetch(window.location.href, { cache: 'no-cache', credentials: 'same-origin' }),
+            fetch(new URL('index.html', root).toString(), {
+              cache: 'no-cache',
+              credentials: 'same-origin',
+            }),
+            fetch(new URL('manifest.webmanifest', root).toString(), {
+              cache: 'no-cache',
+              credentials: 'same-origin',
+            }),
             fetch(new URL('icon.svg', root).toString(), { credentials: 'same-origin' }),
             fetch(new URL('pwa-192x192.png', root).toString(), { credentials: 'same-origin' }),
             fetch(new URL('pwa-512x512.png', root).toString(), { credentials: 'same-origin' }),
