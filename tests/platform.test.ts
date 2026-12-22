@@ -443,6 +443,118 @@ test('buildMemberTreasuryReportRows orders members alphabetically and merges con
   assert.ok(csv.includes('75000'));
 });
 
+test('treasury sorting shows newest-first in the app UI and oldest-first by date and event in detailed documents/CSV', () => {
+  const contribs: Contribution[] = [
+    {
+      id: 'c_old_ev_b',
+      familyId: 'ne-nkanga',
+      memberName: 'Zé',
+      originRegion: 'Angola',
+      country: 'Angola',
+      amount: 1000,
+      currency: 'AOA',
+      amountAOA: 1000,
+      date: '2026-01-10',
+      category: 'Receita de Evento',
+      eventId: 'evB',
+      eventTitle: 'Encontro B',
+      status: 'confirmed',
+      recordedBy: 'u1',
+    },
+    {
+      id: 'c_new',
+      familyId: 'ne-nkanga',
+      memberName: 'Ana',
+      originRegion: 'Angola',
+      country: 'Angola',
+      amount: 2000,
+      currency: 'AOA',
+      amountAOA: 2000,
+      date: '2026-05-20',
+      category: 'Quota Mensal',
+      status: 'confirmed',
+      recordedBy: 'u1',
+    },
+    {
+      id: 'c_old_ev_a',
+      familyId: 'ne-nkanga',
+      memberName: 'Beto',
+      originRegion: 'Angola',
+      country: 'Angola',
+      amount: 1500,
+      currency: 'AOA',
+      amountAOA: 1500,
+      date: '2026-01-10',
+      category: 'Receita de Evento',
+      eventId: 'evA',
+      eventTitle: 'Assembleia A',
+      status: 'confirmed',
+      recordedBy: 'u1',
+    },
+    {
+      id: 'c_old_general',
+      familyId: 'ne-nkanga',
+      memberName: 'Clara',
+      originRegion: 'Angola',
+      country: 'Angola',
+      amount: 500,
+      currency: 'AOA',
+      amountAOA: 500,
+      date: '2026-01-10',
+      category: 'Quota Mensal',
+      status: 'confirmed',
+      recordedBy: 'u1',
+    },
+  ];
+
+  // App list: newest on top, oldest at bottom
+  const appSorted = filterContributions(contribs, [], {});
+  assert.equal(appSorted[0].id, 'c_new');
+  assert.equal(appSorted[appSorted.length - 1].date, '2026-01-10');
+
+  // Detailed CSV: oldest first -> newest last, grouped by event on same date (general -> Assembleia A -> Encontro B)
+  const csvLines = buildContributionsCsv(contribs).replace(/^\uFEFF/, '').split('\n').slice(1);
+  assert.deepEqual(
+    csvLines.map((line) => line.split(';')[2]),
+    ['Clara', 'Beto', 'Zé', 'Ana']
+  );
+
+  // Expenses follow same contract
+  const exps: Expense[] = [
+    {
+      id: 'e_old',
+      familyId: 'ne-nkanga',
+      title: 'Antigo',
+      category: 'Apoio Social',
+      amountAOA: 500,
+      date: '2026-01-05',
+      beneficiary: 'X',
+      status: 'paid',
+      recordedBy: 'u1',
+    },
+    {
+      id: 'e_new',
+      familyId: 'ne-nkanga',
+      title: 'Recente',
+      category: 'Apoio Social',
+      amountAOA: 900,
+      date: '2026-06-05',
+      beneficiary: 'Y',
+      status: 'paid',
+      recordedBy: 'u1',
+    },
+  ];
+  assert.deepEqual(
+    filterExpenses(exps, {}).map((e) => e.id),
+    ['e_new', 'e_old']
+  );
+  const expCsvLines = buildExpensesCsv(exps).replace(/^\uFEFF/, '').split('\n').slice(1);
+  assert.deepEqual(
+    expCsvLines.map((line) => line.split(';')[2]),
+    ['Antigo', 'Recente']
+  );
+});
+
 // ---------------------------------------------------------------------------
 // 3. Offline Cache Serialization & Memory Fallback Tests (No localStorage Quota Bloat)
 // ---------------------------------------------------------------------------

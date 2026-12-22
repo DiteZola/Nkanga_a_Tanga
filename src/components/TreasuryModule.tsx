@@ -67,6 +67,7 @@ import {
   buildMonthlyTreasurySummary,
   buildTreasurySummaryCsv,
   canManageTreasuryRole,
+  compareTreasuryRecordsDesc,
   computePersonalTreasurySummary,
   filterContributions,
   filterExpenses,
@@ -1019,13 +1020,16 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     }
   };
 
-  const filteredLoans = useMemo(
-    () =>
-      loanFilter === 'all'
-        ? loans
-        : loans.filter((l) => l.loanType === loanFilter),
-    [loans, loanFilter]
-  );
+  const filteredLoans = useMemo(() => {
+    const base =
+      loanFilter === 'all' ? loans : loans.filter((l) => l.loanType === loanFilter);
+    return [...base].sort((a, b) =>
+      compareTreasuryRecordsDesc(
+        { date: a.date, eventTitle: a.eventTitle, createdAt: a.createdAt, label: a.partyName },
+        { date: b.date, eventTitle: b.eventTitle, createdAt: b.createdAt, label: b.partyName }
+      )
+    );
+  }, [loans, loanFilter]);
 
   const handleSelectMemberForContrib = (memberId: string) => {
     setCMemberId(memberId);

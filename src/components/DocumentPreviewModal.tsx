@@ -39,6 +39,7 @@ import {
   formatVitalBadgeShort,
   getDirectFamilyRelations,
 } from '../lib/lineage';
+import { compareTreasuryRecordsAscByEvent } from '../lib/treasuryUtils';
 import {
   isEventEligibleForFamilyDossier,
   isPostEligibleForFamilyDossier,
@@ -167,28 +168,47 @@ function buildInitialDraft(
     const enterprises = payload.enterprises || [];
     const rows: EditablePreviewRow[] = [
       ...[...contributions]
-        .sort((a, b) => compareDateAsc(a.date, b.date))
+        .sort((a, b) =>
+          compareTreasuryRecordsAscByEvent(
+            { date: a.date, eventTitle: a.eventTitle, createdAt: a.createdAt, label: a.memberName },
+            { date: b.date, eventTitle: b.eventTitle, createdAt: b.createdAt, label: b.memberName }
+          )
+        )
         .map((c) => ({
           id: `contrib:${c.id}`,
-          title: `${c.memberName} (${c.category})`,
+          title: c.eventTitle
+            ? `${c.memberName} (${c.category}) · Evento: ${c.eventTitle}`
+            : `${c.memberName} (${c.category})`,
           subtitle: c.fundOrigin || c.category,
           meta: `${c.date} · +${formatAOA(c.amountAOA)} · ${c.status === 'confirmed' ? 'Confirmado' : 'Pendente'}`,
-          note: 'Contribuição',
+          note: 'Contribuição (Mais Antigo → Mais Novo)',
         })),
       ...[...expenses]
-        .sort((a, b) => compareDateAsc(a.date, b.date))
+        .sort((a, b) =>
+          compareTreasuryRecordsAscByEvent(
+            { date: a.date, eventTitle: a.eventTitle, createdAt: a.createdAt, label: a.title },
+            { date: b.date, eventTitle: b.eventTitle, createdAt: b.createdAt, label: b.title }
+          )
+        )
         .map((e) => ({
           id: `expense:${e.id}`,
-          title: e.title,
+          title: e.eventTitle ? `${e.title} · Evento: ${e.eventTitle}` : e.title,
           subtitle: `${e.beneficiary} (${e.category})`,
           meta: `${e.date} · -${formatAOA(e.amountAOA)} · ${e.status}`,
-          note: 'Despesa',
+          note: 'Despesa (Mais Antigo → Mais Novo)',
         })),
       ...[...loans]
-        .sort((a, b) => compareDateAsc(a.date, b.date))
+        .sort((a, b) =>
+          compareTreasuryRecordsAscByEvent(
+            { date: a.date, eventTitle: a.eventTitle, createdAt: a.createdAt, label: a.partyName },
+            { date: b.date, eventTitle: b.eventTitle, createdAt: b.createdAt, label: b.partyName }
+          )
+        )
         .map((l) => ({
           id: `loan:${l.id}`,
-          title: `${l.partyName} (${l.loanType === 'emprestimo_concedido' ? 'Empréstimo' : 'Dívida'})`,
+          title: l.eventTitle
+            ? `${l.partyName} (${l.loanType === 'emprestimo_concedido' ? 'Empréstimo' : 'Dívida'}) · Evento: ${l.eventTitle}`
+            : `${l.partyName} (${l.loanType === 'emprestimo_concedido' ? 'Empréstimo' : 'Dívida'})`,
           subtitle: l.fundOrigin || 'Caixa Familiar',
           meta: `${l.date} · ${formatAOA(l.principalAOA)}`,
           note: 'Empréstimo / Dívida',

@@ -9,6 +9,82 @@ import {
   UserAccount,
 } from '../types/family';
 import { normalizeText } from './antiDuplication';
+import { compareChronologicalDatesAsc, normalizeDateToSortKey } from './chronology';
+
+function extractRecordMillis(raw: unknown): number {
+  if (!raw || typeof raw !== 'object') return 0;
+  const obj = raw as { seconds?: number; toMillis?: () => number };
+  if (typeof obj.toMillis === 'function') {
+    try {
+      return obj.toMillis();
+    } catch {
+      return 0;
+    }
+  }
+  if (typeof obj.seconds === 'number') return obj.seconds * 1000;
+  return 0;
+}
+
+export interface TreasurySortableRecord {
+  date?: string;
+  eventTitle?: string;
+  eventId?: string;
+  createdAt?: unknown;
+  label?: string;
+}
+
+/**
+ * In-app display sorting: newest dates on top, oldest dates at bottom.
+ */
+export function compareTreasuryRecordsDesc(
+  a: TreasurySortableRecord,
+  b: TreasurySortableRecord
+): number {
+  const ka = normalizeDateToSortKey(a.date);
+  const kb = normalizeDateToSortKey(b.date);
+  const aMissing = ka === '9999-99-99';
+  const bMissing = kb === '9999-99-99';
+  if (aMissing !== bMissing) return aMissing ? 1 : -1;
+  if (ka !== kb) return kb.localeCompare(ka);
+  const ta = extractRecordMillis(a.createdAt);
+  const tb = extractRecordMillis(b.createdAt);
+  if (ta !== tb) return tb - ta;
+  const evCmp = (a.eventTitle || '').localeCompare(b.eventTitle || '', 'pt', {
+    sensitivity: 'base',
+  });
+  if (evCmp !== 0) return evCmp;
+  return (a.label || '').localeCompare(b.label || '', 'pt', { sensitivity: 'base' });
+}
+
+/**
+ * Detailed document & CSV sorting: oldest dates first -> newest dates last,
+ * grouped by event name when entries share the same date.
+ */
+export function compareTreasuryRecordsAscByEvent(
+  a: TreasurySortableRecord,
+  b: TreasurySortableRecord
+): number {
+  const byDate = compareChronologicalDatesAsc(a.date, b.date);
+  const ka = normalizeDateToSortKey(a.date);
+  const kb = normalizeDateToSortKey(b.date);
+  if (ka !== kb) return byDate;
+
+  const evA = (a.eventTitle || '').trim();
+  const evB = (b.eventTitle || '').trim();
+  if (evA && evB) {
+    const byEvent = evA.localeCompare(evB, 'pt', { sensitivity: 'base' });
+    if (byEvent !== 0) return byEvent;
+  } else if (evA !== evB) {
+    // Keep non-event general records before event-linked records on the same date
+    return evA ? 1 : -1;
+  }
+
+  const ta = extractRecordMillis(a.createdAt);
+  const tb = extractRecordMillis(b.createdAt);
+  if (ta !== tb) return ta - tb;
+
+  return (a.label || '').localeCompare(b.label || '', 'pt', { sensitivity: 'base' });
+}
 
 export interface PersonalTreasurySummary {
   myConfirmedAOA: number;
@@ -464,7 +540,12 @@ export function filterContributions(
       if (!hay.includes(normSearch)) return false;
     }
     return true;
-  });
+  }).sort((a, b) =>
+    compareTreasuryRecordsDesc(
+      { date: a.date, eventTitle: a.eventTitle, createdAt: a.createdAt, label: a.memberName },
+      { date: b.date, eventTitle: b.eventTitle, createdAt: b.createdAt, label: b.memberName }
+    )
+  );
 }
 
 export function filterExpenses(
@@ -492,7 +573,12 @@ export function filterExpenses(
       if (!hay.includes(normSearch)) return false;
     }
     return true;
-  });
+  }).sort((a, b) =>
+    compareTreasuryRecordsDesc(
+      { date: a.date, eventTitle: a.eventTitle, createdAt: a.createdAt, label: a.title },
+      { date: b.date, eventTitle: b.eventTitle, createdAt: b.createdAt, label: b.title }
+    )
+  );
 }
 
 export function buildExpenseSummaryBreakdown(
@@ -592,10 +678,17 @@ function escapeCsvCell(val: unknown): string {
 }
 
 export function buildContributionsCsv(contributions: readonly Contribution[]): string {
-  const header = ['Data', 'Membro', 'Regiao', 'Pais', 'Categoria', 'Origem', 'Valor Original', 'Moeda', 'Valor AOA', 'Estado', 'Evento'];
-  const rows = contributions.map((c) =>
+  const header = ['Data', 'Evento', 'Membro', 'Regiao', 'Pais', 'Categoria', 'Origem', 'Valor Original', 'Moeda', 'Valor AOA', 'Estado'];
+  const sorted = [...contributions].sort((a, b) =>
+    compareTreasuryRecordsAscByEvent(
+      { date: a.date, eventTitle: a.eventTitle, createdAt: a.createdAt, label: a.memberName },
+      { date: b.date, eventTitle: b.eventTitle, createdAt: b.createdAt, label: b.memberName }
+    )
+  );
+  const rows = sorted.map((c) =>
     [
       c.date,
+      c.eventTitle || '',
       c.memberName,
       c.originRegion,
       c.country,
@@ -605,7 +698,6 @@ export function buildContributionsCsv(contributions: readonly Contribution[]): s
       c.currency,
       c.amountAOA,
       c.status === 'confirmed' ? 'Confirmado' : 'Pendente',
-      c.eventTitle || '',
     ]
       .map(escapeCsvCell)
       .join(';')
@@ -614,16 +706,22 @@ export function buildContributionsCsv(contributions: readonly Contribution[]): s
 }
 
 export function buildExpensesCsv(expenses: readonly Expense[]): string {
-  const header = ['Data', 'Descricao', 'Categoria', 'Beneficiario', 'Valor AOA', 'Estado', 'Evento', 'Notas'];
-  const rows = expenses.map((ex) =>
+  const header = ['Data', 'Evento', 'Descricao', 'Categoria', 'Beneficiario', 'Valor AOA', 'Estado', 'Notas'];
+  const sorted = [...expenses].sort((a, b) =>
+    compareTreasuryRecordsAscByEvent(
+      { date: a.date, eventTitle: a.eventTitle, createdAt: a.createdAt, label: a.title },
+      { date: b.date, eventTitle: b.eventTitle, createdAt: b.createdAt, label: b.title }
+    )
+  );
+  const rows = sorted.map((ex) =>
     [
       ex.date,
+      ex.eventTitle || '',
       ex.title,
       ex.category,
       ex.beneficiary,
       ex.amountAOA,
       ex.status === 'paid' ? 'Pago' : ex.status === 'approved' ? 'Aprovado' : 'Pendente',
-      ex.eventTitle || '',
       ex.notes || '',
     ]
       .map(escapeCsvCell)

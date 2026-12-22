@@ -40,7 +40,10 @@ import { isFsMediaUrl, resolveFamilyMediaUrl } from './mediaResolver';
 import { readOfflineSnapshot, writeOfflineSnapshot } from './offlineCache';
 import { PdfCuratedDraft } from './pdfPreviewTypes';
 import { claimUniquePhotos, deduplicatePhotos } from './pdfPhotoUtils';
-import type { MemberTreasuryReportRow } from './treasuryUtils';
+import {
+  compareTreasuryRecordsAscByEvent,
+  type MemberTreasuryReportRow,
+} from './treasuryUtils';
 import {
   isEventEligibleForFamilyDossier,
   isPostEligibleForFamilyDossier,
@@ -1970,7 +1973,12 @@ export async function generateTreasuryPDF(
   const balance = confirmedIn - totalOut;
 
   const loansWithMetrics = [...loans]
-    .sort((a, b) => compareDateAsc(a.date, b.date))
+    .sort((a, b) =>
+      compareTreasuryRecordsAscByEvent(
+        { date: a.date, eventTitle: a.eventTitle, createdAt: a.createdAt, label: a.partyName },
+        { date: b.date, eventTitle: b.eventTitle, createdAt: b.createdAt, label: b.partyName }
+      )
+    )
     .map((l) => ({
       loan: l,
       metrics: calculateLoanMetrics(l, defaultRate, defaultPeriod),
@@ -2105,7 +2113,22 @@ export async function generateTreasuryPDF(
     return;
   }
 
-  const sortedContributions = [...contributions].sort((a, b) => compareDateAsc(a.date, b.date));
+  const sortedContributions = [...contributions].sort((a, b) =>
+    compareTreasuryRecordsAscByEvent(
+      { date: a.date, eventTitle: a.eventTitle, createdAt: a.createdAt, label: a.memberName },
+      { date: b.date, eventTitle: b.eventTitle, createdAt: b.createdAt, label: b.memberName }
+    )
+  );
+  y = ensurePageSpace(doc, y, 18);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.setTextColor(...DEEP_NAVY);
+  doc.text(
+    `Contribuições Detalhadas — Por Data e Evento (Mais Antigo → Mais Novo · ${sortedContributions.length})`,
+    14,
+    y
+  );
+  y += 4;
   autoTable(doc, {
     startY: y,
     head: [['Data', 'Membro / Evento', 'Origem do Valor', 'Região', 'Categoria', 'Valor (Kz)', 'Estado']],
@@ -2125,7 +2148,22 @@ export async function generateTreasuryPDF(
 
   y = getLastTableY(doc, y);
 
-  const sortedExpenses = [...expenses].sort((a, b) => compareDateAsc(a.date, b.date));
+  const sortedExpenses = [...expenses].sort((a, b) =>
+    compareTreasuryRecordsAscByEvent(
+      { date: a.date, eventTitle: a.eventTitle, createdAt: a.createdAt, label: a.title },
+      { date: b.date, eventTitle: b.eventTitle, createdAt: b.createdAt, label: b.title }
+    )
+  );
+  y = ensurePageSpace(doc, y, 18);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.setTextColor(...DEEP_NAVY);
+  doc.text(
+    `Gastos / Despesas Detalhados — Por Data e Evento (Mais Antigo → Mais Novo · ${sortedExpenses.length})`,
+    14,
+    y
+  );
+  y += 4;
   autoTable(doc, {
     startY: y,
     head: [['Data', 'Descrição do Gasto', 'Categoria', 'Beneficiário', 'Valor (Kz)', 'Estado']],
@@ -2144,7 +2182,97 @@ export async function generateTreasuryPDF(
 
   y = getLastTableY(doc, y);
 
+  // Event-by-Event chronological summary (oldest -> newest) when records are linked to events
+  const eventAggMap = new Map<
+    string,
+    { title: string; firstDate: string; lastDate: string; inAOA: number; outAOA: number; count: number }
+  >();
+  for (const c of sortedContributions) {
+    if (!c.eventId && !c.eventTitle) continue;
+    const key = c.eventId || `t:${normalizeText(c.eventTitle || '')}`;
+    const item = eventAggMap.get(key) || {
+      title: c.eventTitle || 'Evento',
+      firstDate: c.date || '',
+      lastDate: c.date || '',
+      inAOA: 0,
+      outAOA: 0,
+      count: 0,
+    };
+    if (c.date && (!item.firstDate || c.date < item.firstDate)) item.firstDate = c.date;
+    if (c.date && c.date > item.lastDate) item.lastDate = c.date;
+    if (c.status === 'confirmed') item.inAOA += c.amountAOA;
+    item.count += 1;
+    eventAggMap.set(key, item);
+  }
+  for (const e of sortedExpenses) {
+    if (!e.eventId && !e.eventTitle) continue;
+    const key = e.eventId || `t:${normalizeText(e.eventTitle || '')}`;
+    const item = eventAggMap.get(key) || {
+      title: e.eventTitle || 'Evento',
+      firstDate: e.date || '',
+      lastDate: e.date || '',
+      inAOA: 0,
+      outAOA: 0,
+      count: 0,
+    };
+    if (e.date && (!item.firstDate || e.date < item.firstDate)) item.firstDate = e.date;
+    if (e.date && e.date > item.lastDate) item.lastDate = e.date;
+    if (e.status === 'paid' || e.status === 'approved') item.outAOA += e.amountAOA;
+    item.count += 1;
+    eventAggMap.set(key, item);
+  }
+  const eventAggRows = Array.from(eventAggMap.values()).sort((a, b) =>
+    compareTreasuryRecordsAscByEvent(
+      { date: a.firstDate, eventTitle: a.title, label: a.title },
+      { date: b.firstDate, eventTitle: b.title, label: b.title }
+    )
+  );
+  if (eventAggRows.length > 0) {
+    y = ensurePageSpace(doc, y, 18);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.5);
+    doc.setTextColor(...DEEP_NAVY);
+    doc.text(
+      `Resumo Cronológico por Evento (Mais Antigo → Mais Novo · ${eventAggRows.length})`,
+      14,
+      y
+    );
+    y += 4;
+    autoTable(doc, {
+      startY: y,
+      head: [['Data Inicial', 'Evento', 'Entradas Conf.', 'Saídas Aprov./Pagas', 'Saldo Evento', 'Mov.']],
+      body: eventAggRows.map((ev) => [
+        ev.firstDate || '—',
+        ev.title,
+        formatAOA(ev.inAOA),
+        formatAOA(ev.outAOA),
+        formatAOA(ev.inAOA - ev.outAOA),
+        String(ev.count),
+      ]),
+      styles: { fontSize: 8, cellPadding: 2.3 },
+      headStyles: { fillColor: [21, 94, 239], textColor: [255, 255, 255] },
+      columnStyles: {
+        2: { halign: 'right' },
+        3: { halign: 'right' },
+        4: { halign: 'right' },
+        5: { halign: 'center' },
+      },
+      margin: { left: 14, right: 14, bottom: 20 },
+    });
+    y = getLastTableY(doc, y);
+  }
+
   if (loansWithMetrics.length > 0) {
+    y = ensurePageSpace(doc, y, 18);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.5);
+    doc.setTextColor(...DEEP_NAVY);
+    doc.text(
+      `Empréstimos & Dívidas — Por Data e Evento (Mais Antigo → Mais Novo · ${loansWithMetrics.length})`,
+      14,
+      y
+    );
+    y += 4;
     autoTable(doc, {
       startY: y,
       head: [
@@ -2162,7 +2290,7 @@ export async function generateTreasuryPDF(
       ],
       body: loansWithMetrics.map(({ loan: l, metrics: m }) => [
         l.loanType === 'emprestimo_concedido' ? 'Empréstimo' : 'Dívida',
-        l.partyName,
+        l.eventTitle ? `${l.partyName} [Evento: ${l.eventTitle}]` : l.partyName,
         l.fundOrigin || 'Caixa Familiar',
         `${l.date}${l.settledDate ? `\nLiq: ${l.settledDate}` : l.dueDate ? `\nVenc: ${l.dueDate}` : ''}`,
         formatAOA(l.principalAOA),
