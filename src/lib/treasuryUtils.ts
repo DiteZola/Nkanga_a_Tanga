@@ -378,8 +378,10 @@ export function buildMemberTreasuryReportRows(
   members: readonly Pick<FamilyMember, 'id' | 'fullName' | 'linkedUid' | 'residesInAngola' | 'country'>[],
   directory: readonly Pick<MemberDirectoryEntry, 'uid' | 'displayName' | 'treasuryAccessRevoked'>[] = [],
   events: readonly Pick<FamilyEvent, 'id' | 'eventType' | 'title' | 'eventStatus'>[] = [],
-  attendancesByEvent: Record<string, readonly Pick<EventAttendance, 'memberId' | 'uid' | 'fullName'>[]> = {}
+  attendancesByEvent: Record<string, readonly Pick<EventAttendance, 'memberId' | 'uid' | 'fullName'>[]> = {},
+  options?: { contributorsOnly?: boolean }
 ): MemberTreasuryReportRow[] {
+  const contributorsOnly = options?.contributorsOnly ?? true;
   const memberById = new Map(members.map((m) => [m.id, m]));
   const memberByNormName = new Map(members.map((m) => [normalizeText(m.fullName), m]));
   const dirByUid = new Map(directory.map((d) => [d.uid, d]));
@@ -502,9 +504,10 @@ export function buildMemberTreasuryReportRows(
       totalMeetings > 0 ? Math.min(100, Math.round((attended / totalMeetings) * 100)) : 0;
   }
 
-  return Array.from(grouped.values()).sort((a, b) =>
+  const allRows = Array.from(grouped.values()).sort((a, b) =>
     a.displayName.localeCompare(b.displayName, 'pt', { sensitivity: 'base' })
   );
+  return contributorsOnly ? allRows.filter((row) => row.contributionCount > 0) : allRows;
 }
 
 export function filterContributions(
@@ -731,7 +734,15 @@ export function buildExpensesCsv(expenses: readonly Expense[]): string {
   return `\uFEFF${[header.join(';'), ...rows].join('\n')}`;
 }
 
-export function buildTreasurySummaryCsv(rows: readonly MemberTreasuryReportRow[]): string {
+export interface TreasurySummaryCsvExtras {
+  expenses?: readonly Expense[];
+  loans?: readonly FamilyLoan[];
+}
+
+export function buildTreasurySummaryCsv(
+  rows: readonly MemberTreasuryReportRow[],
+  extras?: TreasurySummaryCsvExtras
+): string {
   const header = [
     'Membro',
     'Total Contribuido AOA',
@@ -744,9 +755,9 @@ export function buildTreasurySummaryCsv(rows: readonly MemberTreasuryReportRow[]
     'Ultima Data',
     'Regiao',
   ];
-  const sorted = [...rows].sort((a, b) =>
-    a.displayName.localeCompare(b.displayName, 'pt', { sensitivity: 'base' })
-  );
+  const sorted = [...rows]
+    .filter((r) => r.contributionCount > 0)
+    .sort((a, b) => a.displayName.localeCompare(b.displayName, 'pt', { sensitivity: 'base' }));
   const body = sorted.map((r) =>
     [
       r.displayName,
@@ -763,5 +774,66 @@ export function buildTreasurySummaryCsv(rows: readonly MemberTreasuryReportRow[]
       .map(escapeCsvCell)
       .join(';')
   );
-  return `\uFEFF${[header.join(';'), ...body].join('\n')}`;
+
+  const lines: string[] = [header.join(';'), ...body];
+
+  if (extras?.expenses && extras.expenses.length > 0) {
+    const expBreakdown = buildExpenseSummaryBreakdown(extras.expenses);
+    lines.push('');
+    lines.push('RESUMO DE DESPESAS POR CATEGORIA');
+    lines.push(['Categoria', 'N. Registos', 'Total AOA'].map(escapeCsvCell).join(';'));
+    for (const cat of expBreakdown.byCategory) {
+      lines.push([cat.category, cat.count, cat.totalAOA].map(escapeCsvCell).join(';'));
+    }
+    lines.push(
+      ['Total Despesas Pagas AOA', '', expBreakdown.totalPaidAOA].map(escapeCsvCell).join(';')
+    );
+    lines.push(
+      ['Total Despesas Aprovadas AOA', '', expBreakdown.totalApprovedAOA]
+        .map(escapeCsvCell)
+        .join(';')
+    );
+    lines.push(
+      ['Total Despesas Pendentes AOA', '', expBreakdown.totalPendingAOA]
+        .map(escapeCsvCell)
+        .join(';')
+    );
+  }
+
+  if (extras?.loans && extras.loans.length > 0) {
+    lines.push('');
+    lines.push('RESUMO DE EMPRESTIMOS E DIVIDAS');
+    lines.push(
+      ['Tipo', 'Parte / Membro', 'Data', 'Principal AOA', 'Pago AOA', 'Saldo AOA', 'Estado']
+        .map(escapeCsvCell)
+        .join(';')
+    );
+    const sortedLoans = [...extras.loans].sort((a, b) =>
+      compareTreasuryRecordsAscByEvent(
+        { date: a.date, eventTitle: a.eventTitle, createdAt: a.createdAt, label: a.partyName },
+        { date: b.date, eventTitle: b.eventTitle, createdAt: b.createdAt, label: b.partyName }
+      )
+    );
+    for (const l of sortedLoans) {
+      lines.push(
+        [
+          l.loanType === 'emprestimo_concedido' ? 'Empréstimo' : 'Dívida',
+          l.partyName,
+          l.date || '',
+          l.principalAOA,
+          l.paidAmountAOA,
+          l.remainingAmountAOA,
+          l.status === 'settled'
+            ? 'Liquidado'
+            : l.status === 'partially_paid'
+            ? 'Parcial'
+            : 'Em Aberto',
+        ]
+          .map(escapeCsvCell)
+          .join(';')
+      );
+    }
+  }
+
+  return `\uFEFF${lines.join('\n')}`;
 }

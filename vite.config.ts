@@ -75,7 +75,7 @@ export default defineConfig(() => {
           cleanupOutdatedCaches: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,jpeg,webp,woff2,webmanifest}'],
           globIgnores: ['**/version.json', '**/404.html'],
-          maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
+          maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
           navigateFallback: 'index.html',
           navigateFallbackDenylist: [
             /^\/api\//,
@@ -95,7 +95,7 @@ export default defineConfig(() => {
                 !url.pathname.endsWith('/version.json'),
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'nkanga-pages-shell-v2',
+                cacheName: 'nkanga-pages-shell-v3',
                 networkTimeoutSeconds: 1,
                 expiration: {
                   maxEntries: 20,
@@ -120,7 +120,7 @@ export default defineConfig(() => {
                 request.destination !== 'document',
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'nkanga-app-runtime-v2',
+                cacheName: 'nkanga-app-runtime-v3',
                 networkTimeoutSeconds: 2,
                 expiration: {
                   maxEntries: 400,

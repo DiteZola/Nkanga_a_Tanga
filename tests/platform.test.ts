@@ -27,6 +27,10 @@ import {
   writeOfflineSnapshot,
 } from '../src/lib/offlineCache';
 import {
+  applyReplayOpsToList,
+  type OfflineReplayOperation,
+} from '../src/lib/offlineSyncQueue';
+import {
   claimUniquePhotos,
   deduplicatePhotos,
   normalizePhotoUrlKey,
@@ -419,6 +423,7 @@ test('buildMemberTreasuryReportRows orders members alphabetically and merges con
     ],
   };
 
+  // Default mode excludes members who never contributed (Ana Tanga, Zacarias Nkanga)
   const rows = buildMemberTreasuryReportRows(
     SAMPLE_CONTRIBUTIONS,
     members,
@@ -427,10 +432,10 @@ test('buildMemberTreasuryReportRows orders members alphabetically and merges con
     attendancesByEvent
   );
 
-  // Alphabetical order: Ana Tanga, Manuel Ngonga, Maria Tanga (from contribution), Zacarias Nkanga
+  // Alphabetical order (contributors only): Manuel Ngonga, Maria Tanga
   assert.deepEqual(
     rows.map((r) => r.displayName),
-    ['Ana Tanga', 'Manuel Ngonga', 'Maria Tanga', 'Zacarias Nkanga']
+    ['Manuel Ngonga', 'Maria Tanga']
   );
 
   const manuel = rows.find((r) => r.displayName === 'Manuel Ngonga')!;
@@ -442,16 +447,66 @@ test('buildMemberTreasuryReportRows orders members alphabetically and merges con
   assert.equal(manuel.totalMeetings, 2);
   assert.equal(manuel.attendancePct, 100);
 
-  const ana = rows.find((r) => r.displayName === 'Ana Tanga')!;
+  // Opt-in contributorsOnly: false still retains non-contributors with attendance
+  const allRows = buildMemberTreasuryReportRows(
+    SAMPLE_CONTRIBUTIONS,
+    members,
+    [],
+    events,
+    attendancesByEvent,
+    { contributorsOnly: false }
+  );
+  assert.deepEqual(
+    allRows.map((r) => r.displayName),
+    ['Ana Tanga', 'Manuel Ngonga', 'Maria Tanga', 'Zacarias Nkanga']
+  );
+  const ana = allRows.find((r) => r.displayName === 'Ana Tanga')!;
   assert.equal(ana.totalContributedAOA, 0);
   assert.equal(ana.contributionCount, 0);
   assert.equal(ana.meetingsAttended, 1);
   assert.equal(ana.attendancePct, 50);
 
-  const csv = buildTreasurySummaryCsv(rows);
-  assert.ok(csv.includes('Ana Tanga'));
+  const csv = buildTreasurySummaryCsv(allRows, {
+    expenses: [
+      {
+        id: 'exp1',
+        familyId: 'ne-nkanga',
+        title: 'Logística Reunião',
+        category: 'Eventos Familiares',
+        amountAOA: 12000,
+        date: '2026-03-01',
+        beneficiary: 'Comissão',
+        status: 'paid',
+        recordedBy: 'u1',
+      },
+    ],
+    loans: [
+      {
+        id: 'loan1',
+        familyId: 'ne-nkanga',
+        loanType: 'emprestimo_concedido',
+        partyName: 'Manuel Ngonga',
+        purpose: 'Apoio familiar',
+        principalAOA: 40000,
+        paidAmountAOA: 10000,
+        remainingAmountAOA: 30000,
+        date: '2026-03-10',
+        status: 'partially_paid',
+        recordedBy: 'u1',
+      },
+    ],
+  });
+  assert.ok(!csv.includes('Ana Tanga'));
+  assert.ok(!csv.includes('Zacarias Nkanga'));
+  assert.ok(csv.includes('Manuel Ngonga'));
   assert.ok(csv.includes('100%'));
   assert.ok(csv.includes('75000'));
+  assert.ok(csv.includes('RESUMO DE DESPESAS POR CATEGORIA'));
+  assert.ok(csv.includes('Eventos Familiares'));
+  assert.ok(csv.includes('12000'));
+  assert.ok(csv.includes('RESUMO DE EMPRESTIMOS E DIVIDAS'));
+  assert.ok(csv.includes('40000'));
+  assert.ok(csv.includes('30000'));
 });
 
 test('treasury sorting shows newest-first in the app UI and oldest-first by date and event in detailed documents/CSV', () => {
@@ -993,5 +1048,77 @@ test('securityGuard neutralizes CSV formulas, blocks unsafe URLs, detects bot si
     true
   );
 });
+
+test('applyReplayOpsToList overlays offline set, update (with __deleteField__), and delete over stale snapshots', () => {
+  interface MockDoc {
+    id: string;
+    name: string;
+    note?: string;
+    amount?: number;
+  }
+
+  const baseList: MockDoc[] = [
+    { id: 'd1', name: 'Original 1', note: 'keep', amount: 100 },
+    { id: 'd2', name: 'Delete Me', amount: 200 },
+    { id: 'd3', name: 'Untouched', amount: 300 },
+  ];
+
+  const ops: OfflineReplayOperation[] = [
+    {
+      id: 'op1',
+      label: 'Create d4',
+      collectionName: 'contributions',
+      docId: 'd4',
+      opType: 'set',
+      payload: { name: 'Created Offline', amount: 400 },
+      createdAt: 1,
+    },
+    {
+      id: 'op2',
+      label: 'Update d1',
+      collectionName: 'contributions',
+      docId: 'd1',
+      opType: 'update',
+      payload: { name: 'Updated Offline', note: '__deleteField__', amount: 150 },
+      createdAt: 2,
+    },
+    {
+      id: 'op3',
+      label: 'Delete d2',
+      collectionName: 'contributions',
+      docId: 'd2',
+      opType: 'delete',
+      createdAt: 3,
+    },
+    {
+      id: 'op4',
+      label: 'Permanent failed op ignored',
+      collectionName: 'contributions',
+      docId: 'd3',
+      opType: 'delete',
+      failedPermanent: true,
+      createdAt: 4,
+    },
+    {
+      id: 'op5',
+      label: 'Other collection ignored',
+      collectionName: 'expenses',
+      docId: 'd3',
+      opType: 'delete',
+      createdAt: 5,
+    },
+  ];
+
+  const merged = applyReplayOpsToList<MockDoc>('contributions', baseList, ops);
+  assert.equal(merged.length, 3);
+  const d1 = merged.find((x) => x.id === 'd1')!;
+  assert.equal(d1.name, 'Updated Offline');
+  assert.equal(d1.amount, 150);
+  assert.equal('note' in d1, false);
+  assert.equal(merged.find((x) => x.id === 'd2'), undefined);
+  assert.equal(merged.find((x) => x.id === 'd3')?.name, 'Untouched');
+  assert.equal(merged.find((x) => x.id === 'd4')?.name, 'Created Offline');
+});
+
 
 

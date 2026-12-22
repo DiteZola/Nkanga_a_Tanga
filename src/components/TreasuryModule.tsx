@@ -2053,6 +2053,9 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       const cleanRef = sanitizeField(ecRef, 80);
       const cleanNotes = sanitizeField(ecNotes, 300);
       const cleanCountry = sanitizeField(ecCountry, FIELD_LIMITS.country) || 'Angola';
+      const matchedMember = members.find(
+        (m) => normalizeText(m.fullName) === normalizeText(cleanName)
+      );
 
       const isLiveOnline =
         typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
@@ -2063,6 +2066,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           docId: editingContrib.id,
           opType: 'update',
           payload: {
+            memberId: matchedMember ? matchedMember.id : '__deleteField__',
             memberName: cleanName,
             originRegion: ecRegion,
             country: cleanCountry,
@@ -2085,6 +2089,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           `Edição da contribuição de ${cleanName}`,
           `contributions/${editingContrib.id}`,
           updateDoc(doc(db, 'contributions', editingContrib.id), {
+            memberId: matchedMember ? matchedMember.id : deleteField(),
             memberName: cleanName,
             originRegion: ecRegion,
             country: cleanCountry,
@@ -2109,6 +2114,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           item.id === editingContrib.id
             ? {
                 ...item,
+                memberId: matchedMember?.id,
                 memberName: cleanName,
                 originRegion: ecRegion,
                 country: cleanCountry,
@@ -2131,7 +2137,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'EDITAR_CONTRIBUICAO',
-        `Admin editou contribuição de ${cleanName}: ${formatAOA(amountAOA)} (${ecStatus})`,
+        `Editou contribuição de ${cleanName}: ${formatAOA(amountAOA)} (${ecStatus})`,
         editingContrib.id
       );
       setEditingContrib(null);
@@ -3463,7 +3469,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                         ? `Resumo_Caixa_Membros_${new Date().toISOString().slice(0, 10)}.csv`
                         : `Contribuicoes_Caixa_${new Date().toISOString().slice(0, 10)}.csv`,
                       reportMode === 'summary'
-                        ? buildTreasurySummaryCsv(memberReportRows)
+                        ? buildTreasurySummaryCsv(memberReportRows, { expenses, loans })
                         : buildContributionsCsv(filteredContributions)
                     )
                   }
@@ -3729,6 +3735,111 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               </div>
             </div>
           )}
+
+          {/* Expenses & Loans Summary Cards inside Resumo view */}
+          {(showMemberSummaryPanel || reportMode === 'summary') && (expenses.length > 0 || loans.length > 0) && (() => {
+            const expSummary = buildExpenseSummaryBreakdown(expenses);
+            return (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="bg-white border border-rose-200 rounded-xl overflow-hidden">
+                  <div className="px-4 py-3 bg-rose-50/70 border-b border-rose-200 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs sm:text-sm font-bold text-rose-900">
+                        Resumo de Despesas por Categoria ({expenses.length})
+                      </h3>
+                      <p className="text-[11px] text-rose-700/90">
+                        Pagas: {formatAOA(expSummary.totalPaidAOA)} · Aprov.: {formatAOA(expSummary.totalApprovedAOA)} · Pend.: {formatAOA(expSummary.totalPendingAOA)}
+                      </p>
+                    </div>
+                  </div>
+                  {expSummary.byCategory.length === 0 ? (
+                    <div className="p-4 text-xs text-slate-500">Sem despesas registadas.</div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                            <th className="py-2 px-4">Categoria</th>
+                            <th className="py-2 px-3 text-center">Nº</th>
+                            <th className="py-2 px-4 text-right">Total</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {expSummary.byCategory.map((cat) => (
+                            <tr key={cat.category} className="hover:bg-slate-50">
+                              <td className="py-2 px-4 font-semibold text-slate-800">{cat.category}</td>
+                              <td className="py-2 px-3 text-center font-mono tabular-nums">{cat.count}</td>
+                              <td className="py-2 px-4 text-right font-mono font-bold text-rose-700 tabular-nums whitespace-nowrap">
+                                {formatAOA(cat.totalAOA)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                <div className="bg-white border border-amber-200 rounded-xl overflow-hidden">
+                  <div className="px-4 py-3 bg-amber-50/70 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs sm:text-sm font-bold text-amber-900">
+                        Resumo de Empréstimos & Dívidas ({loans.length})
+                      </h3>
+                      <p className="text-[11px] text-amber-800/90">
+                        A receber: {formatAOA(stats.openLoansReceivableWithInterest)} · Dívidas a pagar: {formatAOA(stats.openDebtsPayableWithInterest)}
+                      </p>
+                    </div>
+                  </div>
+                  {loans.length === 0 ? (
+                    <div className="p-4 text-xs text-slate-500">Sem empréstimos ou dívidas registados.</div>
+                  ) : (
+                    <div className="overflow-x-auto max-h-64">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                            <th className="py-2 px-3">Tipo / Parte</th>
+                            <th className="py-2 px-2 text-right">Principal</th>
+                            <th className="py-2 px-2 text-right">Pago</th>
+                            <th className="py-2 px-3 text-right">Saldo c/ Juros</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {loans.map((l) => {
+                            const m = loanMetricsById.get(l.id);
+                            return (
+                              <tr key={l.id} className="hover:bg-slate-50">
+                                <td className="py-2 px-3">
+                                  <div className="font-semibold text-slate-800">{l.partyName}</div>
+                                  <div className="text-[10px] text-slate-500">
+                                    {l.loanType === 'emprestimo_concedido' ? 'Empréstimo' : 'Dívida'} ·{' '}
+                                    {l.status === 'settled'
+                                      ? 'Liquidado'
+                                      : l.status === 'partially_paid'
+                                      ? 'Parcial'
+                                      : 'Em Aberto'}
+                                  </div>
+                                </td>
+                                <td className="py-2 px-2 text-right font-mono tabular-nums whitespace-nowrap">
+                                  {formatAOA(l.principalAOA)}
+                                </td>
+                                <td className="py-2 px-2 text-right font-mono text-emerald-700 tabular-nums whitespace-nowrap">
+                                  {formatAOA(l.paidAmountAOA)}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono font-bold text-[#0A2E6E] tabular-nums whitespace-nowrap">
+                                  {formatAOA(m ? m.remainingWithInterestAOA : l.remainingAmountAOA)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           {reportMode === 'detailed' && (
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -4773,7 +4884,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                           <button
                             type="button"
                             onClick={() => openEditLoanModal(loan)}
-                            title="Editar empréstimo/dívida (Admin)"
+                            title="Editar empréstimo/dívida (Admin / Mais Velho)"
                             className="p-2 rounded-lg border border-slate-200 text-slate-600 hover:text-[#155EEF] hover:bg-blue-50"
                           >
                             <Edit3 className="w-3.5 h-3.5" />
@@ -4787,7 +4898,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                                 label: `${loan.partyName} (${formatAOA(loan.principalAOA)})`,
                               })
                             }
-                            title="Eliminar empréstimo/dívida (Admin)"
+                            title="Eliminar empréstimo/dívida (Admin / Mais Velho)"
                             className="p-2 rounded-lg border border-slate-200 text-slate-600 hover:text-red-600 hover:bg-red-50"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -4895,7 +5006,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                                     <button
                                       type="button"
                                       onClick={() => openEditSettlementModal(loan, st)}
-                                      title="Editar liquidação (Admin)"
+                                      title="Editar liquidação (Admin / Mais Velho)"
                                       className="p-1 rounded text-slate-500 hover:text-[#155EEF] hover:bg-blue-50"
                                     >
                                       <Edit3 className="w-3.5 h-3.5" />
@@ -4910,7 +5021,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                                           parentLoan: loan,
                                         })
                                       }
-                                      title="Eliminar liquidação (Admin)"
+                                      title="Eliminar liquidação (Admin / Mais Velho)"
                                       className="p-1 rounded text-slate-500 hover:text-red-600 hover:bg-red-50"
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
@@ -5081,7 +5192,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                         <button
                           type="button"
                           onClick={() => openEditEnterpriseModal(ent)}
-                          title="Editar empresa (Admin)"
+                          title="Editar empresa (Admin / Mais Velho)"
                           className="p-1 rounded text-slate-500 hover:text-[#155EEF] hover:bg-blue-50"
                         >
                           <Edit3 className="w-3.5 h-3.5" />
@@ -5095,7 +5206,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                               label: ent.name,
                             })
                           }
-                          title="Eliminar empresa (Admin)"
+                          title="Eliminar empresa (Admin / Mais Velho)"
                           className="p-1 rounded text-slate-500 hover:text-red-600 hover:bg-red-50"
                         >
                           <Trash2 className="w-3.5 h-3.5" />

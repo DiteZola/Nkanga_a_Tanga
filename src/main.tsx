@@ -6,7 +6,15 @@ import { hydrateOfflineCacheFromIDB } from './lib/offlineCache';
 import { hydrateReplayQueueFromIDB } from './lib/offlineSyncQueue';
 
 initPWAUpdater();
-void hydrateOfflineCacheFromIDB();
-void hydrateReplayQueueFromIDB();
 
-createRoot(document.getElementById('root')!).render(<App />);
+const rootEl = document.getElementById('root')!;
+
+async function bootstrapApp() {
+  await Promise.race([
+    Promise.allSettled([hydrateOfflineCacheFromIDB(), hydrateReplayQueueFromIDB()]),
+    new Promise<void>((resolve) => setTimeout(resolve, 1000)),
+  ]);
+  createRoot(rootEl).render(<App />);
+}
+
+void bootstrapApp();

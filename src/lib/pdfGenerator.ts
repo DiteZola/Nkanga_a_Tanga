@@ -41,6 +41,7 @@ import { readOfflineSnapshot, writeOfflineSnapshot } from './offlineCache';
 import { PdfCuratedDraft } from './pdfPreviewTypes';
 import { claimUniquePhotos, deduplicatePhotos } from './pdfPhotoUtils';
 import {
+  buildExpenseSummaryBreakdown,
   compareTreasuryRecordsAscByEvent,
   type MemberTreasuryReportRow,
 } from './treasuryUtils';
@@ -1919,17 +1920,23 @@ export async function generateTreasuryPDF(
           return { ...c, fundOrigin: r.subtitle || c.fundOrigin };
         })
     : contributionsInput;
-  const expenses = rowMap && reportMode === 'detailed'
-    ? expensesInput
-        .filter((e) => rowMap.has(`expense:${e.id}`))
-        .map((e) => {
-          const r = rowMap.get(`expense:${e.id}`)!;
-          return { ...e, title: r.title || e.title };
-        })
-    : expensesInput;
-  const loans = rowMap && reportMode === 'detailed'
-    ? loansInput.filter((l) => rowMap.has(`loan:${l.id}`))
-    : loansInput;
+  const expenses =
+    rowMap && reportMode === 'detailed'
+      ? expensesInput
+          .filter((e) => rowMap.has(`expense:${e.id}`))
+          .map((e) => {
+            const r = rowMap.get(`expense:${e.id}`)!;
+            return { ...e, title: r.title || e.title };
+          })
+      : rowMap && reportMode === 'summary'
+      ? expensesInput.filter((e) => rowMap.has(`summary_exp:${e.category || 'Outros'}`))
+      : expensesInput;
+  const loans =
+    rowMap && reportMode === 'detailed'
+      ? loansInput.filter((l) => rowMap.has(`loan:${l.id}`))
+      : rowMap && reportMode === 'summary'
+      ? loansInput.filter((l) => rowMap.has(`summary_loan:${l.id}`))
+      : loansInput;
   const enterprises = rowMap && reportMode === 'detailed'
     ? enterprisesInput
         .filter((ent) => rowMap.has(`ent:${ent.id}`))
@@ -1939,7 +1946,9 @@ export async function generateTreasuryPDF(
         })
     : enterprisesInput;
 
-  const rawSummaryRows = options?.memberReportRows || [];
+  const rawSummaryRows = (options?.memberReportRows || []).filter(
+    (mr) => mr.contributionCount > 0
+  );
   const summaryRows =
     rowMap && reportMode === 'summary'
       ? rawSummaryRows.filter((mr) => rowMap.has(`summary:${mr.memberKey}`))
@@ -1955,7 +1964,7 @@ export async function generateTreasuryPDF(
       : 'Relatório Detalhado da Caixa da Família';
   const defaultSubtitle =
     reportMode === 'summary'
-      ? 'Resumo Alfabético por Membro: Contribuições Totais, Nº de Contribuições & Assiduidade em Reuniões'
+      ? 'Resumo Alfabético (Apenas Contribuintes), Despesas por Categoria & Empréstimos / Dívidas'
       : 'Contribuições (Angola & Diáspora), Origens de Valores, Gastos, Empréstimos, Juros & Empresas';
   let y = await addDocumentHeader(
     doc,
@@ -2106,14 +2115,131 @@ export async function generateTreasuryPDF(
   }
 
   if (reportMode === 'summary') {
-    y = ensurePageSpace(doc, y, 14);
+    const expBreakdown = buildExpenseSummaryBreakdown(expenses);
+    if (expBreakdown.byCategory.length > 0) {
+      y = ensurePageSpace(doc, y, 22);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10.5);
+      doc.setTextColor(...DEEP_NAVY);
+      doc.text(
+        `Resumo de Despesas / Gastos por Categoria (${expenses.length} registos)`,
+        14,
+        y
+      );
+      y += 4;
+      autoTable(doc, {
+        startY: y,
+        head: [['Categoria de Despesa', 'Nº Registos', 'Total (Kz)']],
+        body: [
+          ...expBreakdown.byCategory.map((cat) => [
+            cat.category,
+            String(cat.count),
+            formatAOA(cat.totalAOA),
+          ]),
+          [
+            `TOTAL (Pagas: ${formatAOA(expBreakdown.totalPaidAOA)} · Aprov.: ${formatAOA(expBreakdown.totalApprovedAOA)} · Pend.: ${formatAOA(expBreakdown.totalPendingAOA)})`,
+            String(expenses.length),
+            formatAOA(
+              expBreakdown.totalPaidAOA +
+                expBreakdown.totalApprovedAOA +
+                expBreakdown.totalPendingAOA
+            ),
+          ],
+        ],
+        styles: { fontSize: 8.1, cellPadding: 2.3 },
+        headStyles: { fillColor: [185, 28, 28], textColor: [255, 255, 255] },
+        didParseCell: (data) => {
+          if (data.section === 'body' && data.row.index === expBreakdown.byCategory.length) {
+            data.cell.styles.fontStyle = 'bold';
+            data.cell.styles.fillColor = [254, 242, 242];
+            data.cell.styles.textColor = [127, 29, 29];
+          }
+        },
+        columnStyles: {
+          1: { halign: 'center' },
+          2: { halign: 'right' },
+        },
+        margin: { left: 14, right: 14, bottom: 20 },
+      });
+      y = getLastTableY(doc, y);
+    }
+
+    if (loansWithMetrics.length > 0) {
+      y = ensurePageSpace(doc, y, 22);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10.5);
+      doc.setTextColor(...DEEP_NAVY);
+      doc.text(
+        `Resumo de Empréstimos & Dívidas (${loansWithMetrics.length} registos)`,
+        14,
+        y
+      );
+      y += 4;
+      const totalPrincipalAOA = loansWithMetrics.reduce((s, x) => s + x.loan.principalAOA, 0);
+      const totalPaidLoansAOA = loansWithMetrics.reduce((s, x) => s + x.loan.paidAmountAOA, 0);
+      const totalRemainingLoansAOA = loansWithMetrics.reduce(
+        (s, x) => s + x.metrics.remainingWithInterestAOA,
+        0
+      );
+      autoTable(doc, {
+        startY: y,
+        head: [['Tipo', 'Parte / Membro', 'Data', 'Principal', 'Juros Acum.', 'Pago', 'Saldo c/ Juros', 'Estado']],
+        body: [
+          ...loansWithMetrics.map(({ loan, metrics }) => [
+            loan.loanType === 'emprestimo_concedido' ? 'Empréstimo' : 'Dívida',
+            loan.partyName,
+            loan.date || '—',
+            formatAOA(loan.principalAOA),
+            formatAOA(metrics.accumulatedInterestAOA),
+            formatAOA(loan.paidAmountAOA),
+            formatAOA(metrics.remainingWithInterestAOA),
+            loan.status === 'settled'
+              ? 'Liquidado'
+              : loan.status === 'partially_paid'
+              ? 'Parcial'
+              : 'Em Aberto',
+          ]),
+          [
+            'TOTAL',
+            `${loansWithMetrics.length} registo(s)`,
+            '—',
+            formatAOA(totalPrincipalAOA),
+            formatAOA(totalInterestAccrued),
+            formatAOA(totalPaidLoansAOA),
+            formatAOA(totalRemainingLoansAOA),
+            '—',
+          ],
+        ],
+        styles: { fontSize: 7.4, cellPadding: 2 },
+        headStyles: { fillColor: [180, 83, 9], textColor: [255, 255, 255] },
+        didParseCell: (data) => {
+          if (data.section === 'body' && data.row.index === loansWithMetrics.length) {
+            data.cell.styles.fontStyle = 'bold';
+            data.cell.styles.fillColor = [255, 251, 235];
+            data.cell.styles.textColor = [120, 53, 15];
+          }
+        },
+        columnStyles: {
+          3: { halign: 'right' },
+          4: { halign: 'right' },
+          5: { halign: 'right' },
+          6: { halign: 'right' },
+          7: { halign: 'center' },
+        },
+        margin: { left: 14, right: 14, bottom: 20 },
+      });
+      y = getLastTableY(doc, y);
+    }
+
+    y = ensurePageSpace(doc, y, 16);
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8.2);
+    doc.setFontSize(8.1);
     doc.setTextColor(...TEXT_MUTED);
     doc.text(
-      `Resumo financeiro global: Pendente contrib.: ${formatAOA(pendingIn)} · Juros acumulados: ${formatAOA(totalInterestAccrued)} · A receber: ${formatAOA(openLoansReceivable)} · Dívidas a pagar: ${formatAOA(openDebtsPayable)}`,
+      `Resumo financeiro global: Pendente contrib.: ${formatAOA(pendingIn)} · Despesas efetivas: ${formatAOA(totalOut)} · Empréstimos a receber: ${formatAOA(openLoansReceivable)} · Dívidas a pagar: ${formatAOA(openDebtsPayable)} · Juros acumulados: ${formatAOA(totalInterestAccrued)}`,
       14,
-      y
+      y,
+      { maxWidth: 182 }
     );
     addFooters(doc, settings);
     doc.save(`Resumo_Caixa_Ne_Nkanga_${new Date().toISOString().slice(0, 10)}.pdf`);

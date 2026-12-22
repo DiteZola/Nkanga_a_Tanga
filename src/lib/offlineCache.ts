@@ -66,13 +66,40 @@ export function openOfflineIDB(): Promise<IDBDatabase | null> {
           db.createObjectStore(REPLAY_STORE, { keyPath: 'id' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => {
+          idbPromise = null;
+        };
+        db.onversionchange = () => {
+          db.close();
+          idbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        idbPromise = null;
+        resolve(null);
+      };
     } catch {
+      idbPromise = null;
       resolve(null);
     }
   });
   return idbPromise;
+}
+
+let storagePersistRequested = false;
+export function requestPersistentOfflineStorage(): void {
+  if (storagePersistRequested || typeof navigator === 'undefined') return;
+  storagePersistRequested = true;
+  try {
+    if (navigator.storage && typeof navigator.storage.persist === 'function') {
+      void navigator.storage.persist().catch(() => false);
+    }
+  } catch {
+    // Ignore unsupported browsers
+  }
 }
 
 export function purgeLegacySnapshotLocalStorage(): number {
@@ -102,6 +129,7 @@ export async function hydrateOfflineCacheFromIDB(): Promise<void> {
   if (hydrationPromise) return hydrationPromise;
 
   hydrationPromise = (async () => {
+    requestPersistentOfflineStorage();
     purgeLegacySnapshotLocalStorage();
     const db = await openOfflineIDB();
     if (!db) {

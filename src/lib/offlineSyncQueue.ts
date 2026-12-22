@@ -261,6 +261,82 @@ function notify() {
   }
 }
 
+/**
+ * Pure helper applying queued offline set/update/delete operations onto a server snapshot list.
+ * Guarantees local offline creations, edits, and deletions remain visible even after page reloads
+ * or stale Firestore `fromCache` snapshots until the server confirms sync.
+ */
+export function applyReplayOpsToList<T extends { id: string }>(
+  collectionName: string,
+  baseList: readonly T[],
+  ops: readonly OfflineReplayOperation[]
+): T[] {
+  const relevant = ops
+    .filter((op) => op.collectionName === collectionName && !op.failedPermanent)
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  if (relevant.length === 0) return [...baseList];
+
+  const byId = new Map<string, T>();
+  const order: string[] = [];
+  for (const item of baseList) {
+    if (!item || typeof item.id !== 'string') continue;
+    byId.set(item.id, { ...item });
+    order.push(item.id);
+  }
+
+  for (const op of relevant) {
+    const docId = op.docId;
+    if (!docId) continue;
+
+    if (op.opType === 'delete') {
+      byId.delete(docId);
+      continue;
+    }
+
+    const patch: Record<string, unknown> = {};
+    const deletes: string[] = [];
+    for (const [k, v] of Object.entries(op.payload || {})) {
+      if (v === '__deleteField__') {
+        deletes.push(k);
+      } else {
+        patch[k] = v;
+      }
+    }
+
+    const existing = byId.get(docId);
+    if (op.opType === 'set' && !op.merge) {
+      const nextObj = { ...patch, id: docId } as unknown as T;
+      byId.set(docId, nextObj);
+      if (!order.includes(docId)) order.unshift(docId);
+    } else if (existing) {
+      const merged = { ...existing, ...patch } as Record<string, unknown>;
+      for (const dKey of deletes) {
+        delete merged[dKey];
+      }
+      merged.id = docId;
+      byId.set(docId, merged as T);
+    } else if (op.opType === 'set') {
+      const nextObj = { ...patch, id: docId } as unknown as T;
+      byId.set(docId, nextObj);
+      if (!order.includes(docId)) order.unshift(docId);
+    }
+  }
+
+  const out: T[] = [];
+  for (const id of order) {
+    const item = byId.get(id);
+    if (item) out.push(item);
+  }
+  return out;
+}
+
+export function overlayPendingReplayOps<T extends { id: string }>(
+  collectionName: string,
+  baseList: readonly T[]
+): T[] {
+  return applyReplayOpsToList(collectionName, baseList, replayOps);
+}
+
 export function applyOptimisticCollectionCache<T>(
   cacheKey: string,
   updater: (prev: T[]) => T[]
@@ -921,7 +997,7 @@ export async function fastCommit<T>(
   }
 
   let timedOut = false;
-  const timeoutMs = options?.timeoutMs ?? 12000;
+  const timeoutMs = options?.timeoutMs ?? 4500;
 
   try {
     await Promise.race([

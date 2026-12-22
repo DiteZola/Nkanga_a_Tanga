@@ -92,7 +92,11 @@ import {
   saveOfflineSession,
 } from './lib/offlineAuth';
 import { readOfflineSnapshot, writeOfflineSnapshot } from './lib/offlineCache';
-import { getSyncSnapshot, syncPendingWritesNow } from './lib/offlineSyncQueue';
+import {
+  getSyncSnapshot,
+  overlayPendingReplayOps,
+  syncPendingWritesNow,
+} from './lib/offlineSyncQueue';
 import { recordAuditLog } from './lib/auditLogger';
 import {
   claimOrUpdateUsernameIndex,
@@ -1021,45 +1025,45 @@ function FamilyPlatformApp() {
         case '__all__': {
           const mems = readOfflineSnapshot<FamilyMember[]>('members');
           if (mems) {
-            setMembers(deduplicateFamilyMembers(mems));
+            setMembers(deduplicateFamilyMembers(overlayPendingReplayOps('members', mems)));
             if (mems.length > 0) setMembersLoaded(true);
           }
           const dir = readOfflineSnapshot<MemberDirectoryEntry[]>('memberDirectory');
           if (dir) setDirectory(dir);
           const pos = readOfflineSnapshot<SocialPost[]>('posts');
-          if (pos) setPosts(pos);
+          if (pos) setPosts(overlayPendingReplayOps('posts', pos));
           const pPos = readOfflineSnapshot<PendingPost[]>('pendingPosts');
-          if (pPos) setPendingPosts(pPos);
+          if (pPos) setPendingPosts(overlayPendingReplayOps('pendingPosts', pPos));
           const cons = readOfflineSnapshot<Contribution[]>('contributions');
-          if (cons) setContributions(cons);
+          if (cons) setContributions(overlayPendingReplayOps('contributions', cons));
           const exps = readOfflineSnapshot<Expense[]>('expenses');
-          if (exps) setExpenses(exps);
+          if (exps) setExpenses(overlayPendingReplayOps('expenses', exps));
           const lns = readOfflineSnapshot<FamilyLoan[]>('loans');
-          if (lns) setLoans(lns);
+          if (lns) setLoans(overlayPendingReplayOps('loans', lns));
           const ents = readOfflineSnapshot<FamilyEnterprise[]>('enterprises');
-          if (ents) setEnterprises(ents);
+          if (ents) setEnterprises(overlayPendingReplayOps('enterprises', ents));
           const evs = readOfflineSnapshot<FamilyEvent[]>('events');
-          if (evs) setEvents(evs);
+          if (evs) setEvents(overlayPendingReplayOps('events', evs));
           const sts = readOfflineSnapshot<FamilyStory[]>('stories');
-          if (sts) setStories(sts);
+          if (sts) setStories(overlayPendingReplayOps('stories', sts));
           const docs = readOfflineSnapshot<FamilyDocument[]>('documents');
-          if (docs) setDocuments(docs);
+          if (docs) setDocuments(overlayPendingReplayOps('documents', docs));
           const mDocs = readOfflineSnapshot<MemberUploadedDocument[]>('memberDocuments');
-          if (mDocs) setMemberDocuments(mDocs);
+          if (mDocs) setMemberDocuments(overlayPendingReplayOps('memberDocuments', mDocs));
           const kins = readOfflineSnapshot<KinshipAssertion[]>('kinshipAssertions');
-          if (kins) setKinshipAssertions(kins);
+          if (kins) setKinshipAssertions(overlayPendingReplayOps('kinshipAssertions', kins));
           const comms = readOfflineSnapshot<FamilyCommunication[]>('communications');
-          if (comms) setCommunications(comms);
+          if (comms) setCommunications(overlayPendingReplayOps('communications', comms));
           const reqs = readOfflineSnapshot<FileDownloadRequest[]>('fileDownloadRequests');
-          if (reqs) setFileRequests(reqs);
+          if (reqs) setFileRequests(overlayPendingReplayOps('fileDownloadRequests', reqs));
           const dReps = readOfflineSnapshot<DeathReport[]>('deathReports');
-          if (dReps) setDeathReports(dReps);
+          if (dReps) setDeathReports(overlayPendingReplayOps('deathReports', dReps));
           const pReqs = readOfflineSnapshot<PasswordSupportRequest[]>('passwordSupportRequests');
-          if (pReqs) setPasswordRequests(pReqs);
+          if (pReqs) setPasswordRequests(overlayPendingReplayOps('passwordSupportRequests', pReqs));
           const td = readOfflineSnapshot<TraditionalDisease[]>('traditionalDiseases');
-          if (td) setTraditionalDiseases(td);
+          if (td) setTraditionalDiseases(overlayPendingReplayOps('traditionalDiseases', td));
           const tr = readOfflineSnapshot<TraditionalRemedy[]>('traditionalRemedies');
-          if (tr) setTraditionalRemedies(tr);
+          if (tr) setTraditionalRemedies(overlayPendingReplayOps('traditionalRemedies', tr));
           const fs = readOfflineSnapshot<FamilySettings>('familySettings');
           if (fs) setSettings(fs);
           const pubH = readOfflineSnapshot<PublicHighlight[]>('publicHighlights');
@@ -1334,11 +1338,14 @@ function FamilyPlatformApp() {
     const unsubPosts = onSnapshot(
       qPosts,
       (snap) => {
-        const list = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<SocialPost, 'id'>),
-        }));
-        if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<SocialPost[]>('posts')?.length ?? 0) > 0) {
+        const list = overlayPendingReplayOps(
+          'posts',
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<SocialPost, 'id'>),
+          }))
+        );
+        if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<SocialPost[]>('posts')?.length ?? 0) > 0) {
           return;
         }
         setPosts(list);
@@ -1355,11 +1362,14 @@ function FamilyPlatformApp() {
     const unsubEvents = onSnapshot(
       qEvents,
       (snap) => {
-        const list = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<FamilyEvent, 'id'>),
-        }));
-        if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<FamilyEvent[]>('events')?.length ?? 0) > 0) {
+        const list = overlayPendingReplayOps(
+          'events',
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<FamilyEvent, 'id'>),
+          }))
+        );
+        if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<FamilyEvent[]>('events')?.length ?? 0) > 0) {
           return;
         }
         setEvents(list);
@@ -1376,11 +1386,14 @@ function FamilyPlatformApp() {
     const unsubComms = onSnapshot(
       qComms,
       (snap) => {
-        const list = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<FamilyCommunication, 'id'>),
-        }));
-        if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<FamilyCommunication[]>('communications')?.length ?? 0) > 0) {
+        const list = overlayPendingReplayOps(
+          'communications',
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<FamilyCommunication, 'id'>),
+          }))
+        );
+        if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<FamilyCommunication[]>('communications')?.length ?? 0) > 0) {
           return;
         }
         setCommunications(list);
@@ -1406,11 +1419,14 @@ function FamilyPlatformApp() {
     const unsubPendingPosts = onSnapshot(
       qPendingPosts,
       (snap) => {
-        const list = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<PendingPost, 'id'>),
-        }));
-        if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<PendingPost[]>('pendingPosts')?.length ?? 0) > 0) {
+        const list = overlayPendingReplayOps(
+          'pendingPosts',
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<PendingPost, 'id'>),
+          }))
+        );
+        if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<PendingPost[]>('pendingPosts')?.length ?? 0) > 0) {
           return;
         }
         setPendingPosts(list);
@@ -1442,11 +1458,14 @@ function FamilyPlatformApp() {
           limit(200)
         ),
         (snap) => {
-          const list = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<MemberUploadedDocument, 'id'>),
-          }));
-          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<MemberUploadedDocument[]>('memberDocuments')?.length ?? 0) > 0) {
+          const list = overlayPendingReplayOps(
+            'memberDocuments',
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<MemberUploadedDocument, 'id'>),
+            }))
+          );
+          if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<MemberUploadedDocument[]>('memberDocuments')?.length ?? 0) > 0) {
             return;
           }
           setMemberDocuments(list);
@@ -1457,11 +1476,14 @@ function FamilyPlatformApp() {
       unsubMembers = onSnapshot(
         query(collection(db, 'members'), where('familyId', '==', FAMILY_ID), limit(250)),
         (snap) => {
-          const rawList = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<FamilyMember, 'id'>),
-          }));
-          if (snap.metadata.fromCache && rawList.length === 0 && (readOfflineSnapshot<FamilyMember[]>('members')?.length ?? 0) > 0) {
+          const rawList = overlayPendingReplayOps(
+            'members',
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<FamilyMember, 'id'>),
+            }))
+          );
+          if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<FamilyMember[]>('members')?.length ?? 0) > 0) {
             setMembersLoaded(true);
             return;
           }
@@ -1483,11 +1505,14 @@ function FamilyPlatformApp() {
           limit(200)
         ),
         (snap) => {
-          const list = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<Contribution, 'id'>),
-          }));
-          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<Contribution[]>('contributions')?.length ?? 0) > 0) {
+          const list = overlayPendingReplayOps(
+            'contributions',
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<Contribution, 'id'>),
+            }))
+          );
+          if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<Contribution[]>('contributions')?.length ?? 0) > 0) {
             return;
           }
           setContributions(list);
@@ -1499,11 +1524,14 @@ function FamilyPlatformApp() {
       unsubExpenses = onSnapshot(
         query(collection(db, 'expenses'), where('familyId', '==', FAMILY_ID), limit(200)),
         (snap) => {
-          const list = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<Expense, 'id'>),
-          }));
-          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<Expense[]>('expenses')?.length ?? 0) > 0) {
+          const list = overlayPendingReplayOps(
+            'expenses',
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<Expense, 'id'>),
+            }))
+          );
+          if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<Expense[]>('expenses')?.length ?? 0) > 0) {
             return;
           }
           setExpenses(list);
@@ -1515,11 +1543,14 @@ function FamilyPlatformApp() {
       unsubLoans = onSnapshot(
         query(collection(db, 'loans'), where('familyId', '==', FAMILY_ID), limit(200)),
         (snap) => {
-          const list = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<FamilyLoan, 'id'>),
-          }));
-          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<FamilyLoan[]>('loans')?.length ?? 0) > 0) {
+          const list = overlayPendingReplayOps(
+            'loans',
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<FamilyLoan, 'id'>),
+            }))
+          );
+          if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<FamilyLoan[]>('loans')?.length ?? 0) > 0) {
             return;
           }
           setLoans(list);
@@ -1531,11 +1562,14 @@ function FamilyPlatformApp() {
       unsubEnts = onSnapshot(
         query(collection(db, 'enterprises'), where('familyId', '==', FAMILY_ID), limit(100)),
         (snap) => {
-          const list = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<FamilyEnterprise, 'id'>),
-          }));
-          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<FamilyEnterprise[]>('enterprises')?.length ?? 0) > 0) {
+          const list = overlayPendingReplayOps(
+            'enterprises',
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<FamilyEnterprise, 'id'>),
+            }))
+          );
+          if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<FamilyEnterprise[]>('enterprises')?.length ?? 0) > 0) {
             return;
           }
           setEnterprises(list);
@@ -1547,11 +1581,14 @@ function FamilyPlatformApp() {
       unsubDocs = onSnapshot(
         query(collection(db, 'documents'), where('familyId', '==', FAMILY_ID), limit(150)),
         (snap) => {
-          const list = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<FamilyDocument, 'id'>),
-          }));
-          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<FamilyDocument[]>('documents')?.length ?? 0) > 0) {
+          const list = overlayPendingReplayOps(
+            'documents',
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<FamilyDocument, 'id'>),
+            }))
+          );
+          if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<FamilyDocument[]>('documents')?.length ?? 0) > 0) {
             return;
           }
           setDocuments(list);
@@ -1563,11 +1600,14 @@ function FamilyPlatformApp() {
       unsubStories = onSnapshot(
         query(collection(db, 'stories'), where('familyId', '==', FAMILY_ID), limit(150)),
         (snap) => {
-          const list = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<FamilyStory, 'id'>),
-          }));
-          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<FamilyStory[]>('stories')?.length ?? 0) > 0) {
+          const list = overlayPendingReplayOps(
+            'stories',
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<FamilyStory, 'id'>),
+            }))
+          );
+          if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<FamilyStory[]>('stories')?.length ?? 0) > 0) {
             return;
           }
           setStories(list);
@@ -1593,11 +1633,14 @@ function FamilyPlatformApp() {
       unsubFileReqs = onSnapshot(
         qFileReqs,
         (snap) => {
-          const list = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<FileDownloadRequest, 'id'>),
-          }));
-          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<FileDownloadRequest[]>('fileDownloadRequests')?.length ?? 0) > 0) {
+          const list = overlayPendingReplayOps(
+            'fileDownloadRequests',
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<FileDownloadRequest, 'id'>),
+            }))
+          );
+          if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<FileDownloadRequest[]>('fileDownloadRequests')?.length ?? 0) > 0) {
             return;
           }
           setFileRequests(list);
@@ -1609,11 +1652,14 @@ function FamilyPlatformApp() {
       unsubDeathReports = onSnapshot(
         query(collection(db, 'deathReports'), where('familyId', '==', FAMILY_ID), limit(80)),
         (snap) => {
-          const list = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<DeathReport, 'id'>),
-          }));
-          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<DeathReport[]>('deathReports')?.length ?? 0) > 0) {
+          const list = overlayPendingReplayOps(
+            'deathReports',
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<DeathReport, 'id'>),
+            }))
+          );
+          if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<DeathReport[]>('deathReports')?.length ?? 0) > 0) {
             return;
           }
           setDeathReports(list);
@@ -1625,11 +1671,14 @@ function FamilyPlatformApp() {
       unsubKinships = onSnapshot(
         query(collection(db, 'kinshipAssertions'), where('familyId', '==', FAMILY_ID), limit(250)),
         (snap) => {
-          const list = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<KinshipAssertion, 'id'>),
-          }));
-          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<KinshipAssertion[]>('kinshipAssertions')?.length ?? 0) > 0) {
+          const list = overlayPendingReplayOps(
+            'kinshipAssertions',
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<KinshipAssertion, 'id'>),
+            }))
+          );
+          if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<KinshipAssertion[]>('kinshipAssertions')?.length ?? 0) > 0) {
             return;
           }
           setKinshipAssertions(list);
@@ -1643,11 +1692,14 @@ function FamilyPlatformApp() {
       unsubTraditionalDiseases = onSnapshot(
         query(collection(db, 'traditionalDiseases'), where('familyId', '==', FAMILY_ID), limit(250)),
         (snap) => {
-          const list = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<TraditionalDisease, 'id'>),
-          }));
-          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<TraditionalDisease[]>('traditionalDiseases')?.length ?? 0) > 0) {
+          const list = overlayPendingReplayOps(
+            'traditionalDiseases',
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<TraditionalDisease, 'id'>),
+            }))
+          );
+          if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<TraditionalDisease[]>('traditionalDiseases')?.length ?? 0) > 0) {
             return;
           }
           setTraditionalDiseases(list);
@@ -1659,11 +1711,14 @@ function FamilyPlatformApp() {
       unsubTraditionalRemedies = onSnapshot(
         query(collection(db, 'traditionalRemedies'), where('familyId', '==', FAMILY_ID), limit(250)),
         (snap) => {
-          const list = snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<TraditionalRemedy, 'id'>),
-          }));
-          if (snap.metadata.fromCache && list.length === 0 && (readOfflineSnapshot<TraditionalRemedy[]>('traditionalRemedies')?.length ?? 0) > 0) {
+          const list = overlayPendingReplayOps(
+            'traditionalRemedies',
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<TraditionalRemedy, 'id'>),
+            }))
+          );
+          if (snap.metadata.fromCache && snap.docs.length === 0 && (readOfflineSnapshot<TraditionalRemedy[]>('traditionalRemedies')?.length ?? 0) > 0) {
             return;
           }
           setTraditionalRemedies(list);
@@ -1703,10 +1758,13 @@ function FamilyPlatformApp() {
     const unsubPasswordReqs = onSnapshot(
       qPasswordReqs,
       (snap) => {
-        const list = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<PasswordSupportRequest, 'id'>),
-        }));
+        const list = overlayPendingReplayOps(
+          'passwordSupportRequests',
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<PasswordSupportRequest, 'id'>),
+          }))
+        );
         setPasswordRequests(list);
         writeOfflineSnapshot('passwordSupportRequests', list);
       },

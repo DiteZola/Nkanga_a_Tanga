@@ -39,7 +39,11 @@ import {
   formatVitalBadgeShort,
   getDirectFamilyRelations,
 } from '../lib/lineage';
-import { compareTreasuryRecordsAscByEvent } from '../lib/treasuryUtils';
+import { calculateLoanMetrics } from '../lib/loanInterest';
+import {
+  buildExpenseSummaryBreakdown,
+  compareTreasuryRecordsAscByEvent,
+} from '../lib/treasuryUtils';
 import {
   isEventEligibleForFamilyDossier,
   isPostEligibleForFamilyDossier,
@@ -137,26 +141,65 @@ function buildInitialDraft(
 
   if (payload.kind === 'treasury') {
     const mode = payload.treasuryReportMode || 'detailed';
-    const memberRows = [...(payload.treasuryMemberRows || [])].sort((a, b) =>
-      a.displayName.localeCompare(b.displayName, 'pt', { sensitivity: 'base' })
-    );
+    const memberRows = [...(payload.treasuryMemberRows || [])]
+      .filter((mr) => mr.contributionCount > 0)
+      .sort((a, b) =>
+        a.displayName.localeCompare(b.displayName, 'pt', { sensitivity: 'base' })
+      );
 
     if (mode === 'summary') {
-      const rows: EditablePreviewRow[] = memberRows.map((mr) => ({
-        id: `summary:${mr.memberKey}`,
-        title: mr.displayName,
-        subtitle:
-          mr.totalMeetings > 0
-            ? `${mr.contributionCount} contrib. · ${mr.meetingsAttended}/${mr.totalMeetings} reuniões (${mr.attendancePct}%)`
-            : `${mr.contributionCount} contrib. · Sem reuniões registadas`,
-        meta: formatAOA(mr.totalContributedAOA),
-        note: mr.lastContributionDate ? `Última: ${mr.lastContributionDate}` : 'Ordem alfabética',
-      }));
+      const expenses = payload.expenses || [];
+      const loans = payload.loans || [];
+      const expBreakdown = buildExpenseSummaryBreakdown(expenses);
+      const defaultRate = payload.settings.defaultLoanInterestRate || 0;
+      const defaultPeriod = payload.settings.defaultLoanInterestPeriod || 'monthly';
+      const sortedLoans = [...loans].sort((a, b) =>
+        compareTreasuryRecordsAscByEvent(
+          { date: a.date, eventTitle: a.eventTitle, createdAt: a.createdAt, label: a.partyName },
+          { date: b.date, eventTitle: b.eventTitle, createdAt: b.createdAt, label: b.partyName }
+        )
+      );
+
+      const rows: EditablePreviewRow[] = [
+        ...memberRows.map((mr) => ({
+          id: `summary:${mr.memberKey}`,
+          title: mr.displayName,
+          subtitle:
+            mr.totalMeetings > 0
+              ? `${mr.contributionCount} contrib. · ${mr.meetingsAttended}/${mr.totalMeetings} reuniões (${mr.attendancePct}%)`
+              : `${mr.contributionCount} contrib. · Sem reuniões registadas`,
+          meta: formatAOA(mr.totalContributedAOA),
+          note: mr.lastContributionDate ? `Última: ${mr.lastContributionDate}` : 'Ordem alfabética',
+        })),
+        ...expBreakdown.byCategory.map((cat) => ({
+          id: `summary_exp:${cat.category}`,
+          title: `Despesa: ${cat.category}`,
+          subtitle: `${cat.count} registo(s) nesta categoria`,
+          meta: formatAOA(cat.totalAOA),
+          note: 'Resumo de Despesas',
+        })),
+        ...sortedLoans.map((l) => {
+          const metrics = calculateLoanMetrics(l, defaultRate, defaultPeriod);
+          const statusLabel =
+            l.status === 'settled'
+              ? 'Liquidado'
+              : l.status === 'partially_paid'
+              ? 'Parcial'
+              : 'Em Aberto';
+          return {
+            id: `summary_loan:${l.id}`,
+            title: `${l.loanType === 'emprestimo_concedido' ? 'Empréstimo' : 'Dívida'}: ${l.partyName}`,
+            subtitle: `Principal: ${formatAOA(l.principalAOA)} · Pago: ${formatAOA(l.paidAmountAOA)} · Juros: ${formatAOA(metrics.accumulatedInterestAOA)}`,
+            meta: `${l.date || '—'} · Saldo: ${formatAOA(metrics.remainingWithInterestAOA)}`,
+            note: `Resumo de Empréstimos / Dívidas (${statusLabel})`,
+          };
+        }),
+      ];
       return {
         kind: 'treasury',
         documentTitle: 'Relatório Resumo da Caixa da Família',
         documentSubtitle:
-          'Resumo Alfabético por Membro: Contribuições Totais, Nº de Contribuições & Assiduidade em Reuniões',
+          'Resumo Alfabético (Apenas Contribuintes), Despesas & Empréstimos / Dívidas',
         rows,
         photos: [],
       };
