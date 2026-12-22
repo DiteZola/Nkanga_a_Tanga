@@ -70,6 +70,7 @@ import {
 } from './lib/firebase';
 import {
   cacheKnownFamilyNames,
+  cacheKnownGlobalNames,
   cacheKnownPersonEntries,
   cacheKnownVillages,
   deduplicateFamilyMembers,
@@ -1788,7 +1789,46 @@ function FamilyPlatformApp() {
       })),
     ];
     cacheKnownPersonEntries(personEntries);
-  }, [members, directory, settings]);
+
+    cacheKnownGlobalNames([
+      ...members.flatMap((m) => [
+        { name: m.fullName, source: 'member' as const, subtitle: `${m.familyName || 'Ne Nkanga'} · ${m.originVillage || 'Tanga'}` },
+        ...(m.fatherName ? [{ name: m.fatherName, source: 'parent' as const, subtitle: `Pai de ${m.fullName}` }] : []),
+        ...(m.motherName ? [{ name: m.motherName, source: 'parent' as const, subtitle: `Mãe de ${m.fullName}` }] : []),
+        ...(m.spouseNames || []).map((sp) => ({ name: sp, source: 'spouse' as const, subtitle: `Cônjuge de ${m.fullName}` })),
+      ]),
+      ...directory.map((d) => ({
+        name: d.displayName,
+        source: 'directory' as const,
+        subtitle: d.village ? `Conta · ${d.village}` : 'Conta registada',
+      })),
+      ...contributions.map((c) => ({
+        name: c.memberName,
+        source: 'contribution' as const,
+        subtitle: `Contribuinte · ${c.country || c.originRegion}`,
+      })),
+      ...expenses.map((ex) => ({
+        name: ex.beneficiary,
+        source: 'expense' as const,
+        subtitle: `Beneficiário · ${ex.category}`,
+      })),
+      ...loans.map((l) => ({
+        name: l.partyName,
+        source: 'loan' as const,
+        subtitle: l.loanType === 'emprestimo_concedido' ? 'Mutuário' : 'Credor',
+      })),
+      ...stories.map((st) => ({
+        name: st.narrator || '',
+        source: 'story' as const,
+        subtitle: 'Narrador de história',
+      })),
+      ...traditionalRemedies.map((rem) => ({
+        name: rem.originOrSource || '',
+        source: 'remedy' as const,
+        subtitle: 'Fonte de receita tradicional',
+      })),
+    ]);
+  }, [members, directory, settings, contributions, expenses, loans, stories, traditionalRemedies]);
 
   // 4b. Automatically ensure General Admin & active core family members exist in `members` with their lineage & generation
   useEffect(() => {

@@ -187,6 +187,9 @@ export async function openOrDownloadFamilyMedia(
   let objectUrlToRevoke: string | null = null;
 
   if (resolved.startsWith('data:')) {
+    if (!/^data:(?:image\/(?:jpeg|jpg|png|webp|gif)|application\/pdf);base64,/i.test(resolved)) {
+      throw new Error('Tipo de ficheiro não permitido por segurança.');
+    }
     const blob = dataUrlToBlob(resolved);
     if (blob) {
       objectUrlToRevoke = URL.createObjectURL(blob);
@@ -194,12 +197,15 @@ export async function openOrDownloadFamilyMedia(
     }
   } else if (resolved.startsWith('/') && typeof window !== 'undefined') {
     href = `${window.location.origin}${resolved}`;
+  } else if (!/^(https?:|blob:)/i.test(resolved) && !resolved.startsWith('./') && !resolved.startsWith('../')) {
+    throw new Error('Endereço de ficheiro inválido ou inseguro.');
   }
 
+  const safeFilename = (filename || 'ficheiro').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').slice(0, 120);
   const link = document.createElement('a');
   link.href = href;
   if (mode === 'download') {
-    link.download = filename;
+    link.download = safeFilename;
   } else {
     link.target = '_blank';
     link.rel = 'noopener noreferrer';

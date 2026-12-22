@@ -14,6 +14,12 @@ service cloud.firestore {
     function isSignedIn() { return request.auth != null; }
     function isOwner(uid) { return isSignedIn() && request.auth.uid == uid; }
     function isFamily(data) { return ('familyId' in data) && data.familyId == 'ne-nkanga'; }
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+    function isOptionalBoundedString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
 
     function isBootstrappedAdmin() {
       return isSignedIn() &&
@@ -146,8 +152,10 @@ service cloud.firestore {
 
     match /usernameIndex/{usernameKey} {
       allow get: if resource == null || isFamily(existing());
-      allow create: if isSignedIn() && isFamily(incoming()) && incoming().uid == request.auth.uid;
-      allow update: if isSignedIn() && isFamily(incoming()) && incoming().uid == request.auth.uid && existing().uid == request.auth.uid;
+      allow create: if isSignedIn() && isFamily(incoming()) && incoming().uid == request.auth.uid &&
+        usernameKey.size() >= 3 && usernameKey.size() <= 40;
+      allow update: if isSignedIn() && isFamily(incoming()) && incoming().uid == request.auth.uid &&
+        existing().uid == request.auth.uid && usernameKey.size() >= 3 && usernameKey.size() <= 40;
       allow delete: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
     }
 
@@ -282,8 +290,13 @@ service cloud.firestore {
     match /pendingPosts/{postId} {
       allow get: if isElder() || (isActive() && (resource == null || existing().get('authorUid', '') == request.auth.uid));
       allow list: if isFamily(existing()) && (isElder() || (isActive() && existing().get('authorUid', '') == request.auth.uid));
-      allow create: if isActive() && isFamily(incoming()) && incoming().authorUid == request.auth.uid && incoming().moderationStatus == 'pending';
-      allow update: if isElder() && isFamily(incoming());
+      allow create: if isActive() && isFamily(incoming()) && incoming().authorUid == request.auth.uid &&
+        incoming().moderationStatus == 'pending' &&
+        isBoundedString(incoming().content, 1, 8000) &&
+        isOptionalBoundedString(incoming(), 'title', 240);
+      allow update: if isElder() && isFamily(incoming()) &&
+        isOptionalBoundedString(incoming(), 'content', 8000) &&
+        isOptionalBoundedString(incoming(), 'rejectionReason', 500);
       allow delete: if isElder() || (isActive() && existing().get('authorUid', '') == request.auth.uid);
     }
 
@@ -305,19 +318,27 @@ service cloud.firestore {
     match /memberDocuments/{docId} {
       allow get: if isCore() && (resource == null || isFamily(existing()));
       allow list: if isCore() && isFamily(existing());
-      allow create: if isCore() && isFamily(incoming()) && incoming().uploadedByUid == request.auth.uid;
+      allow create: if isCore() && isFamily(incoming()) && incoming().uploadedByUid == request.auth.uid &&
+        isOptionalBoundedString(incoming(), 'title', 240) &&
+        isOptionalBoundedString(incoming(), 'description', 4000);
       allow update: if isCore() && isFamily(incoming()) && (
         isElder() ||
         (existing().get('uploadedByUid', '') == request.auth.uid && !('approvedForOfficialDoc' in incoming().diff(existing()).affectedKeys()))
-      );
+      ) && isOptionalBoundedString(incoming(), 'title', 240) &&
+        isOptionalBoundedString(incoming(), 'description', 4000);
       allow delete: if isElder() || (isCore() && existing().get('uploadedByUid', '') == request.auth.uid);
     }
 
     match /events/{eventId} {
       allow get: if isActive() && (resource == null || isFamily(existing()));
       allow list: if isActive() && isFamily(existing());
-      allow create: if isCore() && isFamily(incoming()) && incoming().createdBy == request.auth.uid;
-      allow update: if isActive() && isFamily(incoming()) && (
+      allow create: if isCore() && isFamily(incoming()) && incoming().createdBy == request.auth.uid &&
+        isBoundedString(incoming().title, 1, 240) &&
+        isOptionalBoundedString(incoming(), 'summary', 8000) &&
+        isOptionalBoundedString(incoming(), 'location', 240);
+      allow update: if isActive() && isFamily(incoming()) &&
+        isOptionalBoundedString(incoming(), 'title', 240) &&
+        isOptionalBoundedString(incoming(), 'summary', 8000) && (
         isSecretary() ||
         (
           isCore() && existing().get('createdBy', '') == request.auth.uid &&
@@ -332,14 +353,16 @@ service cloud.firestore {
       match /attendances/{attendeeId} {
         allow get: if isActive() && exists(/databases/$(database)/documents/events/$(eventId)) && (resource == null || isFamily(existing()));
         allow list: if isActive() && exists(/databases/$(database)/documents/events/$(eventId)) && isFamily(existing());
-        allow create: if isActive() && isFamily(incoming()) && incoming().markedByUid == request.auth.uid;
+        allow create: if isActive() && isFamily(incoming()) && incoming().markedByUid == request.auth.uid &&
+          isOptionalBoundedString(incoming(), 'fullName', 200);
         allow delete: if isSecretary() || (isActive() && existing().get('markedByUid', '') == request.auth.uid);
       }
 
       match /comments/{commentId} {
         allow get: if isActive() && exists(/databases/$(database)/documents/events/$(eventId)) && (resource == null || isFamily(existing()));
         allow list: if isActive() && exists(/databases/$(database)/documents/events/$(eventId)) && isFamily(existing());
-        allow create: if isActive() && isFamily(incoming()) && incoming().authorUid == request.auth.uid;
+        allow create: if isActive() && isFamily(incoming()) && incoming().authorUid == request.auth.uid &&
+          isBoundedString(incoming().text, 1, 1500);
         allow delete: if isSecretary() || (isActive() && existing().get('authorUid', '') == request.auth.uid);
       }
     }
@@ -398,7 +421,10 @@ service cloud.firestore {
       allow get: if isActive() && (resource == null || isFamily(existing()));
       allow list: if isActive() && isFamily(existing());
       allow create: if isCore() && isFamily(incoming()) && incoming().authorUid == request.auth.uid &&
-        (isSecretary() || incoming().channel != 'Comunicado Oficial');
+        (isSecretary() || incoming().channel != 'Comunicado Oficial') &&
+        isOptionalBoundedString(incoming(), 'text', 4000) &&
+        isOptionalBoundedString(incoming(), 'body', 4000) &&
+        isOptionalBoundedString(incoming(), 'title', 240);
       allow delete: if isSecretary() || (isCore() && existing().get('authorUid', '') == request.auth.uid);
     }
 
@@ -408,35 +434,49 @@ service cloud.firestore {
     match /documents/{documentId} {
       allow get: if isCore() && (resource == null || isFamily(existing()));
       allow list: if isCore() && isFamily(existing());
-      allow create: if isSecretary() && isFamily(incoming());
-      allow update: if isElder() && isFamily(incoming());
+      allow create: if isSecretary() && isFamily(incoming()) &&
+        isOptionalBoundedString(incoming(), 'title', 240) &&
+        isOptionalBoundedString(incoming(), 'content', 40000);
+      allow update: if isElder() && isFamily(incoming()) &&
+        isOptionalBoundedString(incoming(), 'title', 240) &&
+        isOptionalBoundedString(incoming(), 'content', 40000);
       allow delete: if isSecretary();
     }
 
     match /contributions/{contributionId} {
       allow get: if isCore() && (resource == null || isFamily(existing()));
       allow list: if isCore() && isFamily(existing());
-      allow create, update: if isElder() && isFamily(incoming());
+      allow create, update: if isElder() && isFamily(incoming()) &&
+        isBoundedString(incoming().memberName, 1, 200) &&
+        isOptionalBoundedString(incoming(), 'notes', 1000) &&
+        isOptionalBoundedString(incoming(), 'reference', 160);
       allow delete: if isElder();
     }
 
     match /expenses/{expenseId} {
       allow get: if isCore() && (resource == null || isFamily(existing()));
       allow list: if isCore() && isFamily(existing());
-      allow create, update: if isElder() && isFamily(incoming());
+      allow create, update: if isElder() && isFamily(incoming()) &&
+        isBoundedString(incoming().title, 1, 240) &&
+        isBoundedString(incoming().beneficiary, 1, 200) &&
+        isOptionalBoundedString(incoming(), 'notes', 1000);
       allow delete: if isElder();
     }
 
     match /loans/{loanId} {
       allow get: if isCore() && (resource == null || isFamily(existing()));
       allow list: if isCore() && isFamily(existing());
-      allow create, update: if isElder() && isFamily(incoming());
+      allow create, update: if isElder() && isFamily(incoming()) &&
+        isBoundedString(incoming().partyName, 1, 200) &&
+        isOptionalBoundedString(incoming(), 'purpose', 500) &&
+        isOptionalBoundedString(incoming(), 'notes', 1000);
       allow delete: if isElder();
 
       match /settlements/{settlementId} {
         allow get: if isCore() && exists(/databases/$(database)/documents/loans/$(loanId)) && (resource == null || isFamily(existing()));
         allow list: if isCore() && exists(/databases/$(database)/documents/loans/$(loanId)) && isFamily(existing());
-        allow create, update: if isElder() && isFamily(incoming());
+        allow create, update: if isElder() && isFamily(incoming()) &&
+          isOptionalBoundedString(incoming(), 'notes', 1000);
         allow delete: if isElder();
       }
     }
@@ -465,7 +505,8 @@ service cloud.firestore {
     match /fileDownloadRequests/{requestId} {
       allow get: if isElder() || (isCore() && (resource == null || existing().get('requesterUid', '') == request.auth.uid));
       allow list: if isElder() || (isCore() && existing().get('requesterUid', '') == request.auth.uid);
-      allow create: if isCore() && isFamily(incoming()) && incoming().requesterUid == request.auth.uid;
+      allow create: if isCore() && isFamily(incoming()) && incoming().requesterUid == request.auth.uid &&
+        isOptionalBoundedString(incoming(), 'purposeDetails', 1000);
       allow update: if isElder();
       allow delete: if isAdmin() || (isCore() && existing().get('requesterUid', '') == request.auth.uid && existing().get('status', '') == 'pending');
     }
@@ -473,7 +514,10 @@ service cloud.firestore {
     match /deathReports/{reportId} {
       allow get: if isCore() && (resource == null || isFamily(existing()));
       allow list: if isCore() && isFamily(existing());
-      allow create: if isCore() && isFamily(incoming()) && incoming().reportedByUid == request.auth.uid && incoming().status == 'pending';
+      allow create: if isCore() && isFamily(incoming()) && incoming().reportedByUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        isOptionalBoundedString(incoming(), 'causeOrNotes', 1000) &&
+        isOptionalBoundedString(incoming(), 'deathPlace', 240);
       allow update: if isElder() && existing().get('status', '') != 'confirmed';
       allow delete: if isElder() || (isCore() && existing().get('reportedByUid', '') == request.auth.uid && existing().get('status', '') == 'pending');
     }
@@ -481,15 +525,19 @@ service cloud.firestore {
     match /passwordSupportRequests/{requestId} {
       allow get: if isAdmin() || (isSignedIn() && (resource == null || existing().get('requesterUid', '') == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && existing().get('requesterUid', '') == request.auth.uid);
-      allow create: if isSignedIn() && isFamily(incoming()) && incoming().requesterUid == request.auth.uid && incoming().status == 'pending';
-      allow update: if isAdmin();
+      allow create: if isSignedIn() && isFamily(incoming()) && incoming().requesterUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        isBoundedString(incoming().reason, 1, 1000);
+      allow update: if isAdmin() && isOptionalBoundedString(incoming(), 'adminNote', 1000);
       allow delete: if isAdmin() || (isSignedIn() && existing().get('requesterUid', '') == request.auth.uid && existing().get('status', '') == 'pending');
     }
 
     match /securityAuditLogs/{logId} {
       allow get: if isElder() && (resource == null || isFamily(existing()));
       allow list: if isElder() && isFamily(existing());
-      allow create: if isActive() && isFamily(incoming()) && incoming().actorUid == request.auth.uid;
+      allow create: if isActive() && isFamily(incoming()) && incoming().actorUid == request.auth.uid &&
+        isBoundedString(incoming().action, 1, 120) &&
+        isBoundedString(incoming().details, 1, 1000);
     }
   }
 }

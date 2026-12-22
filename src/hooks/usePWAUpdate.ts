@@ -68,7 +68,10 @@ async function fetchVersionFresh(url: string): Promise<Response | null> {
   try {
     return await fetch(url, {
       cache: 'no-store',
-      headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' },
+      headers: {
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        Pragma: 'no-cache',
+      },
     });
   } catch {
     try {
@@ -126,7 +129,7 @@ export function initPWAUpdater(): void {
 
   // Run regardless of Service Worker availability (important for GitHub Pages and iframes)
   void checkRemoteVersionJson();
-  setInterval(runVersionCheck, 60 * 1000);
+  setInterval(runVersionCheck, 30 * 1000);
   window.addEventListener('focus', runVersionCheck);
   window.addEventListener('online', runVersionCheck);
   document.addEventListener('visibilitychange', () => {

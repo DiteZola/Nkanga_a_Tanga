@@ -68,6 +68,7 @@ type PdfThemeVariant =
   | 'treasury'
   | 'history'
   | 'dossier'
+  | 'official'
   | 'event'
   | 'story'
   | 'remedies';
@@ -105,9 +106,15 @@ const VARIANT_THEMES: Record<PdfThemeVariant, VariantThemeSpec> = {
     softFillRgb: [248, 250, 252],
   },
   dossier: {
+    bannerRgb: [30, 41, 59],
+    accentRgb: [217, 119, 6],
+    badgeLabel: 'DOSSIÊ HISTÓRICO COMPLETO',
+    softFillRgb: [248, 250, 252],
+  },
+  official: {
     bannerRgb: [10, 36, 86],
     accentRgb: [244, 180, 0],
-    badgeLabel: 'DOSSIER OFICIAL DA FAMÍLIA',
+    badgeLabel: 'DOCUMENTO OFICIAL (TEXTO)',
     softFillRgb: [255, 251, 235],
   },
   event: {
@@ -2448,16 +2455,24 @@ async function buildUnifiedHistoricalOfficialPDF(
     postCommentsByPost?: Record<string, PostComment[]>;
   },
   outputFilename: string,
-  curatedDraft?: PdfCuratedDraft
+  curatedDraft?: PdfCuratedDraft,
+  documentVariant: 'historical_dossier' | 'official_document' = 'historical_dossier'
 ) {
+  const isOfficialDocument = documentVariant === 'official_document';
+  const maxPhotosPerItem = isOfficialDocument ? 2 : Infinity;
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   let y = await addDocumentHeader(
     doc,
-    curatedDraft?.documentTitle || 'Dossiê Histórico & Oficial da Família Ne Nkanga',
+    curatedDraft?.documentTitle ||
+      (isOfficialDocument
+        ? 'Documento Oficial Consolidado da Família Ne Nkanga'
+        : 'Dossiê Histórico Completo da Família Ne Nkanga'),
     curatedDraft?.documentSubtitle ||
-      'Cronologia Oficial: Eventos & Publicações Aprovadas (Títulos, Descrições, Comentários & Fotos · Mais Antigo -> Mais Novo)',
+      (isOfficialDocument
+        ? 'Registo Formal Textual: Atas, Eventos, Histórias & Publicações Aprovadas (Máx. 2 Fotos por Publicação)'
+        : 'Arquivo Integral: Todas as Informações, Eventos, Histórias, Atas, Publicações Aprovadas & Todas as Fotografias'),
     settings,
-    'dossier'
+    isOfficialDocument ? 'official' : 'dossier'
   );
 
   const curatedEntriesMap = curatedDraft?.entries
@@ -2708,13 +2723,18 @@ async function buildUnifiedHistoricalOfficialPDF(
             }))
           : [];
       const uniqueEventInline = claimUniquePhotos(rawEventInline, seenUnifiedPhotoKeys);
-      if (uniqueEventInline.length > 0) {
+      const selectedEventInline =
+        uniqueEventInline.length > maxPhotosPerItem
+          ? uniqueEventInline.slice(0, maxPhotosPerItem)
+          : uniqueEventInline;
+      const omittedEventPhotos = Math.max(0, uniqueEventInline.length - selectedEventInline.length);
+      if (selectedEventInline.length > 0) {
         const loadedImgs = await Promise.all(
-          uniqueEventInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
+          selectedEventInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
         );
         const readyPhotos = loadedImgs
           .map((photo, pIdx) =>
-            photo ? { photo, caption: uniqueEventInline[pIdx].caption } : null
+            photo ? { photo, caption: selectedEventInline[pIdx].caption } : null
           )
           .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
 
@@ -2723,9 +2743,27 @@ async function buildUnifiedHistoricalOfficialPDF(
           doc.setFont('helvetica', 'bold');
           doc.setFontSize(8.5);
           doc.setTextColor(...ROYAL_BLUE);
-          doc.text(`Fotografias do Evento (${readyPhotos.length}):`, 14, y);
+          doc.text(
+            isOfficialDocument
+              ? `Fotografias Selecionadas (${readyPhotos.length} de ${uniqueEventInline.length} · Documento Oficial):`
+              : `Fotografias do Evento (${readyPhotos.length}):`,
+            14,
+            y
+          );
           y += 4;
           y = await renderPhotoGridPairs(doc, readyPhotos, y);
+        }
+        if (omittedEventPhotos > 0) {
+          y = ensurePageSpace(doc, y, 7);
+          doc.setFont('helvetica', 'italic');
+          doc.setFontSize(7.8);
+          doc.setTextColor(...TEXT_MUTED);
+          doc.text(
+            `Nota: Documento Oficial apresenta apenas as 2 primeiras fotografias (+${omittedEventPhotos} disponíveis no Dossiê Histórico Completo).`,
+            14,
+            y
+          );
+          y += 4.5;
         }
       }
 
@@ -2812,17 +2850,34 @@ async function buildUnifiedHistoricalOfficialPDF(
             }))
           : [];
       const uniqueStoryInline = claimUniquePhotos(rawStoryInline, seenUnifiedPhotoKeys);
-      if (uniqueStoryInline.length > 0) {
+      const selectedStoryInline =
+        uniqueStoryInline.length > maxPhotosPerItem
+          ? uniqueStoryInline.slice(0, maxPhotosPerItem)
+          : uniqueStoryInline;
+      const omittedStoryPhotos = Math.max(0, uniqueStoryInline.length - selectedStoryInline.length);
+      if (selectedStoryInline.length > 0) {
         const loadedStoryImgs = await Promise.all(
-          uniqueStoryInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
+          selectedStoryInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
         );
         const readyStoryPhotos = loadedStoryImgs
           .map((photo, pIdx) =>
-            photo ? { photo, caption: uniqueStoryInline[pIdx].caption } : null
+            photo ? { photo, caption: selectedStoryInline[pIdx].caption } : null
           )
           .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
         if (readyStoryPhotos.length > 0) {
           y = await renderPhotoGridPairs(doc, readyStoryPhotos, y);
+        }
+        if (omittedStoryPhotos > 0) {
+          y = ensurePageSpace(doc, y, 7);
+          doc.setFont('helvetica', 'italic');
+          doc.setFontSize(7.8);
+          doc.setTextColor(...TEXT_MUTED);
+          doc.text(
+            `Nota: Documento Oficial apresenta apenas as 2 primeiras fotografias (+${omittedStoryPhotos} disponíveis no Dossiê Histórico Completo).`,
+            14,
+            y
+          );
+          y += 4.5;
         }
       }
 
@@ -2995,13 +3050,18 @@ async function buildUnifiedHistoricalOfficialPDF(
               `Fotografia ${pIdx + 1} · ${postTitle} (${dateLabel})`,
           }));
       const uniquePostInline = claimUniquePhotos(rawPostInline, seenUnifiedPhotoKeys);
-      if (uniquePostInline.length > 0) {
+      const selectedPostInline =
+        uniquePostInline.length > maxPhotosPerItem
+          ? uniquePostInline.slice(0, maxPhotosPerItem)
+          : uniquePostInline;
+      const omittedPostPhotos = Math.max(0, uniquePostInline.length - selectedPostInline.length);
+      if (selectedPostInline.length > 0) {
         const loadedImgs = await Promise.all(
-          uniquePostInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
+          selectedPostInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
         );
         const readyPhotos = loadedImgs
           .map((photo, pIdx) =>
-            photo ? { photo, caption: uniquePostInline[pIdx].caption } : null
+            photo ? { photo, caption: selectedPostInline[pIdx].caption } : null
           )
           .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
 
@@ -3010,9 +3070,27 @@ async function buildUnifiedHistoricalOfficialPDF(
           doc.setFont('helvetica', 'bold');
           doc.setFontSize(8.5);
           doc.setTextColor(...ROYAL_BLUE);
-          doc.text(`Fotografias da Publicação (${readyPhotos.length}):`, 14, y);
+          doc.text(
+            isOfficialDocument
+              ? `Fotografias Selecionadas (${readyPhotos.length} de ${uniquePostInline.length} · Documento Oficial):`
+              : `Fotografias da Publicação (${readyPhotos.length}):`,
+            14,
+            y
+          );
           y += 4;
           y = await renderPhotoGridPairs(doc, readyPhotos, y);
+        }
+        if (omittedPostPhotos > 0) {
+          y = ensurePageSpace(doc, y, 7);
+          doc.setFont('helvetica', 'italic');
+          doc.setFontSize(7.8);
+          doc.setTextColor(...TEXT_MUTED);
+          doc.text(
+            `Nota: Documento Oficial apresenta apenas as 2 primeiras fotografias (+${omittedPostPhotos} disponíveis no Dossiê Histórico Completo).`,
+            14,
+            y
+          );
+          y += 4.5;
         }
       }
 
@@ -3126,12 +3204,25 @@ async function buildUnifiedHistoricalOfficialPDF(
   );
 
   if (orderedGallery.length > 0) {
-    await renderOfficialPhotoGallerySection(
-      doc,
-      `${nextSectionNumber}. Registos Visuais & Documentos Fotográficos Anexos (Mais Antigo -> Mais Novo)`,
-      orderedGallery,
-      y
-    );
+    if (isOfficialDocument) {
+      y = ensurePageSpace(doc, y, 12);
+      doc.setFont('helvetica', 'italic');
+      doc.setFontSize(8.2);
+      doc.setTextColor(...TEXT_MUTED);
+      doc.text(
+        `Nota: Existem ${orderedGallery.length} anexo(s) fotográfico(s) adicional(is) preservados na íntegra no Dossiê Histórico Completo.`,
+        14,
+        y
+      );
+      y += 6;
+    } else {
+      await renderOfficialPhotoGallerySection(
+        doc,
+        `${nextSectionNumber}. Registos Visuais & Documentos Fotográficos Anexos (Mais Antigo -> Mais Novo)`,
+        orderedGallery,
+        y
+      );
+    }
   }
 
   addFooters(doc, settings);
@@ -3157,8 +3248,9 @@ export async function generateHistoryEventsPDF(
       eventCommentsByEvent: options.eventCommentsByEvent,
       postCommentsByPost: options.postCommentsByPost,
     },
-    `Dossier_Historico_Ne_Nkanga_${new Date().toISOString().slice(0, 10)}.pdf`,
-    curatedDraft
+    `Dossier_Historico_Completo_Ne_Nkanga_${new Date().toISOString().slice(0, 10)}.pdf`,
+    curatedDraft,
+    'historical_dossier'
   );
 }
 
@@ -3183,8 +3275,9 @@ export async function generateOfficialElderDossierPDF(
       eventCommentsByEvent: options.eventCommentsByEvent,
       postCommentsByPost: options.postCommentsByPost,
     },
-    `Dossier_Oficial_Familia_Ne_Nkanga_${new Date().toISOString().slice(0, 10)}.pdf`,
-    curatedDraft
+    `Documento_Oficial_Familia_Ne_Nkanga_${new Date().toISOString().slice(0, 10)}.pdf`,
+    curatedDraft,
+    'official_document'
   );
 }
 

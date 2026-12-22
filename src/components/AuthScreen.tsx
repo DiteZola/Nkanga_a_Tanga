@@ -60,6 +60,13 @@ import {
   verifyOfflineAuthCredential,
 } from '../lib/offlineAuth';
 import {
+  clearAuthAttemptFailures,
+  detectBotSubmissionSignals,
+  getAuthCooldownSeconds,
+  recordAuthAttemptFailure,
+  validateStrongPassword,
+} from '../lib/securityGuard';
+import {
   DocumentType,
   MAX_IMAGE_UPLOAD_BYTES,
   sanitizePhoneDigits,
@@ -248,6 +255,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [showGoogleRedirectFallback, setShowGoogleRedirectFallback] = useState(false);
   const [unauthorizedHost, setUnauthorizedHost] = useState<string | null>(null);
   const [copiedHost, setCopiedHost] = useState(false);
+  const [honeypot, setHoneypot] = useState('');
+  const [registerOpenedAtMs, setRegisterOpenedAtMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (mode === 'register') {
+      setRegisterOpenedAtMs(Date.now());
+    }
+  }, [mode]);
 
   const mapAuthErrorMessage = (err: unknown, context: 'google' | 'email_login' | 'email_register') => {
     const code = (err as { code?: string })?.code || '';
@@ -520,6 +535,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setInfoMsg(null);
     setUnauthorizedHost(null);
 
+    if (detectBotSubmissionSignals({ honeypotValue: honeypot })) {
+      setErrorMsg('Submissão bloqueada pela verificação de segurança. Recarregue a página e tente novamente.');
+      return;
+    }
+
+    const rateKey = mode === 'login' ? 'auth_login' : 'auth_register';
+    const cooldown = getAuthCooldownSeconds(rateKey);
+    if (cooldown > 0) {
+      setErrorMsg(`Demasiadas tentativas seguidas. Por segurança, aguarde ${cooldown} segundos e tente novamente.`);
+      return;
+    }
+
     if (mode === 'login') {
       if (!loginIdentifier.trim() || !password) {
         setErrorMsg('Preencha o nome de utilizador (ou e-mail) e a palavra-passe.');
@@ -578,6 +605,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             : undefined,
           cred.user.uid
         );
+        clearAuthAttemptFailures('auth_login');
       } catch (err: unknown) {
         const code = (err as { code?: string })?.code || '';
         const msg = err instanceof Error ? err.message : '';
@@ -609,6 +637,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           );
           return;
         }
+        recordAuthAttemptFailure('auth_login', { maxAttempts: 6, cooldownMs: 60 * 1000 });
         setErrorMsg(mapAuthErrorMessage(err, 'email_login'));
       } finally {
         setLoading(false);
@@ -616,8 +645,24 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
+    if (
+      detectBotSubmissionSignals({
+        honeypotValue: honeypot,
+        formOpenedAtMs: registerOpenedAtMs,
+        minElapsedMs: 1200,
+      })
+    ) {
+      setErrorMsg('Verificação de segurança: aguarde um instante e revise os dados antes de submeter.');
+      return;
+    }
+
     if (!email.trim() || !password) {
       setErrorMsg('Preencha o e-mail e a palavra-passe.');
+      return;
+    }
+    const pwdIssue = validateStrongPassword(password);
+    if (pwdIssue) {
+      setErrorMsg(pwdIssue);
       return;
     }
     if (fullName.trim().length < 3) {
@@ -671,10 +716,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         displayName: fullName.trim(),
       });
       await saveOfflineAuthCredential(email.trim(), password, cleanUser, cred.user.uid);
+      clearAuthAttemptFailures('auth_register');
       setInfoMsg(
         'Cadastro guardado diretamente no Firebase Firestore! A carregar a sua conta...'
       );
     } catch (err: unknown) {
+      recordAuthAttemptFailure('auth_register', { maxAttempts: 5, cooldownMs: 90 * 1000 });
       setErrorMsg(mapAuthErrorMessage(err, 'email_register'));
     } finally {
       setLoading(false);
@@ -691,11 +738,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       );
       return;
     }
+    const resetCooldown = getAuthCooldownSeconds('auth_reset');
+    if (resetCooldown > 0) {
+      setErrorMsg(`Por segurança, aguarde ${resetCooldown} segundos antes de pedir outro link.`);
+      return;
+    }
+    if (detectBotSubmissionSignals({ honeypotValue: honeypot })) {
+      setErrorMsg('Submissão bloqueada pela verificação de segurança.');
+      return;
+    }
     try {
       const { email: resolvedEmail } = await resolveEmailForLogin(targetInput);
       await sendPasswordResetEmail(auth, resolvedEmail);
+      recordAuthAttemptFailure('auth_reset', { maxAttempts: 3, windowMs: 5 * 60 * 1000, cooldownMs: 120 * 1000 });
       setInfoMsg(`Enviámos instruções de redefinição de palavra-passe para ${resolvedEmail}.`);
     } catch (err) {
+      recordAuthAttemptFailure('auth_reset', { maxAttempts: 4, windowMs: 5 * 60 * 1000, cooldownMs: 90 * 1000 });
       setErrorMsg(
         err instanceof Error
           ? err.message
@@ -866,6 +924,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               )}
 
               <form onSubmit={handleEmailSubmit} className="space-y-4">
+                {/* Invisible anti-bot honeypot trap */}
+                <div
+                  aria-hidden="true"
+                  className="sr-only absolute -left-[9999px] w-px h-px overflow-hidden"
+                >
+                  <label htmlFor="nk_contact_ref">Deixe este campo vazio</label>
+                  <input
+                    id="nk_contact_ref"
+                    name="website"
+                    type="text"
+                    tabIndex={-1}
+                    autoComplete="off"
+                    value={honeypot}
+                    onChange={(e) => setHoneypot(e.target.value)}
+                  />
+                </div>
                 {mode === 'register' && (
                   <div className="space-y-4">
                     {/* Profile Photo Upload & Preview */}

@@ -81,12 +81,12 @@ const VARIANT_LABELS: Record<
     accentText: 'text-[#F4B400]',
   },
   history: {
-    badge: 'ARQUIVO HISTÓRICO',
+    badge: 'DOSSIÊ HISTÓRICO COMPLETO',
     headerBg: 'bg-slate-800',
     accentText: 'text-amber-400',
   },
   dossier: {
-    badge: 'DOSSIÊ OFICIAL DA FAMÍLIA',
+    badge: 'DOCUMENTO OFICIAL (MÁX. 2 FOTOS/PUB.)',
     headerBg: 'bg-[#0A2456]',
     accentText: 'text-[#F4B400]',
   },
@@ -575,6 +575,8 @@ function buildInitialDraft(
     .filter(isPostEligibleForFamilyDossier)
     .sort((a, b) => compareDateAsc(getPostSortDate(a), getPostSortDate(b)));
 
+  const isOfficialDocument = payload.kind === 'dossier';
+  const maxPhotosPerItem = isOfficialDocument ? 2 : Infinity;
   const seenDossierPhotoKeys = new Set<string>();
   const entries: EditablePreviewEntry[] = [
     ...sortedEvents.map((ev) => ({
@@ -601,7 +603,7 @@ function buildInitialDraft(
                 date: ev.date,
               })),
               seenDossierPhotoKeys
-            )
+            ).slice(0, maxPhotosPerItem)
           : [],
     })),
     ...sortedStories.map((s) => ({
@@ -623,7 +625,7 @@ function buildInitialDraft(
                 date: s.eraOrDate,
               })),
               seenDossierPhotoKeys
-            )
+            ).slice(0, maxPhotosPerItem)
           : [],
     })),
     ...approvedDocs.map((d) => ({
@@ -675,30 +677,35 @@ function buildInitialDraft(
             date: sortDate,
           })),
           seenDossierPhotoKeys
-        ),
+        ).slice(0, maxPhotosPerItem),
       };
     }),
   ];
 
-  // Section 5 only keeps standalone approved member-doc images not already displayed inside any item
-  const standaloneGallery: EditablePreviewPhoto[] = claimUniquePhotos(
-    approvedMemberDocs
-      .filter((d) => d.fileType === 'image' && d.approvedForOfficialDoc === true)
-      .map((d) => ({
-        id: `gal_dc_${d.id}`,
-        url: d.fileUrl,
-        caption: d.summary || d.title,
-        sourceLabel: d.title,
-        date: d.docDate,
-      })),
-    seenDossierPhotoKeys
-  ).sort((a, b) => compareDateAsc(a.date, b.date));
+  // Official Document is text-focused (no bulk standalone gallery); Historical Dossier includes ALL approved photos
+  const standaloneGallery: EditablePreviewPhoto[] = isOfficialDocument
+    ? []
+    : claimUniquePhotos(
+        approvedMemberDocs
+          .filter((d) => d.fileType === 'image' && d.approvedForOfficialDoc === true)
+          .map((d) => ({
+            id: `gal_dc_${d.id}`,
+            url: d.fileUrl,
+            caption: d.summary || d.title,
+            sourceLabel: d.title,
+            date: d.docDate,
+          })),
+        seenDossierPhotoKeys
+      ).sort((a, b) => compareDateAsc(a.date, b.date));
 
   return {
     kind: payload.kind,
-    documentTitle: 'Dossiê Histórico & Oficial da Família Ne Nkanga',
-    documentSubtitle:
-      'Cronologia Oficial: Eventos & Publicações Aprovadas (Títulos, Descrições, Comentários & Fotos · Mais Antigo -> Mais Novo)',
+    documentTitle: isOfficialDocument
+      ? 'Documento Oficial Consolidado da Família Ne Nkanga'
+      : 'Dossiê Histórico Completo da Família Ne Nkanga',
+    documentSubtitle: isOfficialDocument
+      ? 'Registo Formal Textual: Atas, Eventos, Histórias & Publicações Aprovadas (Máx. 2 Fotos por Publicação)'
+      : 'Arquivo Integral: Todas as Informações, Publicações Aprovadas, Eventos, Histórias, Atas & Todas as Fotografias',
     entries,
     photos: standaloneGallery,
   };

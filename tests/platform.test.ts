@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { deduplicateFamilyMembers } from '../src/lib/familyIntelligence';
+import {
+  buildUnifiedNameSuggestions,
+  deduplicateFamilyMembers,
+} from '../src/lib/familyIntelligence';
+import {
+  detectBotSubmissionSignals,
+  escapeSafeCsvCell,
+  formatDisplayVersion,
+  isSafeMediaOrLinkUrl,
+  validateStrongPassword,
+} from '../src/lib/securityGuard';
 import {
   canEditRegisteredMemberProfile,
   formatGenderLabel,
@@ -867,6 +877,98 @@ test('canEditRegisteredMemberProfile allows only the member creator, super_admin
     }),
     false
   );
+});
+
+// ---------------------------------------------------------------------------
+// 7. Unified Name Suggestions (Members & Non-Members) Tests
+// ---------------------------------------------------------------------------
+test('buildUnifiedNameSuggestions deduplicates members and non-members and sorts alphabetically', () => {
+  const memberList: FamilyMember[] = [
+    {
+      id: 'm1',
+      familyId: 'ne-nkanga',
+      memberCode: 'NK-001',
+      fullName: 'Manuel Ngonga',
+      normalizedName: 'manuel ngonga',
+      familyName: 'Ngonga',
+      originVillage: 'Tanga',
+      generation: 2,
+      branchName: 'Ramo Principal',
+      lineageType: 'familia_materna',
+      gender: 'M',
+      birthDate: '1980-01-01',
+      vitalStatus: 'alive',
+      country: 'Angola',
+      provinceOrCity: 'Luanda',
+      residesInAngola: true,
+      identitySignature: 'manuel ngonga|1980-01-01',
+      photoUrl: '',
+      biography: '',
+      createdBy: 'u1',
+      fatherName: 'António Nkanga',
+    },
+  ];
+
+  const suggestions = buildUnifiedNameSuggestions({
+    members: memberList,
+    extraNames: [
+      { name: 'Fornecedor Sol Nascente', source: 'expense', badge: 'Externo' },
+      { name: 'manuel ngonga', source: 'other', badge: 'Duplicado' },
+      { name: 'Dra. Beatriz Costa', source: 'other', badge: 'Externo' },
+      { name: 'A', source: 'other' },
+    ],
+    includeCached: false,
+  });
+
+  assert.deepEqual(
+    suggestions.map((s) => s.name),
+    ['António Nkanga', 'Dra. Beatriz Costa', 'Fornecedor Sol Nascente', 'Manuel Ngonga']
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 8. Security Guard & Anti-Bot Helper Tests
+// ---------------------------------------------------------------------------
+test('securityGuard neutralizes CSV formulas, blocks unsafe URLs, detects bot signals, checks password strength and formats version', () => {
+  // CSV formula neutralization
+  assert.equal(escapeSafeCsvCell('=CMD|"/C calc"!A0'), "'=CMD|\"/C calc\"!A0");
+  assert.equal(escapeSafeCsvCell('+123456'), "'+123456");
+  assert.equal(escapeSafeCsvCell('@SUM(A1:A2)'), "'@SUM(A1:A2)");
+  assert.equal(escapeSafeCsvCell('-100'), "'-100");
+  assert.equal(escapeSafeCsvCell('Quota Mensal 2026'), 'Quota Mensal 2026');
+
+  // Safe URL validation
+  assert.equal(isSafeMediaOrLinkUrl('javascript:alert(1)'), false);
+  assert.equal(isSafeMediaOrLinkUrl('vbscript:msgbox(1)'), false);
+  assert.equal(isSafeMediaOrLinkUrl('data:text/html,<script>alert(1)</script>'), false);
+  assert.equal(isSafeMediaOrLinkUrl('https://nkanga.ao/doc.pdf'), true);
+  assert.equal(isSafeMediaOrLinkUrl('/docs/assets/logo.png'), true);
+  assert.equal(
+    isSafeMediaOrLinkUrl('data:image/png;base64,iVBORw0KGgo=', { allowDataImage: true }),
+    true
+  );
+  assert.equal(isSafeMediaOrLinkUrl('data:image/png;base64,iVBORw0KGgo='), false);
+
+  // Bot detection signals
+  assert.equal(detectBotSubmissionSignals({ honeypotValue: 'http://spam.bot' }), true);
+  assert.equal(
+    detectBotSubmissionSignals({ honeypotValue: '', formOpenedAtMs: Date.now() - 100, minElapsedMs: 1200 }),
+    true
+  );
+  assert.equal(
+    detectBotSubmissionSignals({ honeypotValue: '', formOpenedAtMs: Date.now() - 5000, minElapsedMs: 1200 }),
+    false
+  );
+
+  // Password strength
+  assert.ok(validateStrongPassword('123456'));
+  assert.ok(validateStrongPassword('abcdefgh'));
+  assert.ok(validateStrongPassword('12345678'));
+  assert.equal(validateStrongPassword('Familia2026'), null);
+
+  // Display version formatting
+  assert.equal(formatDisplayVersion('1.4.0-2026-12-22T15-00-00-000Z'), 'v1.4.0');
+  assert.equal(formatDisplayVersion(''), '');
 });
 
 

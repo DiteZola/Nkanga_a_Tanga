@@ -67,7 +67,13 @@ import { DocumentPreviewModal } from './DocumentPreviewModal';
 import { AnimatedCommentTicker } from './AnimatedCommentTicker';
 import { FamilyImage } from './FamilyImage';
 import { extractMentionedMembersFromText, MentionTextarea } from './MentionTextarea';
+import {
+  buildUnifiedNameSuggestions,
+  extractUniqueFamilyNames,
+  extractUniqueVillages,
+} from '../lib/familyIntelligence';
 import { PhotoGalleryGrid } from './PhotoGalleryGrid';
+import { SmartSuggestInput, SmartSuggestOption } from './SmartSuggestInput';
 import {
   Contribution,
   ContributionCategory,
@@ -2815,13 +2821,51 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                     <label className="block text-[11px] font-semibold text-slate-700 mb-1">
                       Nome Completo *
                     </label>
-                    <input
-                      type="text"
+                    <SmartSuggestInput
                       value={manualFullName}
-                      onChange={(e) => setManualFullName(e.target.value)}
+                      onChange={setManualFullName}
+                      options={buildUnifiedNameSuggestions({
+                        members,
+                        directory,
+                        extraNames: [
+                          ...contributions.map((c) => ({
+                            name: c.memberName,
+                            source: 'contribution' as const,
+                            subtitle: 'Contribuinte registado',
+                          })),
+                          ...expenses.map((ex) => ({
+                            name: ex.beneficiary,
+                            source: 'expense' as const,
+                            subtitle: 'Beneficiário / Fornecedor',
+                          })),
+                          ...attendances.map((a) => ({
+                            name: a.fullName,
+                            source: 'attendance' as const,
+                            subtitle: a.familyName || 'Presença anterior',
+                          })),
+                        ],
+                      }).map(
+                        (item): SmartSuggestOption => ({
+                          value: item.name,
+                          subtitle: item.subtitle,
+                          badge: item.badge,
+                          photoUrl: item.photoUrl,
+                          data: item,
+                        })
+                      )}
+                      onSelectOption={(opt) => {
+                        const info = opt.data as { familyName?: string; village?: string } | undefined;
+                        if (info?.familyName && !manualFamilyName.trim()) {
+                          setManualFamilyName(info.familyName);
+                        }
+                        if (info?.village && !manualVillage.trim()) {
+                          setManualVillage(info.village);
+                        }
+                      }}
+                      headerLabel="Membros e nomes registados"
                       maxLength={140}
                       placeholder="Ex: Maria Kiala"
-                      className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                      className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                       required
                     />
                   </div>
@@ -2829,12 +2873,16 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                     <label className="block text-[11px] font-semibold text-slate-700 mb-1">
                       Nome da Família *
                     </label>
-                    <input
-                      type="text"
+                    <SmartSuggestInput
                       value={manualFamilyName}
-                      onChange={(e) => setManualFamilyName(e.target.value)}
+                      onChange={setManualFamilyName}
+                      options={extractUniqueFamilyNames(members, directory, settings).map((f) => ({
+                        value: f,
+                        subtitle: 'Família registada',
+                      }))}
+                      headerLabel="Famílias registadas"
                       maxLength={80}
-                      className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                      className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                       required
                     />
                   </div>
@@ -2842,12 +2890,16 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                     <label className="block text-[11px] font-semibold text-slate-700 mb-1">
                       Aldeia / Origem
                     </label>
-                    <input
-                      type="text"
+                    <SmartSuggestInput
                       value={manualVillage}
-                      onChange={(e) => setManualVillage(e.target.value)}
+                      onChange={setManualVillage}
+                      options={extractUniqueVillages(members, directory, settings).map((v) => ({
+                        value: v,
+                        subtitle: 'Aldeia / Localidade registada',
+                      }))}
+                      headerLabel="Aldeias registadas"
                       maxLength={80}
-                      className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                      className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                     />
                   </div>
                   <div>
@@ -3110,13 +3162,51 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                           </option>
                         ))}
                       </select>
-                      <input
-                        type="text"
+                      <SmartSuggestInput
                         value={evContribMemberName}
-                        onChange={(e) => setEvContribMemberName(e.target.value)}
+                        onChange={setEvContribMemberName}
+                        options={buildUnifiedNameSuggestions({
+                          members,
+                          directory,
+                          extraNames: [
+                            ...contributions.map((c) => ({
+                              name: c.memberName,
+                              source: 'contribution' as const,
+                              subtitle: `Contribuição · ${c.country || c.originRegion}`,
+                            })),
+                            ...attendances.map((a) => ({
+                              name: a.fullName,
+                              source: 'attendance' as const,
+                              subtitle: 'Presente no evento',
+                            })),
+                          ],
+                        }).map(
+                          (item): SmartSuggestOption => ({
+                            value: item.name,
+                            subtitle: item.subtitle,
+                            badge: item.badge,
+                            photoUrl: item.photoUrl,
+                            data: item,
+                          })
+                        )}
+                        onSelectOption={(opt) => {
+                          const info = opt.data as {
+                            memberId?: string;
+                            residesInAngola?: boolean;
+                            country?: string;
+                          } | undefined;
+                          if (info?.memberId) {
+                            setEvContribMemberId(info.memberId);
+                            if (typeof info.residesInAngola === 'boolean') {
+                              setEvContribRegion(info.residesInAngola ? 'Angola' : 'Diaspora');
+                            }
+                            if (info.country) setEvContribCountry(info.country);
+                          }
+                        }}
+                        headerLabel="Membros e contribuintes registados"
                         maxLength={FIELD_LIMITS.fullName}
                         placeholder="Nome do Contribuinte *"
-                        className="px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                        className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
                         required
                       />
                       <select
@@ -3232,13 +3322,36 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                           className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg tabular-nums"
                           required
                         />
-                        <input
-                          type="text"
+                        <SmartSuggestInput
                           value={evExpBeneficiary}
-                          onChange={(e) => setEvExpBeneficiary(e.target.value)}
+                          onChange={setEvExpBeneficiary}
+                          options={buildUnifiedNameSuggestions({
+                            members,
+                            directory,
+                            extraNames: [
+                              ...expenses.map((ex) => ({
+                                name: ex.beneficiary,
+                                source: 'expense' as const,
+                                subtitle: `Beneficiário anterior · ${ex.category}`,
+                              })),
+                              ...contributions.map((c) => ({
+                                name: c.memberName,
+                                source: 'contribution' as const,
+                                subtitle: 'Nome registado na caixa',
+                              })),
+                            ],
+                          }).map(
+                            (item): SmartSuggestOption => ({
+                              value: item.name,
+                              subtitle: item.subtitle,
+                              badge: item.badge,
+                              photoUrl: item.photoUrl,
+                            })
+                          )}
+                          headerLabel="Membros, fornecedores e beneficiários"
                           maxLength={140}
                           placeholder="Fornecedor / Beneficiário *"
-                          className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                          className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                           required
                         />
                         <input

@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { usePWAUpdate } from '../hooks/usePWAUpdate';
 import { useSyncQueue } from '../lib/offlineSyncQueue';
+import { formatDisplayVersion } from '../lib/securityGuard';
 
 const WIDGET_POS_KEY = 'nkanga_offline_widget_pos_v1';
 
@@ -272,7 +273,7 @@ export const OfflineIndicator: React.FC = () => {
 
             <div className="p-5 space-y-4">
               <p id="pwa-update-modal-desc" className="text-sm text-slate-700 leading-relaxed">
-                Uma nova versão do aplicativo da <strong>Família Ne Nkanga</strong> foi publicada no GitHub. Confirme abaixo para aplicar as melhorias e correções mais recentes.
+                Uma nova versão do aplicativo da <strong>Família Ne Nkanga</strong> foi publicada. Confirme abaixo para aplicar as melhorias, correções e proteções de segurança mais recentes.
               </p>
 
               <div className="rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] p-3 text-xs space-y-1">
@@ -280,7 +281,7 @@ export const OfflineIndicator: React.FC = () => {
                   <p className="text-slate-600">
                     Versão instalada:{' '}
                     <span className="font-mono font-bold text-[#0A2E6E]">
-                      {localVersion.slice(0, 18)}
+                      {formatDisplayVersion(localVersion)}
                     </span>
                   </p>
                 )}
@@ -288,7 +289,7 @@ export const OfflineIndicator: React.FC = () => {
                   <p className="text-slate-700">
                     Nova versão publicada:{' '}
                     <span className="font-mono font-extrabold text-emerald-700">
-                      {remoteVersion.slice(0, 18)}
+                      {formatDisplayVersion(remoteVersion)}
                     </span>
                   </p>
                 )}
@@ -366,7 +367,7 @@ export const OfflineIndicator: React.FC = () => {
                     </p>
                     <p className="text-[11px] text-blue-100 mt-0.5 leading-snug">
                       Confirme para carregar a versão mais recente da plataforma
-                      {remoteVersion ? ` (${remoteVersion.slice(0, 16)})` : ''}.
+                      {remoteVersion ? ` (${formatDisplayVersion(remoteVersion)})` : ''}.
                     </p>
                   </div>
                 </div>

@@ -47,6 +47,52 @@ function checkUploadRateLimit(key: string): boolean {
   return true;
 }
 
+// General sliding-window rate limiter for /api routes against automated flooding
+const apiRateMap = new Map<string, number[]>();
+const API_WINDOW_MS = 5 * 60 * 1000; // 5 min
+const API_MAX_REQUESTS = 150;
+
+function checkGeneralApiRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const timestamps = (apiRateMap.get(ip) || []).filter((t) => now - t < API_WINDOW_MS);
+  if (timestamps.length >= API_MAX_REQUESTS) {
+    apiRateMap.set(ip, timestamps);
+    return false;
+  }
+  timestamps.push(now);
+  apiRateMap.set(ip, timestamps);
+  if (apiRateMap.size > 3000) {
+    for (const [k, list] of apiRateMap.entries()) {
+      const fresh = list.filter((t) => now - t < API_WINDOW_MS);
+      if (fresh.length === 0) apiRateMap.delete(k);
+    }
+  }
+  return true;
+}
+
+function isAllowedUploadOrigin(req: Request): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true; // Non-browser or same-origin stripped header (still requires Bearer token)
+  try {
+    const parsed = new URL(origin);
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+    const hostHeader = forwardedHost || String(req.headers.host || '').trim();
+    if (hostHeader && parsed.host === hostHeader) return true;
+    const hostname = parsed.hostname.toLowerCase();
+    if (
+      hostname === 'localhost' ||
+      hostname === '127.0.0.1' ||
+      hostname.endsWith('.run.app') ||
+      hostname.endsWith('.github.io')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 // Inspect file magic bytes to reject spoofed MIME uploads
 function matchesMediaMagicBytes(buffer: Buffer, mimetype: string): boolean {
   if (buffer.length < 5) return false;
@@ -130,12 +176,51 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
 
-  // Hardened HTTP security headers compatible with iframe preview
-  app.use((_req, res, next) => {
+  // Hardened HTTP security headers compatible with iframe preview & GitHub Pages
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('X-DNS-Prefetch-Control', 'off');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (req.headers['x-forwarded-proto'] === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    const reqPath = (req.path || '').toLowerCase();
+    if (
+      reqPath.endsWith('/version.json') ||
+      reqPath.endsWith('/sw.js') ||
+      reqPath === '/' ||
+      reqPath === '/docs/' ||
+      reqPath.endsWith('/index.html')
+    ) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+    }
+    next();
+  });
+
+  // Rate limit all /api requests and verify Origin on state-changing requests
+  app.use('/api', (req, res, next) => {
+    const clientIp =
+      String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() ||
+      req.ip ||
+      'unknown';
+    if (!checkGeneralApiRateLimit(clientIp)) {
+      res.status(429).json({
+        error: 'Demasiados pedidos seguidos. Aguarde alguns minutos e tente novamente.',
+      });
+      return;
+    }
+    if (
+      (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE') &&
+      !isAllowedUploadOrigin(req)
+    ) {
+      res.status(403).json({
+        error: 'Origem do pedido não autorizada.',
+      });
+      return;
+    }
     next();
   });
 

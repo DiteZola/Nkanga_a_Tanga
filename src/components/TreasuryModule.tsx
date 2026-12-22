@@ -44,6 +44,7 @@ import {
 } from 'lucide-react';
 import { sanitizeField, normalizeText } from '../lib/antiDuplication';
 import { recordAuditLog } from '../lib/auditLogger';
+import { readCachedGlobalNames } from '../lib/familyIntelligence';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   CalculatedLoanMetrics,
@@ -687,6 +688,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         badge: 'Histórico',
       });
     }
+    for (const gn of readCachedGlobalNames()) {
+      addOpt({
+        value: gn.name,
+        subtitle: gn.subtitle,
+        badge: 'Registado',
+      });
+    }
     return out.sort((a, b) => a.value.localeCompare(b.value, 'pt', { sensitivity: 'base' }));
   }, [members, directory, contributions]);
 
@@ -712,6 +720,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         subtitle: opt.subtitle,
         badge: opt.badge,
         photoUrl: opt.photoUrl,
+      });
+    }
+    for (const gn of readCachedGlobalNames()) {
+      addOpt({
+        value: gn.name,
+        subtitle: gn.subtitle,
+        badge: 'Registado',
       });
     }
     return out.sort((a, b) => a.value.localeCompare(b.value, 'pt', { sensitivity: 'base' }));
@@ -758,6 +773,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             : 'Credor anterior',
         badge: 'Histórico',
         data: { memberId: l.memberId, linkedUid: l.debtorUid },
+      });
+    }
+    for (const gn of readCachedGlobalNames()) {
+      addOpt({
+        value: gn.name,
+        subtitle: gn.subtitle,
+        badge: 'Registado',
       });
     }
     return out.sort((a, b) => a.value.localeCompare(b.value, 'pt', { sensitivity: 'base' }));

@@ -35,7 +35,9 @@ import {
 } from '../lib/offlineSyncQueue';
 import { PdfPreviewSourcePayload } from '../lib/pdfPreviewTypes';
 import { DocumentPreviewModal } from './DocumentPreviewModal';
+import { buildUnifiedNameSuggestions } from '../lib/familyIntelligence';
 import { FamilyImage } from './FamilyImage';
+import { SmartSuggestInput, SmartSuggestOption } from './SmartSuggestInput';
 import {
   FAMILY_ID,
   FamilySettings,
@@ -995,10 +997,15 @@ export const TraditionalRemediesModule: React.FC<TraditionalRemediesModuleProps>
                 </select>
 
                 {!rDiseaseId && (
-                  <input
-                    type="text"
+                  <SmartSuggestInput
                     value={rDiseaseName}
-                    onChange={(e) => setRDiseaseName(e.target.value)}
+                    onChange={setRDiseaseName}
+                    options={sortedDiseases.map((d) => ({
+                      value: d.name,
+                      subtitle: d.description || 'Doença registada',
+                      badge: 'Doença',
+                    }))}
+                    headerLabel="Doenças já registadas"
                     maxLength={FIELD_LIMITS.diseaseName}
                     placeholder="Ou escreva o nome da doença aqui..."
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
@@ -1089,13 +1096,27 @@ export const TraditionalRemediesModule: React.FC<TraditionalRemediesModuleProps>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
                     Origem / Mestre da Receita
                   </label>
-                  <input
-                    type="text"
+                  <SmartSuggestInput
                     value={rOriginOrSource}
-                    onChange={(e) => setROriginOrSource(e.target.value)}
+                    onChange={setROriginOrSource}
+                    options={buildUnifiedNameSuggestions({
+                      extraNames: remedies.map((rem) => ({
+                        name: rem.originOrSource,
+                        source: 'remedy' as const,
+                        subtitle: 'Fonte de receita tradicional',
+                      })),
+                    }).map(
+                      (item): SmartSuggestOption => ({
+                        value: item.name,
+                        subtitle: item.subtitle,
+                        badge: item.badge,
+                        photoUrl: item.photoUrl,
+                      })
+                    )}
+                    headerLabel="Membros e fontes registadas"
                     maxLength={160}
                     placeholder="Ex: Avó Maria · Aldeia Tanga"
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                   />
                 </div>
               </div>

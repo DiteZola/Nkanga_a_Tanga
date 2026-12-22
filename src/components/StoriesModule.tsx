@@ -38,7 +38,12 @@ import { PdfPreviewSourcePayload } from '../lib/pdfPreviewTypes';
 import { ChronologicalMarkerBar, ChronologicalTextView } from './ChronologicalTextView';
 import { DocumentPreviewModal } from './DocumentPreviewModal';
 import { MentionTextarea, extractMentionedMembersFromText } from './MentionTextarea';
+import {
+  buildUnifiedNameSuggestions,
+  extractUniqueVillages,
+} from '../lib/familyIntelligence';
 import { PhotoGalleryGrid } from './PhotoGalleryGrid';
+import { SmartSuggestInput, SmartSuggestOption } from './SmartSuggestInput';
 import {
   FAMILY_ID,
   FamilyMember,
@@ -671,13 +676,17 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 Aldeia de Referência
               </label>
-              <input
-                type="text"
+              <SmartSuggestInput
                 value={village}
-                onChange={(e) => setVillage(e.target.value)}
+                onChange={setVillage}
+                options={extractUniqueVillages(members, [], settings).map((v) => ({
+                  value: v,
+                  subtitle: 'Aldeia registada',
+                }))}
+                headerLabel="Aldeias registadas"
                 maxLength={FIELD_LIMITS.originVillage}
                 placeholder="Ex: Tanga"
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
               />
             </div>
 
@@ -699,13 +708,28 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 Narrador / Fonte Oral ou Documental (Opcional)
               </label>
-              <input
-                type="text"
+              <SmartSuggestInput
                 value={narrator}
-                onChange={(e) => setNarrator(e.target.value)}
+                onChange={setNarrator}
+                options={buildUnifiedNameSuggestions({
+                  members,
+                  extraNames: stories.map((st) => ({
+                    name: st.narrator,
+                    source: 'story' as const,
+                    subtitle: 'Narrador anterior',
+                  })),
+                }).map(
+                  (item): SmartSuggestOption => ({
+                    value: item.name,
+                    subtitle: item.subtitle,
+                    badge: item.badge,
+                    photoUrl: item.photoUrl,
+                  })
+                )}
+                headerLabel="Membros e narradores registados"
                 maxLength={FIELD_LIMITS.fullName}
                 placeholder="Ex: Tio Manuel Kiala / Avó Maria Ne Nkanga"
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
               />
             </div>
 

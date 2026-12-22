@@ -10,6 +10,7 @@ import {
 } from '../types/family';
 import { normalizeText } from './antiDuplication';
 import { compareChronologicalDatesAsc, normalizeDateToSortKey } from './chronology';
+import { escapeSafeCsvCell } from './securityGuard';
 
 function extractRecordMillis(raw: unknown): number {
   if (!raw || typeof raw !== 'object') return 0;
@@ -670,11 +671,11 @@ export function buildMonthlyTreasurySummary(
 }
 
 function escapeCsvCell(val: unknown): string {
-  const raw = String(val ?? '');
-  if (/[",\n;]/.test(raw)) {
-    return `"${raw.replace(/"/g, '""')}"`;
+  const safe = escapeSafeCsvCell(val);
+  if (/[",\n;]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
   }
-  return raw;
+  return safe;
 }
 
 export function buildContributionsCsv(contributions: readonly Contribution[]): string {

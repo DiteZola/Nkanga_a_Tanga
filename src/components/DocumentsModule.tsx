@@ -33,9 +33,11 @@ import {
   enqueueOfflineReplay,
   fastCommit,
 } from '../lib/offlineSyncQueue';
+import { buildUnifiedNameSuggestions } from '../lib/familyIntelligence';
 import { PdfPreviewSourcePayload } from '../lib/pdfPreviewTypes';
 import { DocumentPreviewModal } from './DocumentPreviewModal';
 import { MentionTextarea } from './MentionTextarea';
+import { SmartSuggestInput, SmartSuggestOption } from './SmartSuggestInput';
 import {
   Contribution,
   DocumentCategory,
@@ -1253,7 +1255,7 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
             Documento Oficial Consolidado da Família Ne Nkanga
           </h2>
           <p className="text-xs sm:text-sm text-blue-100 leading-relaxed">
-            Formato histórico idêntico ao Dossiê Histórico: eventos ordenados do mais antigo para o mais novo com títulos, descrições, comentários e fotografias, histórias, atas e galeria oficial.
+            Focado em <strong>conteúdo textual oficial</strong>: atas, sínteses, eventos, histórias, publicações aprovadas, comentários e árvore genealógica — exibindo <strong>apenas as 2 primeiras fotografias</strong> de cada publicação/evento para manter o documento formal e conciso.
           </p>
         </div>
         <button
@@ -1395,10 +1397,10 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
         <div className="bg-white border border-[#DCE6F5] rounded-2xl p-5 flex flex-col justify-between gap-4">
           <div>
             <h3 className="text-base font-bold text-[#0A2E6E]">
-              3. Dossiê Histórico, Eventos & Atas
+              3. Dossiê Histórico Completo (Tudo + Todas as Fotos)
             </h3>
             <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-              Idêntico ao Dossiê Oficial: cronologia do mais antigo para o mais novo com eventos (títulos, descrições, comentários e fotos), histórias e atas.
+              Arquivo integral do mais antigo para o mais novo com <strong>todas as informações, publicações aprovadas, eventos, histórias, comentários, atas e todas as fotografias</strong> sem limite.
             </p>
           </div>
           <div>
@@ -1811,13 +1813,37 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
               </p>
             </div>
           </div>
-          <input
-            type="text"
-            value={bioSearch}
-            onChange={(e) => setBioSearch(e.target.value)}
-            placeholder="Pesquisar biografia ou membro..."
-            className="px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg sm:w-64"
-          />
+          <div className="sm:w-64">
+            <SmartSuggestInput
+              value={bioSearch}
+              onChange={setBioSearch}
+              options={buildUnifiedNameSuggestions({
+                members,
+                extraNames: [
+                  ...memberDocuments.map((d) => ({
+                    name: d.targetMemberName,
+                    source: 'other' as const,
+                    subtitle: 'Nome em documento',
+                  })),
+                  ...memberDocuments.map((d) => ({
+                    name: d.uploadedByName,
+                    source: 'other' as const,
+                    subtitle: 'Autor de documento',
+                  })),
+                ],
+              }).map(
+                (item): SmartSuggestOption => ({
+                  value: item.name,
+                  subtitle: item.subtitle,
+                  badge: item.badge,
+                  photoUrl: item.photoUrl,
+                })
+              )}
+              headerLabel="Membros e nomes registados"
+              placeholder="Pesquisar biografia ou membro..."
+              className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+            />
+          </div>
         </div>
         <div className="divide-y divide-slate-100">
           {bioMembers.map((m) => {

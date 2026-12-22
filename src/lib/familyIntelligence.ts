@@ -240,6 +240,202 @@ export function readCachedPersonEntries(): CachedPersonEntry[] {
   }
 }
 
+const KNOWN_GLOBAL_NAMES_CACHE_KEY = 'nkanga_known_global_names_v1';
+
+export interface GlobalNameEntry {
+  name: string;
+  source:
+    | 'member'
+    | 'directory'
+    | 'parent'
+    | 'spouse'
+    | 'contribution'
+    | 'expense'
+    | 'loan'
+    | 'attendance'
+    | 'story'
+    | 'remedy'
+    | 'other';
+  subtitle: string;
+  badge?: string;
+  photoUrl?: string;
+  memberId?: string;
+  uid?: string;
+  familyName?: string;
+  village?: string;
+  country?: string;
+  residesInAngola?: boolean;
+}
+
+export function cacheKnownGlobalNames(entries: Array<{ name: string; source?: GlobalNameEntry['source']; subtitle?: string }>): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const dedup = new Map<string, { name: string; source: GlobalNameEntry['source']; subtitle: string }>();
+    for (const e of entries) {
+      const clean = (e.name || '').trim();
+      if (clean.length < 2) continue;
+      const key = normalizeText(clean);
+      if (!dedup.has(key)) {
+        dedup.set(key, {
+          name: clean.slice(0, 120),
+          source: e.source || 'other',
+          subtitle: (e.subtitle || 'Nome registado').slice(0, 80),
+        });
+      }
+    }
+    const serialized = Array.from(dedup.values())
+      .sort((a, b) => a.name.localeCompare(b.name, 'pt', { sensitivity: 'base' }))
+      .slice(0, 260);
+    if (serialized.length > 0) {
+      const json = JSON.stringify(serialized);
+      if (json.length <= 32_000) {
+        window.localStorage.setItem(KNOWN_GLOBAL_NAMES_CACHE_KEY, json);
+      }
+    }
+  } catch {
+    // Ignore storage quota / private mode errors
+  }
+}
+
+export function readCachedGlobalNames(): GlobalNameEntry[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(KNOWN_GLOBAL_NAMES_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is { name: string; source?: GlobalNameEntry['source']; subtitle?: string } =>
+          Boolean(item) && typeof item.name === 'string' && item.name.trim().length >= 2
+      )
+      .map((item) => ({
+        name: item.name.trim(),
+        source: item.source || 'other',
+        subtitle: item.subtitle || 'Nome registado',
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export function buildUnifiedNameSuggestions(params: {
+  members?: readonly FamilyMember[];
+  directory?: readonly MemberDirectoryEntry[];
+  extraNames?: ReadonlyArray<{
+    name?: string | null;
+    source?: GlobalNameEntry['source'];
+    subtitle?: string;
+    badge?: string;
+  }>;
+  includeCached?: boolean;
+}): GlobalNameEntry[] {
+  const { members = [], directory = [], extraNames = [], includeCached = true } = params;
+  const map = new Map<string, GlobalNameEntry>();
+
+  const pushEntry = (entry: GlobalNameEntry) => {
+    const clean = (entry.name || '').trim();
+    if (clean.length < 2) return;
+    const key = normalizeText(clean);
+    if (!key) return;
+    if (!map.has(key)) {
+      map.set(key, { ...entry, name: clean });
+    }
+  };
+
+  for (const m of members) {
+    pushEntry({
+      name: m.fullName,
+      source: 'member',
+      subtitle: `${m.memberCode || 'Membro'} · ${m.familyName || 'Ne Nkanga'} · ${m.originVillage || 'Tanga'}`,
+      badge: 'Membro',
+      photoUrl: m.photoUrl,
+      memberId: m.id,
+      uid: m.linkedUid,
+      familyName: m.familyName,
+      village: m.originVillage,
+      country: m.country,
+      residesInAngola: m.residesInAngola,
+    });
+  }
+
+  for (const d of directory) {
+    pushEntry({
+      name: d.displayName,
+      source: 'directory',
+      subtitle: `${d.familyName || 'Ne Nkanga'} · ${d.village || 'Tanga'}`,
+      badge: 'Conta',
+      photoUrl: d.photoUrl,
+      uid: d.uid,
+      familyName: d.familyName,
+      village: d.village,
+      country: d.country,
+    });
+  }
+
+  for (const m of members) {
+    if (m.fatherName) {
+      pushEntry({
+        name: m.fatherName,
+        source: 'parent',
+        subtitle: `Pai de ${m.fullName}`,
+        badge: 'Familiar',
+        familyName: m.fatherFamilyName || m.familyName,
+        village: m.fatherVillage,
+      });
+    }
+    if (m.motherName) {
+      pushEntry({
+        name: m.motherName,
+        source: 'parent',
+        subtitle: `Mãe de ${m.fullName}`,
+        badge: 'Familiar',
+        familyName: m.motherFamilyName || m.familyName,
+        village: m.motherVillage,
+      });
+    }
+    for (const sp of m.spouseNames || []) {
+      pushEntry({
+        name: sp,
+        source: 'spouse',
+        subtitle: `Cônjuge de ${m.fullName}`,
+        badge: 'Familiar',
+      });
+    }
+  }
+
+  for (const extra of extraNames) {
+    if (!extra?.name) continue;
+    pushEntry({
+      name: extra.name,
+      source: extra.source || 'other',
+      subtitle: extra.subtitle || 'Nome já registado',
+      badge: extra.badge || 'Registado',
+    });
+  }
+
+  if (includeCached) {
+    for (const cached of readCachedGlobalNames()) {
+      pushEntry(cached);
+    }
+    for (const cp of readCachedPersonEntries()) {
+      pushEntry({
+        name: cp.fullName,
+        source: 'member',
+        subtitle: `${cp.familyName} · Aldeia ${cp.originVillage}`,
+        badge: 'Registado',
+        familyName: cp.familyName,
+        village: cp.originVillage,
+        country: cp.country,
+      });
+    }
+  }
+
+  return Array.from(map.values()).sort((a, b) =>
+    a.name.localeCompare(b.name, 'pt', { sensitivity: 'base' })
+  );
+}
+
 export function extractUniqueFamilyNames(
   members: FamilyMember[],
   directory: MemberDirectoryEntry[] = [],
