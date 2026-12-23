@@ -78,6 +78,11 @@ import {
 import { DocumentPreviewModal } from './DocumentPreviewModal';
 import { SmartSuggestInput, SmartSuggestOption } from './SmartSuggestInput';
 import {
+  buildMemberTreasuryWaveTimeline,
+  buildTreasuryKpiSparklines,
+} from '../lib/treasuryChartUtils';
+import {
+  ComparativeWaveSparkline,
   MemberTreasuryWaveCard,
   TreasuryComparisonWaveCard,
 } from './TreasuryWaveCharts';
@@ -539,6 +544,11 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     };
   }, [contributions, expenses, enterprises, loans, loanMetricsById, events]);
 
+  const kpiSparklines = useMemo(
+    () => buildTreasuryKpiSparklines(contributions, expenses, loans, enterprises),
+    [contributions, expenses, loans, enterprises]
+  );
+
   const personalSummary = useMemo(
     () =>
       computePersonalTreasurySummary(
@@ -548,6 +558,23 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         loans
       ),
     [currentUser, currentUid, currentUserName, members, contributions, loans]
+  );
+
+  const personalWaveTimeline = useMemo(
+    () =>
+      buildMemberTreasuryWaveTimeline(
+        {
+          memberId: currentUser?.linkedMemberId,
+          linkedUid: currentUser?.uid || currentUid,
+          displayName: currentUser?.displayName || currentUserName,
+        },
+        contributions,
+        loans,
+        events,
+        {},
+        members
+      ),
+    [currentUser, currentUid, currentUserName, contributions, loans, events, members]
   );
 
   const memberSummaries = useMemo(
@@ -2927,158 +2954,169 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         </div>
       )}
 
-      {/* Main Financial KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-[#0A2E6E] text-white rounded-xl p-5">
-          <div className="flex items-center justify-between text-xs text-blue-200">
-            <span>Saldo Atual da Caixa</span>
-            <Landmark className="w-4 h-4 text-amber-300" />
-          </div>
-          <p className="mt-2 text-2xl font-bold tabular-nums">{formatAOA(stats.balance)}</p>
-          <p className="mt-1 text-xs text-blue-200 tabular-nums">
-            Pendente confirmação: {formatAOA(stats.pendingIn)}
-          </p>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Contribuições & Receitas</span>
-            <TrendingUp className="w-4 h-4 text-emerald-600" />
-          </div>
-          <p className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
-            {formatAOA(stats.totalIn)}
-          </p>
-          <p className="mt-1 text-xs text-slate-500 tabular-nums">
-            {contributions.length} lançamentos ({formatAOA(stats.eventInTotal)} de eventos)
-          </p>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Gastos Aprovados & Pagos</span>
-            <TrendingDown className="w-4 h-4 text-red-600" />
-          </div>
-          <p className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
-            {formatAOA(stats.totalOut)}
-          </p>
-          <p className="mt-1 text-xs text-slate-500 tabular-nums">
-            {expenses.length} despesas ({formatAOA(stats.eventOutTotal)} de eventos)
-          </p>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Previsão Empresas Ativas</span>
-            <Building2 className="w-4 h-4 text-[#F4B400]" />
-          </div>
-          <p className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
-            {formatAOA(stats.enterpriseAnnual)}
-          </p>
-          <p className="mt-1 text-xs text-slate-500 tabular-nums">
-            {enterprises.length} iniciativas familiares
-          </p>
-        </div>
-      </div>
-
-      {/* Loans & Debts Compact KPI Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div className="bg-[#F8FAFF] border border-[#DCE6F5] rounded-xl p-4 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-lg bg-[#DCEEFF] text-[#0A2E6E] flex items-center justify-center shrink-0">
-              <HandCoins className="w-5 h-5" />
-            </div>
-            <div>
-              <div className="text-xs font-semibold text-slate-500">
-                A Receber (Empréstimos Concedidos)
-              </div>
-              <div className="text-lg font-bold text-[#0A2E6E] tabular-nums">
-                {formatAOA(stats.openLoansReceivable)}
-              </div>
-            </div>
-          </div>
-          <span className="text-xs font-semibold text-[#155EEF] whitespace-nowrap">
-            {stats.openLoansCount} em aberto
-          </span>
-        </div>
-
-        <div className="bg-[#FFFDF5] border border-[#F4D88A] rounded-xl p-4 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
-              <Wallet className="w-5 h-5" />
-            </div>
-            <div>
-              <div className="text-xs font-semibold text-slate-500">
-                Dívidas em Aberto (A Pagar)
-              </div>
-              <div className="text-lg font-bold text-slate-900 tabular-nums">
-                {formatAOA(stats.openDebtsPayable)}
-              </div>
-            </div>
-          </div>
-          <span className="text-xs font-semibold text-amber-800 whitespace-nowrap">
-            {stats.openDebtsCount} em aberto
-          </span>
-        </div>
-      </div>
-
-      {/* Contributor 4-Metric Personal & Family Overview Strip */}
-      <div className="bg-[#F8FAFF] border border-[#DCE6F5] rounded-2xl p-4 sm:p-5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <UserCheck className="w-4 h-4 text-[#155EEF]" />
-            <h2 className="text-xs sm:text-sm font-bold text-[#0A2E6E]">
-              Resumo do Membro Contribuinte — {currentUser?.displayName || currentUserName}
+      {/* Consolidated Treasury & Contributor Command Panel (Compact 4-Card Neon Strip) */}
+      <div className="relative overflow-hidden bg-gradient-to-br from-[#061530] via-[#0A2558] to-[#071A3E] border border-[#1E4A8F] rounded-2xl p-3.5 sm:p-4 space-y-3 shadow-md">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-[#00E5FF] via-[#00F5A0] via-60% to-[#FFD000]"
+        />
+        {/* Slim Consolidated Header */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <UserCheck className="w-4 h-4 text-[#00F5A0] shrink-0" />
+            <h2 className="text-xs sm:text-sm font-bold text-white truncate">
+              Resumo Consolidado da Caixa — {currentUser?.displayName || currentUserName}
             </h2>
           </div>
-          <span
-            className={`px-2.5 py-0.5 rounded text-[11px] font-bold border ${
-              personalSummary.isContributor
-                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                : 'bg-slate-100 text-slate-600 border-slate-200'
-            }`}
-          >
-            {personalSummary.isContributor ? 'Membro Contribuinte Ativo' : 'Sem contribuições confirmadas'}
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-semibold text-blue-200/90 tabular-nums">
+              Empresas: <strong className="text-[#FFD000]">{formatAOA(stats.enterpriseAnnual)}</strong> ({enterprises.length})
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded-md text-[10.5px] font-bold border ${
+                personalSummary.isContributor
+                  ? 'bg-emerald-500/15 text-[#00F5A0] border-emerald-400/35'
+                  : 'bg-white/10 text-blue-100 border-white/15'
+              }`}
+            >
+              {personalSummary.isContributor ? 'Contribuinte Ativo' : 'Sem contrib. confirmadas'}
+            </span>
+          </div>
         </div>
+
+        {/* 4 Compact High-Density KPI Cards with Comparative Animated Neon Waves */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          <div className="bg-white border border-[#DCE6F5] rounded-xl p-3.5">
-            <p className="text-[11px] font-semibold text-slate-500">Valor Geral na Caixa</p>
-            <p className="mt-1 text-lg font-extrabold text-[#0A2E6E] tabular-nums">
-              {formatAOA(stats.balance)}
-            </p>
-            <p className="text-[11px] text-slate-500 tabular-nums">
-              Entradas: {formatAOA(stats.totalIn)}
-            </p>
+          {/* Card 1: Saldo & Fluxo Geral */}
+          <div className="bg-white/8 backdrop-blur-xs border border-cyan-400/25 rounded-xl overflow-hidden flex flex-col justify-between hover:border-cyan-300/55 transition-colors">
+            <div className="p-3.5 pb-2 space-y-1">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-blue-200">
+                <span>Saldo Geral da Caixa</span>
+                <Landmark className="w-4 h-4 text-[#00E5FF]" />
+              </div>
+              <p className="text-xl font-extrabold text-white tabular-nums tracking-tight">
+                {formatAOA(stats.balance)}
+              </p>
+              <div className="flex flex-wrap items-center justify-between gap-x-2 text-[10.5px] text-blue-200/85 tabular-nums">
+                <span>Pend.: <strong className="text-[#FFD000]">{formatAOA(stats.pendingIn)}</strong></span>
+                <span>Entr.: <strong className="text-[#00F5A0]">{formatAOA(stats.totalIn)}</strong></span>
+              </div>
+            </div>
+            <ComparativeWaveSparkline
+              series={[
+                { label: 'Saldo', values: kpiSparklines.balance, color: '#00E5FF' },
+                { label: 'Receitas', values: kpiSparklines.totalIn, color: '#00F5A0' },
+                { label: 'Despesas', values: kpiSparklines.totalOut, color: '#FF3D71' },
+              ]}
+              tone="dark"
+              height={72}
+              ariaLabel="Comparação do saldo geral: Saldo, Receitas e Despesas"
+            />
           </div>
-          <div className="bg-white border border-[#DCE6F5] rounded-xl p-3.5">
-            <p className="text-[11px] font-semibold text-slate-500">Dívidas em Aberto</p>
-            <p className="mt-1 text-lg font-extrabold text-amber-800 tabular-nums">
-              {formatAOA(stats.openDebtsPayableWithInterest)}
-            </p>
-            <p className="text-[11px] text-slate-500 tabular-nums">
-              {personalSummary.myOpenDebtAOA + personalSummary.myOpenLoanAOA > 0
-                ? `Sua conta: ${formatAOA(personalSummary.myOpenDebtAOA + personalSummary.myOpenLoanAOA)}`
-                : `A receber: ${formatAOA(stats.openLoansReceivableWithInterest)}`}
-            </p>
+
+          {/* Card 2: Receitas & Despesas */}
+          <div className="bg-white/8 backdrop-blur-xs border border-emerald-400/25 rounded-xl overflow-hidden flex flex-col justify-between hover:border-emerald-300/55 transition-colors">
+            <div className="p-3.5 pb-2 space-y-1">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-blue-200">
+                <span>Receitas & Despesas</span>
+                <TrendingUp className="w-4 h-4 text-[#00F5A0]" />
+              </div>
+              <div className="flex items-baseline justify-between gap-2">
+                <p className="text-xl font-extrabold text-[#00F5A0] tabular-nums tracking-tight">
+                  {formatAOA(stats.totalIn)}
+                </p>
+                <span className="text-[10.5px] font-bold text-[#FF3D71] tabular-nums whitespace-nowrap">
+                  −{formatAOA(stats.totalOut)}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-x-2 text-[10.5px] text-blue-200/85 tabular-nums">
+                <span>{contributions.length} entradas ({formatAOA(stats.eventInTotal)} ev.)</span>
+                <span>{expenses.length} gastos</span>
+              </div>
+            </div>
+            <ComparativeWaveSparkline
+              series={[
+                { label: 'Receitas', values: kpiSparklines.totalIn, color: '#00F5A0' },
+                { label: 'Despesas', values: kpiSparklines.totalOut, color: '#FF3D71' },
+                { label: 'Pendentes', values: kpiSparklines.pendingIn, color: '#FFD000', dashed: true },
+              ]}
+              tone="dark"
+              height={72}
+              ariaLabel="Comparação de receitas, despesas e pendentes"
+            />
           </div>
-          <div className="bg-white border border-emerald-200 rounded-xl p-3.5">
-            <p className="text-[11px] font-semibold text-emerald-700">O Valor que Já Contribuiu</p>
-            <p className="mt-1 text-lg font-extrabold text-emerald-800 tabular-nums">
-              {formatAOA(personalSummary.myConfirmedAOA)}
-            </p>
-            <p className="text-[11px] text-slate-500 tabular-nums">
-              {personalSummary.myCount} lançamento(s)
-              {personalSummary.myPendingAOA > 0 ? ` · Pend.: ${formatAOA(personalSummary.myPendingAOA)}` : ''}
-            </p>
+
+          {/* Card 3: Empréstimos & Dívidas */}
+          <div className="bg-white/8 backdrop-blur-xs border border-amber-400/25 rounded-xl overflow-hidden flex flex-col justify-between hover:border-amber-300/55 transition-colors">
+            <div className="p-3.5 pb-2 space-y-1">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-blue-200">
+                <span>Empréstimos & Dívidas</span>
+                <HandCoins className="w-4 h-4 text-[#FFD000]" />
+              </div>
+              <div className="flex items-baseline justify-between gap-2">
+                <p className="text-xl font-extrabold text-[#00E5FF] tabular-nums tracking-tight">
+                  {formatAOA(stats.openLoansReceivable)}
+                </p>
+                <span className="text-[10.5px] font-bold text-[#FFD000] tabular-nums whitespace-nowrap">
+                  {stats.openLoansCount} emp.
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-x-2 text-[10.5px] text-blue-200/85 tabular-nums">
+                <span>Dívidas: <strong className="text-[#FF3D71]">{formatAOA(stats.openDebtsPayableWithInterest)}</strong></span>
+                <span>{stats.openDebtsCount} em aberto</span>
+              </div>
+            </div>
+            <ComparativeWaveSparkline
+              series={[
+                { label: 'A Receber', values: kpiSparklines.openLoans, color: '#00E5FF' },
+                { label: 'Dívidas', values: kpiSparklines.openDebts, color: '#FFD000' },
+                { label: 'Outros', values: kpiSparklines.interestAndOthers, color: '#C06CFF', dashed: true },
+              ]}
+              tone="dark"
+              height={72}
+              ariaLabel="Comparação de empréstimos a receber, dívidas e outros"
+            />
           </div>
-          <div className="bg-white border border-[#DCE6F5] rounded-xl p-3.5">
-            <p className="text-[11px] font-semibold text-slate-500">Despesas Totais da Caixa</p>
-            <p className="mt-1 text-lg font-extrabold text-red-700 tabular-nums">
-              {formatAOA(stats.totalOut)}
-            </p>
-            <p className="text-[11px] text-slate-500 tabular-nums">
-              {expenses.length} gasto(s) registado(s)
-            </p>
+
+          {/* Card 4: Sua Contribuição & Empresas */}
+          <div className="bg-white/8 backdrop-blur-xs border border-purple-400/25 rounded-xl overflow-hidden flex flex-col justify-between hover:border-purple-300/55 transition-colors">
+            <div className="p-3.5 pb-2 space-y-1">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-blue-200">
+                <span>Você & Empresas Ativas</span>
+                <Building2 className="w-4 h-4 text-[#C06CFF]" />
+              </div>
+              <p className="text-xl font-extrabold text-[#FFD000] tabular-nums tracking-tight">
+                {formatAOA(personalSummary.myConfirmedAOA)}
+              </p>
+              <div className="flex flex-wrap items-center justify-between gap-x-2 text-[10.5px] text-blue-200/85 tabular-nums">
+                <span>{personalSummary.myCount} contrib. pessoal(ais)</span>
+                {personalSummary.myOpenDebtAOA + personalSummary.myOpenLoanAOA > 0 ? (
+                  <span className="text-[#FF3D71]">
+                    Conta: {formatAOA(personalSummary.myOpenDebtAOA + personalSummary.myOpenLoanAOA)}
+                  </span>
+                ) : (
+                  <span>Emp.: <strong className="text-[#C06CFF]">{formatAOA(stats.enterpriseAnnual)}</strong></span>
+                )}
+              </div>
+            </div>
+            <ComparativeWaveSparkline
+              series={[
+                {
+                  label: 'Você',
+                  values: personalWaveTimeline.points.map((p) => p.values.membro || 0),
+                  color: '#00F5A0',
+                },
+                {
+                  label: 'Média Fam.',
+                  values: personalWaveTimeline.points.map((p) => p.values.mediaFamilia || 0),
+                  color: '#00E5FF',
+                  dashed: true,
+                },
+                { label: 'Empresas', values: kpiSparklines.enterprises, color: '#C06CFF' },
+              ]}
+              tone="dark"
+              height={72}
+              ariaLabel="Comparação da sua contribuição face à média da família e empresas"
+            />
           </div>
         </div>
       </div>
@@ -3714,7 +3752,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                     expenses={expenses}
                     loans={loans}
                     enterprises={enterprises}
-                    height={215}
+                    height={295}
                   />
                 )}
               </>
@@ -5350,7 +5388,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             enterprises={enterprises}
             title="Gráficos Ondulados de Comparação da Caixa"
             subtitle="Receitas (contribuições), despesas, empréstimos concedidos e dívidas/empresas ao longo dos meses."
-            height={270}
+            height={340}
           />
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">

@@ -33,10 +33,15 @@ import {
   type OfflineReplayOperation,
 } from '../src/lib/offlineSyncQueue';
 import {
+  buildActivityGrowthWaveSeries,
+  buildMemberGrowthWaveSeries,
   buildMemberTreasuryWaveTimeline,
   buildMonthlyComparisonWaveSeries,
   buildSmoothWavePath,
+  buildTreasuryKpiSparklines,
+  COMPARISON_WAVE_SERIES,
   matchesMemberTreasuryRecord,
+  renderWaveChartToPngDataUrl,
 } from '../src/lib/treasuryChartUtils';
 import {
   claimUniquePhotos,
@@ -1310,6 +1315,65 @@ test('treasuryChartUtils builds continuous monthly wave comparisons, member time
     { x: 100, y: 60 },
   ]);
   assert.equal((multiPt.match(/ C /g) || []).length, 2);
+});
+
+test('treasuryChartUtils builds KPI sparklines for Home and Treasury cards and safely skips PDF canvas in Node', () => {
+  const kpiWaves = buildTreasuryKpiSparklines(
+    SAMPLE_CONTRIBUTIONS,
+    SAMPLE_EXPENSES,
+    SAMPLE_LOANS,
+    [
+      {
+        id: 'ent1',
+        familyId: 'ne-nkanga',
+        name: 'Comércio Tanga',
+        sector: 'Comércio',
+        location: 'Luanda',
+        inAngola: true,
+        managerName: 'Manuel Ngonga',
+        annualContributionAOA: 120000,
+        status: 'active',
+        createdBy: 'u1',
+      },
+    ]
+  );
+
+  assert.deepEqual(kpiWaves.labels, ['Mar/26', 'Abr/26']);
+  // Running balance: Mar = 50000 - 30000 = 20000; Abr = 20000 + (100000 - 20000) = 100000
+  assert.deepEqual(kpiWaves.balance, [20000, 100000]);
+  assert.deepEqual(kpiWaves.totalIn, [50000, 125000]);
+  assert.deepEqual(kpiWaves.pendingIn, [0, 25000]);
+  assert.deepEqual(kpiWaves.totalOut, [30000, 35000]);
+  assert.deepEqual(kpiWaves.openLoans, [40000, 40000]);
+  assert.deepEqual(kpiWaves.openDebts, [15000, 15000]);
+  assert.deepEqual(kpiWaves.interestAndOthers, [30000, 10000]);
+
+  const memGrowth = buildMemberGrowthWaveSeries([
+    { country: 'Angola', residesInAngola: true, birthDate: '1980-01-10', createdAt: '2026-01-05' },
+    { country: 'Portugal', residesInAngola: false, birthDate: '1990-05-12', createdAt: '2026-03-02' },
+    { country: 'Angola', residesInAngola: true, birthDate: '1995-07-01', createdAt: '2026-03-20' },
+  ]);
+  assert.deepEqual(memGrowth.labels, ['Jan/26', 'Fev/26', 'Mar/26']);
+  assert.deepEqual(memGrowth.total, [1, 1, 3]);
+  assert.deepEqual(memGrowth.angola, [1, 1, 2]);
+  assert.deepEqual(memGrowth.diaspora, [0, 0, 1]);
+  assert.deepEqual(memGrowth.countries, [1, 1, 2]);
+
+  const actGrowth = buildActivityGrowthWaveSeries(
+    [{ status: 'active', createdAt: '2026-02-01' }],
+    [{ date: '2026-04-01' }]
+  );
+  assert.deepEqual(actGrowth.labels, ['Fev/26', 'Mar/26', 'Abr/26']);
+  assert.deepEqual(actGrowth.enterprises, [1, 1, 1]);
+  assert.deepEqual(actGrowth.events, [0, 0, 1]);
+  assert.deepEqual(actGrowth.combined, [1, 1, 2]);
+
+  // No DOM in Node test environment -> returns null cleanly
+  const png = renderWaveChartToPngDataUrl(
+    [{ periodKey: '2026-03', label: 'Mar/26', values: { receitas: 50000, despesas: 30000, emprestimos: 0, outros: 0 } }],
+    COMPARISON_WAVE_SERIES
+  );
+  assert.equal(png, null);
 });
 
 

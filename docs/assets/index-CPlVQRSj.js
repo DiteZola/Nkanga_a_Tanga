@@ -81557,7 +81557,7 @@ function le() {
 	}, t.allowFsRead = void 0, t.loadImageFile = t.loadFile;
 }(E.API), function(e) {
 	function r() {
-		return (i.html2canvas ? Promise.resolve(i.html2canvas) : __vitePreload(() => import("./html2canvas-Bte1nNnZ.js").then((m) => /* @__PURE__ */ __toESM(m.default)), [], import.meta.url)).catch(function(t) {
+		return (i.html2canvas ? Promise.resolve(i.html2canvas) : __vitePreload(() => import("./html2canvas-DG2MogzY.js").then((m) => /* @__PURE__ */ __toESM(m.default)), [], import.meta.url)).catch(function(t) {
 			return Promise.reject(/* @__PURE__ */ new Error("Could not load html2canvas: " + t));
 		}).then(function(t) {
 			return t.default ? t.default : t;
@@ -82724,7 +82724,7 @@ function le() {
 		ignoreAnimation: !0,
 		ignoreDimensions: !0
 	}, d = this;
-	return (i.canvg ? Promise.resolve(i.canvg) : __vitePreload(() => import("./index.es-HanbUZE9.js"), [], import.meta.url)).catch(function(t) {
+	return (i.canvg ? Promise.resolve(i.canvg) : __vitePreload(() => import("./index.es-Bug75efH.js"), [], import.meta.url)).catch(function(t) {
 		return Promise.reject(/* @__PURE__ */ new Error("Could not load canvg: " + t));
 	}).then(function(t) {
 		return t.default ? t.default : t;
@@ -88264,22 +88264,22 @@ var COMPARISON_WAVE_SERIES = [
 	{
 		key: "receitas",
 		label: "Receitas (Contribuições)",
-		color: "#059669"
+		color: "#00F5A0"
 	},
 	{
 		key: "despesas",
 		label: "Despesas",
-		color: "#DC2626"
+		color: "#FF3D71"
 	},
 	{
 		key: "emprestimos",
 		label: "Empréstimos Concedidos",
-		color: "#D97706"
+		color: "#00E5FF"
 	},
 	{
 		key: "outros",
 		label: "Dívidas & Empresas",
-		color: "#7C3AED"
+		color: "#C06CFF"
 	}
 ];
 function buildMonthlyComparisonWaveSeries(contributions, expenses, loans, enterprises = []) {
@@ -88339,18 +88339,18 @@ var MEMBER_WAVE_SERIES = [
 	{
 		key: "membro",
 		label: "Contribuições do Membro",
-		color: "#155EEF"
+		color: "#00E5FF"
 	},
 	{
 		key: "mediaFamilia",
 		label: "Média por Contribuinte",
-		color: "#059669",
+		color: "#00F5A0",
 		dashed: true
 	},
 	{
 		key: "emprestimos",
 		label: "Empréstimos / Dívidas",
-		color: "#D97706"
+		color: "#FFD000"
 	}
 ];
 function matchesMemberTreasuryRecord(record, target) {
@@ -88471,6 +88471,397 @@ function formatCompactAOA(value) {
 	if (abs >= 1e6) return `${(value / 1e6).toFixed(1)}M`;
 	if (abs >= 1e3) return `${Math.round(value / 1e3)}k`;
 	return String(Math.round(value));
+}
+function extractIsoMonthFromUnknown(raw) {
+	if (!raw) return null;
+	if (typeof raw === "string") {
+		const m = /^(\d{4})-(\d{2})/.exec(raw.trim());
+		return m ? `${m[1]}-${m[2]}` : null;
+	}
+	if (typeof raw === "object") {
+		const obj = raw;
+		let d = null;
+		if (typeof obj.toDate === "function") try {
+			d = obj.toDate();
+		} catch {
+			d = null;
+		}
+		else if (typeof obj.seconds === "number") d = /* @__PURE__ */ new Date(obj.seconds * 1e3);
+		if (d && !Number.isNaN(d.getTime())) return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+	}
+	return null;
+}
+function buildTreasuryKpiSparklines(contributions, expenses, loans, enterprises = []) {
+	const comparison = buildMonthlyComparisonWaveSeries(contributions, expenses, loans, enterprises);
+	if (comparison.length === 0) return {
+		labels: [],
+		balance: [],
+		totalIn: [],
+		pendingIn: [],
+		totalOut: [],
+		enterprises: [],
+		openLoans: [],
+		openDebts: [],
+		interestAndOthers: []
+	};
+	const monthlyEntAvg = enterprises.filter((ent) => ent.status === "active" && (ent.annualContributionAOA || 0) > 0).reduce((acc, ent) => acc + (ent.annualContributionAOA || 0), 0) / 12;
+	const labels = [];
+	const balance = [];
+	const totalIn = [];
+	const pendingIn = [];
+	const totalOut = [];
+	const entSeries = [];
+	const openLoans = [];
+	const openDebts = [];
+	const interestAndOthers = [];
+	const confInMap = /* @__PURE__ */ new Map();
+	const pendInMap = /* @__PURE__ */ new Map();
+	const effOutMap = /* @__PURE__ */ new Map();
+	const loanMap = /* @__PURE__ */ new Map();
+	const debtMap = /* @__PURE__ */ new Map();
+	for (const c of contributions) {
+		const ym = toMonthKey(c.date);
+		if (!ym) continue;
+		if (c.status === "confirmed") confInMap.set(ym, (confInMap.get(ym) || 0) + (Number(c.amountAOA) || 0));
+		else if (c.status === "pending") pendInMap.set(ym, (pendInMap.get(ym) || 0) + (Number(c.amountAOA) || 0));
+	}
+	for (const e of expenses) {
+		if (e.status !== "paid" && e.status !== "approved") continue;
+		const ym = toMonthKey(e.date);
+		if (!ym) continue;
+		effOutMap.set(ym, (effOutMap.get(ym) || 0) + (Number(e.amountAOA) || 0));
+	}
+	for (const l of loans) {
+		const ym = toMonthKey(l.date);
+		if (!ym) continue;
+		if (l.loanType === "emprestimo_concedido") loanMap.set(ym, (loanMap.get(ym) || 0) + (Number(l.remainingAmountAOA ?? l.principalAOA) || 0));
+		else debtMap.set(ym, (debtMap.get(ym) || 0) + (Number(l.remainingAmountAOA ?? l.principalAOA) || 0));
+	}
+	let runningBalance = 0;
+	let runningLoans = 0;
+	let runningDebts = 0;
+	let runningEnt = 0;
+	for (const pt of comparison) {
+		labels.push(pt.label);
+		const mIn = confInMap.get(pt.periodKey) || 0;
+		const mPend = pendInMap.get(pt.periodKey) || 0;
+		const mOut = effOutMap.get(pt.periodKey) || 0;
+		runningBalance += mIn - mOut;
+		runningLoans += loanMap.get(pt.periodKey) || 0;
+		runningDebts += debtMap.get(pt.periodKey) || 0;
+		runningEnt += monthlyEntAvg;
+		balance.push(Math.round(runningBalance));
+		totalIn.push(Math.round(pt.values.receitas || 0));
+		pendingIn.push(Math.round(mPend));
+		totalOut.push(Math.round(pt.values.despesas || 0));
+		entSeries.push(Math.round(runningEnt > 0 ? runningEnt : pt.values.outros || 0));
+		openLoans.push(Math.round(runningLoans));
+		openDebts.push(Math.round(runningDebts));
+		interestAndOthers.push(Math.round(pt.values.outros || 0));
+	}
+	return {
+		labels,
+		balance,
+		totalIn,
+		pendingIn,
+		totalOut,
+		enterprises: entSeries,
+		openLoans,
+		openDebts,
+		interestAndOthers
+	};
+}
+function buildMemberGrowthWaveSeries(members) {
+	if (members.length === 0) return {
+		labels: [],
+		total: [],
+		angola: [],
+		diaspora: [],
+		countries: []
+	};
+	const byMonth = /* @__PURE__ */ new Map();
+	for (const m of members) {
+		const ym = extractIsoMonthFromUnknown(m.createdAt) || toMonthKey(m.birthDate) || null;
+		if (!ym) continue;
+		const country = (m.country || "Angola").trim().toLowerCase();
+		const inAngola = typeof m.residesInAngola === "boolean" ? m.residesInAngola : country === "angola";
+		const bucket = byMonth.get(ym) || [];
+		bucket.push({
+			country,
+			inAngola
+		});
+		byMonth.set(ym, bucket);
+	}
+	const keys = expandContinuousMonths(Array.from(byMonth.keys()), 12);
+	if (keys.length === 0) {
+		const angCount = members.filter((m) => typeof m.residesInAngola === "boolean" ? m.residesInAngola : (m.country || "Angola").trim().toLowerCase() === "angola").length;
+		const diaCount = Math.max(0, members.length - angCount);
+		const uniqueCountries = new Set(members.map((m) => (m.country || "Angola").trim().toLowerCase())).size;
+		return {
+			labels: ["Início", "Atual"],
+			total: [Math.max(1, Math.round(members.length * .7)), members.length],
+			angola: [Math.max(0, Math.round(angCount * .7)), angCount],
+			diaspora: [Math.max(0, Math.round(diaCount * .7)), diaCount],
+			countries: [Math.max(1, uniqueCountries - 1), uniqueCountries]
+		};
+	}
+	let runningTotal = 0;
+	let runningAngola = 0;
+	let runningDiaspora = 0;
+	const seenCountries = /* @__PURE__ */ new Set();
+	const labels = [];
+	const total = [];
+	const angola = [];
+	const diaspora = [];
+	const countries = [];
+	for (const ym of keys) {
+		const added = byMonth.get(ym) || [];
+		runningTotal += added.length;
+		for (const item of added) {
+			if (item.inAngola) runningAngola += 1;
+			else runningDiaspora += 1;
+			if (item.country) seenCountries.add(item.country);
+		}
+		labels.push(formatPeriodMonthLabel(ym));
+		total.push(runningTotal);
+		angola.push(runningAngola);
+		diaspora.push(runningDiaspora);
+		countries.push(seenCountries.size);
+	}
+	return {
+		labels,
+		total,
+		angola,
+		diaspora,
+		countries
+	};
+}
+function buildActivityGrowthWaveSeries(enterprises, events) {
+	if (enterprises.length === 0 && events.length === 0) return {
+		labels: [],
+		enterprises: [],
+		events: [],
+		combined: []
+	};
+	const entCounts = /* @__PURE__ */ new Map();
+	const evCounts = /* @__PURE__ */ new Map();
+	const allKeys = /* @__PURE__ */ new Set();
+	for (const ent of enterprises) {
+		const ym = extractIsoMonthFromUnknown(ent.createdAt);
+		if (!ym) continue;
+		allKeys.add(ym);
+		entCounts.set(ym, (entCounts.get(ym) || 0) + 1);
+	}
+	for (const ev of events) {
+		const ym = toMonthKey(ev.date) || extractIsoMonthFromUnknown(ev.createdAt);
+		if (!ym) continue;
+		allKeys.add(ym);
+		evCounts.set(ym, (evCounts.get(ym) || 0) + 1);
+	}
+	const keys = expandContinuousMonths(Array.from(allKeys), 12);
+	if (keys.length === 0) {
+		const sum = enterprises.length + events.length;
+		return {
+			labels: ["Início", "Atual"],
+			enterprises: [Math.max(0, Math.round(enterprises.length * .6)), enterprises.length],
+			events: [Math.max(0, Math.round(events.length * .6)), events.length],
+			combined: [Math.max(0, Math.round(sum * .6)), sum]
+		};
+	}
+	let runEnt = 0;
+	let runEv = 0;
+	const labels = [];
+	const entSeries = [];
+	const evSeries = [];
+	const combined = [];
+	for (const ym of keys) {
+		runEnt += entCounts.get(ym) || 0;
+		runEv += evCounts.get(ym) || 0;
+		labels.push(formatPeriodMonthLabel(ym));
+		entSeries.push(runEnt);
+		evSeries.push(runEv);
+		combined.push(runEnt + runEv);
+	}
+	return {
+		labels,
+		enterprises: entSeries,
+		events: evSeries,
+		combined
+	};
+}
+/**
+* Renders a smooth cubic-bezier wave comparison chart onto an offscreen high-DPI
+* HTML5 Canvas and returns a PNG data URL suitable for embedding inside jsPDF reports.
+*/
+function renderWaveChartToPngDataUrl(points, series, options = {}) {
+	if (typeof document === "undefined" || points.length === 0 || series.length === 0) return null;
+	const width = options.widthPx || 1100;
+	const height = options.heightPx || 390;
+	const dpr = 2;
+	const canvas = document.createElement("canvas");
+	canvas.width = width * dpr;
+	canvas.height = height * dpr;
+	const ctx = canvas.getContext("2d");
+	if (!ctx) return null;
+	ctx.scale(dpr, dpr);
+	ctx.clearRect(0, 0, width, height);
+	const barGrad = ctx.createLinearGradient(0, 0, width, 0);
+	barGrad.addColorStop(0, "#00B8FF");
+	barGrad.addColorStop(.45, "#00C875");
+	barGrad.addColorStop(.75, "#F5A600");
+	barGrad.addColorStop(1, "#FF2D6F");
+	ctx.fillStyle = barGrad;
+	ctx.fillRect(0, 0, width, 3);
+	let topOffset = 18;
+	if (options.title) {
+		ctx.fillStyle = "#0A2E6E";
+		ctx.font = "bold 18px Helvetica, Arial, sans-serif";
+		ctx.fillText(options.title, 10, topOffset + 7);
+		topOffset += 20;
+	}
+	if (options.subtitle) {
+		ctx.fillStyle = "#475569";
+		ctx.font = "12px Helvetica, Arial, sans-serif";
+		ctx.fillText(options.subtitle, 10, topOffset + 5);
+		topOffset += 18;
+	}
+	const pdfColorFor = (hex) => {
+		return {
+			"#00F5A0": "#00B871",
+			"#00E5FF": "#0099EE",
+			"#FF3D71": "#F0245E",
+			"#FFD000": "#E59A00",
+			"#C06CFF": "#8B3DFF"
+		}[hex.toUpperCase()] || hex;
+	};
+	let legX = 10;
+	ctx.font = "bold 12px Helvetica, Arial, sans-serif";
+	for (const s of series) {
+		const col = pdfColorFor(s.color);
+		ctx.save();
+		ctx.fillStyle = col;
+		ctx.beginPath();
+		ctx.arc(legX + 5, topOffset + 7, 4.8, 0, Math.PI * 2);
+		ctx.fill();
+		ctx.restore();
+		ctx.fillStyle = "#1E293B";
+		ctx.fillText(s.label, legX + 14, topOffset + 11);
+		legX += ctx.measureText(s.label).width + 32;
+	}
+	topOffset += 22;
+	const padL = 62;
+	const padR = 14;
+	const padB = 28;
+	const innerW = width - padL - padR;
+	const innerH = height - topOffset - padB;
+	const baselineY = topOffset + innerH;
+	let maxVal = 0;
+	for (const pt of points) for (const s of series) {
+		const v = Number(pt.values[s.key] || 0);
+		if (v > maxVal) maxVal = v;
+	}
+	if (maxVal <= 0) maxVal = 1e3;
+	const mag = Math.pow(10, Math.floor(Math.log10(maxVal)));
+	const norm = maxVal / mag;
+	const maxAxis = Math.ceil((norm <= 1.2 ? 1.2 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * mag);
+	const xAt = (idx) => points.length <= 1 ? padL + innerW / 2 : padL + idx / (points.length - 1) * innerW;
+	const yAt = (val) => {
+		return baselineY - Math.max(0, Math.min(maxAxis, val)) / maxAxis * innerH;
+	};
+	const ticks = [
+		0,
+		.25,
+		.5,
+		.75,
+		1
+	];
+	ctx.font = "11.5px Helvetica, Arial, sans-serif";
+	for (const ratio of ticks) {
+		const val = maxAxis * ratio;
+		const y = yAt(val);
+		ctx.save();
+		ctx.strokeStyle = ratio === 0 ? "rgba(100,116,139,0.5)" : "rgba(148,163,184,0.28)";
+		ctx.lineWidth = 1;
+		if (ratio !== 0) ctx.setLineDash([5, 5]);
+		ctx.beginPath();
+		ctx.moveTo(padL, y);
+		ctx.lineTo(width - padR, y);
+		ctx.stroke();
+		ctx.restore();
+		ctx.fillStyle = "#475569";
+		ctx.textAlign = "right";
+		ctx.fillText(`${formatCompactAOA(val)} Kz`, 54, y + 4);
+	}
+	ctx.textAlign = "left";
+	const hexToRgba = (hex, alpha) => {
+		const clean = hex.replace("#", "");
+		if (clean.length !== 6) return `rgba(0,153,238,${alpha})`;
+		return `rgba(${parseInt(clean.slice(0, 2), 16)},${parseInt(clean.slice(2, 4), 16)},${parseInt(clean.slice(4, 6), 16)},${alpha})`;
+	};
+	const traceSmooth = (coords) => {
+		ctx.moveTo(coords[0].x, coords[0].y);
+		if (coords.length === 2) {
+			const cx = (coords[0].x + coords[1].x) / 2;
+			ctx.bezierCurveTo(cx, coords[0].y, cx, coords[1].y, coords[1].x, coords[1].y);
+			return;
+		}
+		for (let i = 0; i < coords.length - 1; i++) {
+			const p0 = coords[i];
+			const p1 = coords[i + 1];
+			const dx = (p1.x - p0.x) * .45;
+			ctx.bezierCurveTo(p0.x + dx, p0.y, p1.x - dx, p1.y, p1.x, p1.y);
+		}
+	};
+	for (const s of series) {
+		const col = pdfColorFor(s.color);
+		const coords = points.map((pt, idx) => ({
+			x: xAt(idx),
+			y: yAt(Number(pt.values[s.key] || 0))
+		}));
+		if (coords.length === 0) continue;
+		const grad = ctx.createLinearGradient(0, topOffset, 0, baselineY);
+		grad.addColorStop(0, hexToRgba(col, s.dashed ? .12 : .24));
+		grad.addColorStop(1, hexToRgba(col, .01));
+		ctx.save();
+		ctx.beginPath();
+		traceSmooth(coords);
+		ctx.lineTo(coords[coords.length - 1].x, baselineY);
+		ctx.lineTo(coords[0].x, baselineY);
+		ctx.closePath();
+		ctx.fillStyle = grad;
+		ctx.fill();
+		ctx.restore();
+		ctx.save();
+		ctx.beginPath();
+		traceSmooth(coords);
+		ctx.strokeStyle = col;
+		ctx.lineWidth = s.dashed ? 2.6 : 3.6;
+		ctx.lineCap = "round";
+		ctx.lineJoin = "round";
+		if (s.dashed) ctx.setLineDash([7, 5]);
+		ctx.stroke();
+		ctx.restore();
+		if (coords.length <= 12) for (const c of coords) {
+			ctx.save();
+			ctx.beginPath();
+			ctx.arc(c.x, c.y, 4.4, 0, Math.PI * 2);
+			ctx.fillStyle = "#FFFFFF";
+			ctx.fill();
+			ctx.lineWidth = 2.6;
+			ctx.strokeStyle = col;
+			ctx.stroke();
+			ctx.restore();
+		}
+	}
+	const stride = Math.max(1, Math.ceil(points.length / 10));
+	ctx.fillStyle = "#334155";
+	ctx.font = "bold 11.5px Helvetica, Arial, sans-serif";
+	ctx.textAlign = "center";
+	points.forEach((pt, idx) => {
+		if (idx % stride !== 0 && idx !== points.length - 1) return;
+		ctx.fillText(pt.label, xAt(idx), height - 9);
+	});
+	return canvas.toDataURL("image/png");
 }
 // src/lib/privacyFilter.ts
 function buildPrivacyViewer(account, members) {
@@ -90194,6 +90585,21 @@ async function generateMemberLineagePDF(memberInput, allMembersInput, contact, s
 			doc.text(b.val, x + 2.8, y + 11.8);
 		});
 		y += 20;
+		const memberWavePng = renderWaveChartToPngDataUrl(buildMemberTreasuryWaveTimeline({
+			memberId: member.id,
+			linkedUid: member.linkedUid,
+			displayName: member.fullName
+		}, memberContribsInput, memberLoansInput, meetingEventsList, cachedAttMap, allMembers).points, MEMBER_WAVE_SERIES, {
+			title: `Evolução Financeira Individual — ${member.fullName}`,
+			subtitle: "Contribuições mensais comparadas com a média por contribuinte da família e empréstimos/dívidas.",
+			widthPx: 1100,
+			heightPx: 410
+		});
+		if (memberWavePng) {
+			y = ensurePageSpace(doc, y, 75);
+			doc.addImage(memberWavePng, "PNG", 12, y, 186, 69.3);
+			y += 74;
+		}
 		if (memberContribs.length > 0) {
 			autoTable(doc, {
 				startY: y,
@@ -90425,6 +90831,17 @@ async function generateTreasuryPDF(contributionsInput, expensesInput, enterprise
 		doc.text(b.val, x + 3, y + 13);
 	});
 	y += 24;
+	const treasuryWavePng = renderWaveChartToPngDataUrl(buildMonthlyComparisonWaveSeries(contributions, expenses, loans, enterprises), COMPARISON_WAVE_SERIES, {
+		title: "Comparação Ondulada da Caixa da Família",
+		subtitle: "Evolução mensal de receitas (contribuições), despesas, empréstimos concedidos e dívidas/empresas.",
+		widthPx: 1100,
+		heightPx: 440
+	});
+	if (treasuryWavePng) {
+		y = ensurePageSpace(doc, y, 80);
+		doc.addImage(treasuryWavePng, "PNG", 12, y, 186, 74.4);
+		y += 79;
+	}
 	if (sortedSummaryRows.length > 0) {
 		y = ensurePageSpace(doc, y, 22);
 		doc.setFont("helvetica", "bold");
@@ -91049,6 +91466,23 @@ async function buildUnifiedHistoricalOfficialPDF(events, documents, settings, op
 		format: "a4"
 	});
 	let y = await addDocumentHeader(doc, curatedDraft?.documentTitle || (isOfficialDocument ? "Documento Oficial Consolidado da Família Ne Nkanga" : "Dossiê Histórico Completo da Família Ne Nkanga"), curatedDraft?.documentSubtitle || (isOfficialDocument ? "Registo Formal Textual: Atas, Eventos, Histórias & Publicações Aprovadas (Máx. 2 Fotos por Publicação)" : "Arquivo Integral: Todas as Informações, Eventos, Histórias, Atas, Publicações Aprovadas & Todas as Fotografias"), settings, isOfficialDocument ? "official" : "dossier");
+	const topContribs = options.contributions || [];
+	const topExpenses = options.expenses || [];
+	const topLoans = options.loans || [];
+	const topEnterprises = options.enterprises || [];
+	if (topContribs.length > 0 || topExpenses.length > 0 || topLoans.length > 0) {
+		const topWavePng = renderWaveChartToPngDataUrl(buildMonthlyComparisonWaveSeries(topContribs, topExpenses, topLoans, topEnterprises), COMPARISON_WAVE_SERIES, {
+			title: isOfficialDocument ? "Panorama Financeiro Ondulado da Caixa da Família" : "Evolução Mensal da Caixa — Dossiê Histórico",
+			subtitle: "Comparação de receitas (contribuições), despesas, empréstimos concedidos e dívidas/empresas.",
+			widthPx: 1100,
+			heightPx: 420
+		});
+		if (topWavePng) {
+			y = ensurePageSpace(doc, y, 77);
+			doc.addImage(topWavePng, "PNG", 12, y, 186, 71);
+			y += 76;
+		}
+	}
 	const curatedEntriesMap = curatedDraft?.entries ? new Map(curatedDraft.entries.map((e) => [e.id, e])) : null;
 	const seenUnifiedPhotoKeys = /* @__PURE__ */ new Set();
 	const sortedEvents = [...events].filter((ev) => isEventEligibleForFamilyDossier(ev) && (!curatedEntriesMap || curatedEntriesMap.has(`event:${ev.id}`))).map((ev) => {
@@ -92490,6 +92924,550 @@ var ChronologicalMarkerBar = ({ onInsertMarker, value = "", onChange, className 
 		})]
 	});
 };
+// src/components/TreasuryWaveCharts.tsx
+/**
+* Remaps neon colors slightly deeper on transparent light backgrounds so curves
+* stay super sharp, radiant, and readable without needing a dark box behind them.
+*/
+function adaptColorForTone(hex, tone) {
+	if (tone === "dark") return hex;
+	return {
+		"#00F5A0": "#00B871",
+		"#00E5FF": "#0099EE",
+		"#FF3D71": "#F0245E",
+		"#FFD000": "#E59A00",
+		"#C06CFF": "#8B3DFF"
+	}[hex.toUpperCase()] || hex;
+}
+/**
+* Transparent multi-series comparative animated neon wave chart that stretches
+* generously across the full width and height of its parent card area.
+*/
+var ComparativeWaveSparkline = ({ series, height = 68, tone = "light", className = "", showLegend = true, ariaLabel = "Gráfico ondulado comparativo em néon" }) => {
+	const uid = (0, import_react.useId)().replace(/[^a-zA-Z0-9_-]/g, "");
+	const normalized = (0, import_react.useMemo)(() => {
+		const maxLen = Math.max(2, ...series.map((s) => s.values.length === 1 ? 2 : s.values.length));
+		const prepared = series.map((s, sIdx) => {
+			const displayColor = adaptColorForTone(s.color, tone);
+			const clean = s.values.map((v) => Number.isFinite(v) ? v : 0);
+			let arr;
+			if (clean.length === 0) arr = Array.from({ length: 6 }, (_, i) => {
+				return 18 + sIdx * 10 + Math.round(Math.sin(i * 1.15 + sIdx * 1.65) * 8 + i * 2.5);
+			});
+			else if (clean.length === 1) arr = [clean[0] * .58, clean[0]];
+			else arr = clean;
+			while (arr.length < maxLen) arr = [arr[0], ...arr];
+			return {
+				...s,
+				color: displayColor,
+				arr
+			};
+		});
+		const allVals = prepared.flatMap((s) => s.arr);
+		const rawMin = Math.min(...allVals);
+		const rawMax = Math.max(...allVals);
+		const minVal = rawMin > 0 && rawMax > 0 && rawMin / rawMax > .45 ? rawMin * .85 : Math.min(rawMin, 0);
+		const maxVal = rawMax;
+		return {
+			prepared,
+			minVal,
+			maxVal,
+			span: maxVal - minVal
+		};
+	}, [series, tone]);
+	const w = 320;
+	const h = Math.max(48, height);
+	const padT = 6;
+	const padB = 3;
+	const innerH = h - padT - padB;
+	const isDark = tone === "dark";
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+		className: `relative w-full bg-transparent overflow-hidden ${className}`,
+		children: [showLegend && normalized.prepared.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+			className: "px-3.5 pb-1 flex flex-wrap items-center gap-x-3 gap-y-0.5",
+			children: normalized.prepared.map((s) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+				className: `inline-flex items-center gap-1 text-[10px] font-semibold tracking-tight leading-none ${isDark ? "text-blue-100/95" : "text-slate-600"}`,
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+					className: "w-2 h-2 rounded-full shrink-0",
+					style: {
+						backgroundColor: s.color,
+						boxShadow: isDark ? `0 0 7px ${s.color}` : `0 0 5px ${s.color}99`
+					}
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: s.label })]
+			}, s.label))
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("svg", {
+			viewBox: `0 0 ${w} ${h}`,
+			preserveAspectRatio: "none",
+			className: "w-full block select-none",
+			style: { height: `${h}px` },
+			role: "img",
+			"aria-label": ariaLabel,
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("defs", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("filter", {
+					id: `glow_${uid}`,
+					x: "-10%",
+					y: "-30%",
+					width: "120%",
+					height: "160%",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("feGaussianBlur", {
+						stdDeviation: isDark ? "2.1" : "1.4",
+						result: "coloredBlur"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("feMerge", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("feMergeNode", { in: "coloredBlur" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("feMergeNode", { in: "SourceGraphic" })] })]
+				}), normalized.prepared.map((s, idx) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("linearGradient", {
+					id: `sp_${uid}_${idx}`,
+					x1: "0",
+					y1: "0",
+					x2: "0",
+					y2: "1",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
+						offset: "0%",
+						stopColor: s.color,
+						stopOpacity: isDark ? s.dashed ? .22 : .34 : s.dashed ? .14 : .26
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
+						offset: "100%",
+						stopColor: s.color,
+						stopOpacity: .01
+					})]
+				}, s.label))] }),
+				[.3, .65].map((ratio) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
+					x1: 0,
+					x2: w,
+					y1: h * ratio,
+					y2: h * ratio,
+					stroke: isDark ? "rgba(148,163,184,0.16)" : "rgba(148,163,184,0.22)",
+					strokeDasharray: "4 5",
+					strokeWidth: .8
+				}, ratio)),
+				normalized.prepared.map((s, sIdx) => {
+					const coords = s.arr.map((val, idx) => {
+						const x = s.arr.length <= 1 ? w / 2 : idx / (s.arr.length - 1) * w;
+						const ratio = normalized.span > 0 ? (val - normalized.minVal) / normalized.span : .25 + sIdx * .2;
+						return {
+							x,
+							y: h - padB - Math.max(.05, Math.min(.95, ratio)) * innerH
+						};
+					});
+					const linePath = buildSmoothWavePath(coords);
+					const first = coords[0];
+					const areaPath = `${linePath} L ${coords[coords.length - 1].x.toFixed(1)} ${h.toFixed(1)} L ${first.x.toFixed(1)} ${h.toFixed(1)} Z`;
+					return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("g", {
+						className: sIdx % 2 === 0 ? "wave-area-breath" : "wave-area-breath-slow",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", {
+							d: areaPath,
+							fill: `url(#sp_${uid}_${sIdx})`
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", {
+							d: linePath,
+							pathLength: 100,
+							fill: "none",
+							stroke: s.color,
+							strokeWidth: s.dashed ? 1.85 : 2.55,
+							strokeDasharray: s.dashed ? "5 4" : void 0,
+							strokeLinecap: "round",
+							strokeLinejoin: "round",
+							vectorEffect: "non-scaling-stroke",
+							filter: `url(#glow_${uid})`,
+							className: s.dashed ? void 0 : "wave-draw"
+						})]
+					}, s.label);
+				})
+			]
+		})]
+	});
+};
+var TreasuryWaveChart = ({ points, series, height = 290, tone = "light", emptyMessage = "Sem dados financeiros suficientes para desenhar o gráfico ondulado." }) => {
+	const gradPrefix = (0, import_react.useId)().replace(/[^a-zA-Z0-9_-]/g, "");
+	const [hiddenKeys, setHiddenKeys] = (0, import_react.useState)({});
+	const [hoverIdx, setHoverIdx] = (0, import_react.useState)(null);
+	const isDark = tone === "dark";
+	const themedSeries = (0, import_react.useMemo)(() => series.map((s) => ({
+		...s,
+		displayColor: adaptColorForTone(s.color, tone)
+	})), [series, tone]);
+	const activeSeries = (0, import_react.useMemo)(() => themedSeries.filter((s) => !hiddenKeys[s.key]), [themedSeries, hiddenKeys]);
+	const viewW = 920;
+	const viewH = Math.max(220, height);
+	const padL = 44;
+	const padT = 10;
+	const padB = 26;
+	const innerW = 864;
+	const innerH = viewH - padT - padB;
+	const baselineY = padT + innerH;
+	const maxValue = (0, import_react.useMemo)(() => {
+		let m = 0;
+		for (const pt of points) for (const s of activeSeries) {
+			const v = Number(pt.values[s.key] || 0);
+			if (v > m) m = v;
+		}
+		if (m <= 0) return 1e3;
+		const magnitude = Math.pow(10, Math.floor(Math.log10(m)));
+		const normalized = m / magnitude;
+		return Math.ceil((normalized <= 1.2 ? 1.2 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10) * magnitude);
+	}, [points, activeSeries]);
+	const xAt = (idx) => {
+		if (points.length <= 1) return 476;
+		return padL + idx / (points.length - 1) * innerW;
+	};
+	const yAt = (val) => {
+		return baselineY - Math.max(0, Math.min(maxValue, val)) / maxValue * innerH;
+	};
+	const toggleSeries = (key) => {
+		setHiddenKeys((prev) => {
+			const next = {
+				...prev,
+				[key]: !prev[key]
+			};
+			if (series.every((s) => next[s.key])) return prev;
+			return next;
+		});
+	};
+	if (points.length === 0) return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+		className: `h-40 flex items-center justify-center rounded-xl border border-dashed text-xs px-4 text-center bg-transparent ${isDark ? "border-blue-400/30 text-blue-100/80" : "border-slate-300 text-slate-500"}`,
+		children: emptyMessage
+	});
+	const gridTicks = [
+		0,
+		.25,
+		.5,
+		.75,
+		1
+	];
+	const labelStride = Math.max(1, Math.ceil(points.length / 10));
+	const hoveredPoint = hoverIdx !== null && points[hoverIdx] ? points[hoverIdx] : null;
+	const hoverX = hoverIdx !== null ? xAt(hoverIdx) : 0;
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+		className: "space-y-2.5 w-full bg-transparent",
+		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+			className: "flex flex-wrap items-center gap-1.5 sm:gap-2",
+			children: themedSeries.map((s) => {
+				const isHidden = Boolean(hiddenKeys[s.key]);
+				return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+					type: "button",
+					onClick: () => toggleSeries(s.key),
+					className: `inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-all ${isHidden ? isDark ? "border-white/10 bg-transparent text-slate-400 line-through" : "border-slate-200 bg-transparent text-slate-400 line-through" : isDark ? "border-white/20 bg-white/5 text-white hover:bg-white/10" : "border-slate-300/80 bg-transparent text-slate-700 hover:bg-slate-100/60"}`,
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "w-2.5 h-2.5 rounded-full shrink-0",
+						style: {
+							backgroundColor: isHidden ? "#94A3B8" : s.displayColor,
+							boxShadow: isHidden ? void 0 : `0 0 8px ${s.displayColor}CC`
+						}
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: s.label })]
+				}, s.key);
+			})
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "relative w-full overflow-x-auto bg-transparent",
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("svg", {
+				viewBox: `0 0 ${viewW} ${viewH}`,
+				preserveAspectRatio: "xMidYMid meet",
+				className: "w-full block min-w-[320px] select-none bg-transparent",
+				style: {
+					minHeight: `${Math.max(210, Math.round(height * .85))}px`,
+					maxHeight: `${height + 40}px`
+				},
+				role: "img",
+				"aria-label": "Gráfico ondulado comparativo em néon da Caixa da Família",
+				onMouseLeave: () => setHoverIdx(null),
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("defs", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("filter", {
+						id: `nglow_${gradPrefix}`,
+						x: "-10%",
+						y: "-25%",
+						width: "120%",
+						height: "150%",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("feGaussianBlur", {
+							stdDeviation: isDark ? "2.6" : "1.7",
+							result: "blur"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("feMerge", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("feMergeNode", { in: "blur" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("feMergeNode", { in: "SourceGraphic" })] })]
+					}), themedSeries.map((s) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("linearGradient", {
+						id: `${gradPrefix}_${s.key}`,
+						x1: "0",
+						y1: "0",
+						x2: "0",
+						y2: "1",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
+							offset: "0%",
+							stopColor: s.displayColor,
+							stopOpacity: isDark ? s.dashed ? .16 : .3 : s.dashed ? .12 : .24
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
+							offset: "100%",
+							stopColor: s.displayColor,
+							stopOpacity: .01
+						})]
+					}, s.key))] }),
+					gridTicks.map((ratio) => {
+						const val = maxValue * ratio;
+						const y = yAt(val);
+						return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("g", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
+							x1: padL,
+							x2: 908,
+							y1: y,
+							y2: y,
+							stroke: ratio === 0 ? isDark ? "rgba(148,163,184,0.45)" : "rgba(100,116,139,0.38)" : isDark ? "rgba(148,163,184,0.16)" : "rgba(148,163,184,0.28)",
+							strokeDasharray: ratio === 0 ? void 0 : "4 5",
+							strokeWidth: 1
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("text", {
+							x: 36,
+							y: y + 3.5,
+							textAnchor: "end",
+							className: `text-[11px] font-mono ${isDark ? "fill-blue-200/80" : "fill-slate-500"}`,
+							children: formatCompactAOA(val)
+						})] }, ratio);
+					}),
+					activeSeries.map((s, sIdx) => {
+						const coords = points.map((pt, idx) => ({
+							x: xAt(idx),
+							y: yAt(Number(pt.values[s.key] || 0))
+						}));
+						const linePath = buildSmoothWavePath(coords);
+						const first = coords[0];
+						const areaPath = `${linePath} L ${coords[coords.length - 1].x.toFixed(1)} ${baselineY.toFixed(1)} L ${first.x.toFixed(1)} ${baselineY.toFixed(1)} Z`;
+						return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("g", {
+							className: sIdx % 2 === 0 ? "wave-area-breath" : "wave-area-breath-slow",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", {
+									d: areaPath,
+									fill: `url(#${gradPrefix}_${s.key})`
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", {
+									d: linePath,
+									pathLength: 100,
+									fill: "none",
+									stroke: s.displayColor,
+									strokeWidth: s.dashed ? 2.4 : 3.2,
+									strokeDasharray: s.dashed ? "7 5" : void 0,
+									strokeLinecap: "round",
+									strokeLinejoin: "round",
+									filter: `url(#nglow_${gradPrefix})`,
+									className: s.dashed ? void 0 : "wave-draw"
+								}),
+								coords.map((pt, idx) => {
+									if (!(hoverIdx === idx || points.length <= 10 || idx === coords.length - 1)) return null;
+									return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("circle", {
+										cx: pt.x,
+										cy: pt.y,
+										r: hoverIdx === idx ? 5.8 : 3.6,
+										fill: isDark ? "#071A3E" : "#FFFFFF",
+										stroke: s.displayColor,
+										strokeWidth: 2.4,
+										filter: `url(#nglow_${gradPrefix})`,
+										className: idx === coords.length - 1 ? "wave-node-pulse" : "transition-all duration-150"
+									}, `${s.key}-${idx}`);
+								})
+							]
+						}, s.key);
+					}),
+					hoveredPoint && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
+						x1: hoverX,
+						x2: hoverX,
+						y1: padT,
+						y2: baselineY,
+						stroke: isDark ? "#00E5FF" : "#0099EE",
+						strokeOpacity: .55,
+						strokeDasharray: "3 3",
+						strokeWidth: 1.3
+					}),
+					points.map((pt, idx) => {
+						if (idx % labelStride !== 0 && idx !== points.length - 1) return null;
+						return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("text", {
+							x: xAt(idx),
+							y: viewH - 7,
+							textAnchor: "middle",
+							className: `text-[11px] font-medium ${hoverIdx === idx ? isDark ? "fill-[#00E5FF] font-bold" : "fill-[#0A2E6E] font-bold" : isDark ? "fill-blue-100/80" : "fill-slate-600"}`,
+							children: pt.label
+						}, pt.periodKey);
+					}),
+					points.map((pt, idx) => {
+						const x = xAt(idx);
+						const colW = points.length > 1 ? innerW / (points.length - 1) : innerW;
+						return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("rect", {
+							x: Math.max(padL, x - colW / 2),
+							y: padT,
+							width: colW,
+							height: innerH,
+							fill: "transparent",
+							className: "cursor-crosshair",
+							onMouseEnter: () => setHoverIdx(idx),
+							onClick: () => setHoverIdx(idx === hoverIdx ? null : idx)
+						}, `hit-${pt.periodKey}`);
+					})
+				]
+			}), hoveredPoint && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "mt-1.5 px-3 py-2 rounded-lg bg-[#0A2E6E]/92 backdrop-blur-xs border border-cyan-400/35 text-white text-[11px] flex flex-wrap items-center justify-between gap-2 shadow-sm",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+					className: "font-bold text-[#FFD000]",
+					children: hoveredPoint.label
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "flex flex-wrap items-center gap-x-4 gap-y-1",
+					children: activeSeries.map((s) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+						className: "inline-flex items-center gap-1.5 tabular-nums",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "w-2 h-2 rounded-full",
+								style: {
+									backgroundColor: s.displayColor,
+									boxShadow: `0 0 6px ${s.displayColor}`
+								}
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "text-blue-200",
+								children: [s.label, ":"]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+								className: "font-mono text-white",
+								children: formatAOA(Number(hoveredPoint.values[s.key] || 0))
+							})
+						]
+					}, s.key))
+				})]
+			})]
+		})]
+	});
+};
+var TreasuryComparisonWaveCard = ({ contributions, expenses, loans, enterprises, title = "Comparação Ondulada da Caixa", subtitle = "Evolução mensal de receitas (contribuições), despesas, empréstimos concedidos e dívidas/empresas.", height = 290 }) => {
+	const points = (0, import_react.useMemo)(() => buildMonthlyComparisonWaveSeries(contributions, expenses, loans, enterprises), [
+		contributions,
+		expenses,
+		loans,
+		enterprises
+	]);
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+		className: "w-full bg-transparent border border-[#DCE6F5] rounded-2xl p-3 sm:p-4 space-y-2.5",
+		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "flex flex-wrap items-start justify-between gap-2 px-0.5",
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "space-y-0.5",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "inline-flex items-center gap-1.5 text-xs sm:text-sm font-bold text-[#0A2E6E]",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Activity, { className: "w-4 h-4 text-[#0099EE]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: title })]
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "text-[11px] text-slate-500",
+					children: subtitle
+				})]
+			}), points.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+				className: "text-[11px] font-semibold text-[#0A2E6E] border border-[#DCE6F5] bg-transparent px-2.5 py-0.5 rounded-md",
+				children: [points.length, " mês(es)"]
+			})]
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TreasuryWaveChart, {
+			points,
+			series: COMPARISON_WAVE_SERIES,
+			height,
+			tone: "light",
+			emptyMessage: "Registe contribuições, gastos ou empréstimos datados para visualizar as ondas comparativas."
+		})]
+	});
+};
+var MemberTreasuryWaveCard = ({ target, contributions, loans, events = [], attendancesByEvent = {}, allMembers = [], compact = false, onClearSelection }) => {
+	const timeline = (0, import_react.useMemo)(() => buildMemberTreasuryWaveTimeline(target, contributions, loans, events, attendancesByEvent, allMembers), [
+		target,
+		contributions,
+		loans,
+		events,
+		attendancesByEvent,
+		allMembers
+	]);
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+		className: "w-full bg-transparent border border-[#BFD3F5] rounded-2xl p-3 sm:p-4 space-y-2.5",
+		children: [
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "flex flex-wrap items-start justify-between gap-2 px-0.5",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "space-y-0.5",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "inline-flex items-center gap-1.5 text-xs sm:text-sm font-bold text-[#0A2E6E]",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TrendingUp, { className: "w-4 h-4 text-[#00B871]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: ["Evolução Individual na Caixa — ", timeline.displayName] })]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "text-[11px] text-slate-500",
+						children: "Comparação mensal das contribuições individuais face à média dos contribuintes e empréstimos/dívidas."
+					})]
+				}), onClearSelection && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+					type: "button",
+					onClick: onClearSelection,
+					className: "text-xs font-semibold text-[#0099EE] hover:underline",
+					children: "Limpar seleção"
+				})]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: `grid grid-cols-2 ${compact ? "sm:grid-cols-4" : "lg:grid-cols-4"} gap-2`,
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "bg-transparent border border-[#DCE6F5] rounded-lg px-3 py-1.5",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-[10px] font-semibold text-slate-500",
+								children: "Total Contribuído"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-xs sm:text-sm font-extrabold text-[#0099EE] tabular-nums",
+								children: formatAOA(timeline.totalContributedAOA)
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "text-[10px] text-[#00B871] tabular-nums",
+								children: ["Confirmado: ", formatAOA(timeline.confirmedAOA)]
+							})
+						]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "bg-transparent border border-[#DCE6F5] rounded-lg px-3 py-1.5",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-[10px] font-semibold text-slate-500",
+								children: "Nº Contribuições"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-xs sm:text-sm font-extrabold text-[#00B871] tabular-nums",
+								children: timeline.contributionCount
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-[10px] text-slate-500",
+								children: timeline.pendingAOA > 0 ? `Pendente: ${formatAOA(timeline.pendingAOA)}` : "Sem pendências"
+							})
+						]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "bg-transparent border border-[#DCE6F5] rounded-lg px-3 py-1.5",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-[10px] font-semibold text-slate-500",
+								children: "Empréstimos / Dívidas"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-xs sm:text-sm font-extrabold text-[#E59A00] tabular-nums",
+								children: formatAOA(timeline.openLoansAOA)
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "text-[10px] text-slate-500",
+								children: [timeline.loansCount, " registo(s)"]
+							})
+						]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "bg-transparent border border-[#DCE6F5] rounded-lg px-3 py-1.5",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "inline-flex items-center gap-1 text-[10px] font-semibold text-slate-500",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Users, { className: "w-3 h-3 text-[#8B3DFF]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Assiduidade" })]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-xs sm:text-sm font-extrabold text-[#0A2E6E] tabular-nums",
+								children: timeline.totalMeetings > 0 ? `${timeline.attendancePct}%` : "—"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-[10px] text-slate-500",
+								children: timeline.totalMeetings > 0 ? `${timeline.meetingsAttended}/${timeline.totalMeetings} reuniões` : "Sem reuniões"
+							})
+						]
+					})
+				]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TreasuryWaveChart, {
+				points: timeline.points,
+				series: MEMBER_WAVE_SERIES,
+				height: compact ? 235 : 275,
+				tone: "light",
+				emptyMessage: "Ainda não existem movimentos financeiros datados para este membro."
+			})
+		]
+	});
+};
 // src/components/DashboardHome.tsx
 var ROLE_DISPLAY$2 = {
 	super_admin: "Administrador Geral",
@@ -92520,12 +93498,21 @@ function formatPostDate(ts) {
 		return "Recente";
 	}
 }
-var DashboardHome = ({ settings, members, contributions, expenses, enterprises, events, posts = [], directory = [], currentUser, canEditSettings, isCoreFamilyMember = true, pendingApprovalsCount = 0, pendingFileRequestsCount = 0, onNavigate, onOpenPost, onPlanFutureEvent }) => {
+var DashboardHome = ({ settings, members, contributions, expenses, loans = [], enterprises, events, posts = [], directory = [], currentUser, canEditSettings, isCoreFamilyMember = true, pendingApprovalsCount = 0, pendingFileRequestsCount = 0, onNavigate, onOpenPost, onPlanFutureEvent }) => {
 	const angolaCount = members.filter((m) => m.residesInAngola).length;
 	const diasporaCount = members.length - angolaCount;
 	const confirmedIn = contributions.filter((c) => c.status === "confirmed").reduce((sum, c) => sum + c.amountAOA, 0);
-	const treasuryBalance = confirmedIn - expenses.filter((e) => e.status === "paid" || e.status === "approved").reduce((sum, e) => sum + e.amountAOA, 0);
+	const totalOut = expenses.filter((e) => e.status === "paid" || e.status === "approved").reduce((sum, e) => sum + e.amountAOA, 0);
+	const treasuryBalance = confirmedIn - totalOut;
 	const activeEnterprises = enterprises.filter((e) => e.status === "active").length;
+	const memberWaveSeries = (0, import_react.useMemo)(() => buildMemberGrowthWaveSeries(members), [members]);
+	const treasuryWaveSeries = (0, import_react.useMemo)(() => buildTreasuryKpiSparklines(contributions, expenses, loans, enterprises), [
+		contributions,
+		expenses,
+		loans,
+		enterprises
+	]);
+	const activityWaveSeries = (0, import_react.useMemo)(() => buildActivityGrowthWaveSeries(enterprises, events), [enterprises, events]);
 	const [userReactions, setUserReactions] = (0, import_react.useState)({});
 	const [togglingReactionId, setTogglingReactionId] = (0, import_react.useState)(null);
 	const [expandedPostId, setExpandedPostId] = (0, import_react.useState)(null);
@@ -92926,82 +93913,182 @@ var DashboardHome = ({ settings, members, contributions, expenses, enterprises, 
 				})]
 			}),
 			isCoreFamilyMember && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "grid grid-cols-2 lg:grid-cols-4 gap-4",
+				className: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5",
 				children: [
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-[#DCE6F5] rounded-xl p-4",
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex items-center justify-between text-xs font-medium text-slate-500",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Membros Registados" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Users, { className: "w-4 h-4 text-[#155EEF]" })]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-								className: "mt-2 text-2xl font-bold text-[#0A2E6E] tabular-nums",
-								children: members.length
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-								className: "mt-1 text-xs text-slate-500 tabular-nums",
-								children: [
-									angolaCount,
-									" em Angola · ",
-									diasporaCount,
-									" na Diáspora"
-								]
-							})
-						]
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-[#DCE6F5] rounded-xl p-4",
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex items-center justify-between text-xs font-medium text-slate-500",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Presença Global" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Globe, { className: "w-4 h-4 text-emerald-600" })]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-								className: "mt-2 text-2xl font-bold text-[#0A2E6E] tabular-nums",
-								children: [new Set(members.map((m) => m.country)).size, " Países"]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-								className: "mt-1 text-xs text-slate-500",
-								children: "Angola & Comunidade Exterior"
-							})
-						]
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-[#DCE6F5] rounded-xl p-4",
+						className: "bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "flex items-center justify-between text-xs font-medium text-slate-500",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Saldo Caixa Familiar" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Landmark, { className: "w-4 h-4 text-[#F4B400]" })]
-						}), currentUser?.treasuryAccessRevoked && currentUser.role !== "super_admin" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-							className: "mt-2 text-sm font-bold text-amber-800",
-							children: "Visualização Revogada"
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-							className: "mt-1 text-xs text-slate-500",
-							children: "Restaurada ao retomar contribuições na Caixa."
-						})] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-							className: "mt-2 text-xl sm:text-2xl font-bold text-[#0A2E6E] tabular-nums break-words",
-							children: formatAOA(treasuryBalance)
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-							className: "mt-1 text-xs text-slate-500 tabular-nums",
-							children: ["Entradas: ", formatAOA(confirmedIn)]
-						})] })]
+							className: "p-3.5 pb-2",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center justify-between text-xs font-medium text-slate-500",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Membros Registados" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Users, { className: "w-4 h-4 text-[#155EEF]" })]
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+									className: "mt-1.5 text-2xl font-bold text-[#0A2E6E] tabular-nums",
+									children: members.length
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+									className: "mt-0.5 text-[11px] text-slate-500 tabular-nums",
+									children: [
+										angolaCount,
+										" em Angola · ",
+										diasporaCount,
+										" na Diáspora"
+									]
+								})
+							]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
+							series: [
+								{
+									label: "Total",
+									values: memberWaveSeries.total,
+									color: "#00E5FF"
+								},
+								{
+									label: "Angola",
+									values: memberWaveSeries.angola,
+									color: "#00F5A0"
+								},
+								{
+									label: "Diáspora",
+									values: memberWaveSeries.diaspora,
+									color: "#FFD000",
+									dashed: true
+								}
+							],
+							height: 74,
+							ariaLabel: "Comparação de membros: Total, Angola e Diáspora"
+						})]
 					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-[#DCE6F5] rounded-xl p-4",
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "p-3.5 pb-2",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center justify-between text-xs font-medium text-slate-500",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Presença Global" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Globe, { className: "w-4 h-4 text-emerald-600" })]
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+									className: "mt-1.5 text-2xl font-bold text-[#0A2E6E] tabular-nums",
+									children: [new Set(members.map((m) => m.country)).size, " Países"]
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+									className: "mt-0.5 text-[11px] text-slate-500",
+									children: "Angola & Comunidade Exterior"
+								})
+							]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
+							series: [
+								{
+									label: "Países",
+									values: memberWaveSeries.countries,
+									color: "#00F5A0"
+								},
+								{
+									label: "Diáspora",
+									values: memberWaveSeries.diaspora,
+									color: "#FFD000"
+								},
+								{
+									label: "Angola",
+									values: memberWaveSeries.angola,
+									color: "#00E5FF",
+									dashed: true
+								}
+							],
+							height: 74,
+							ariaLabel: "Comparação de presença global: Países, Diáspora e Angola"
+						})]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "p-3.5 pb-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								className: "flex items-center justify-between text-xs font-medium text-slate-500",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Empresas & Eventos" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Building2, { className: "w-4 h-4 text-[#155EEF]" })]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-								className: "mt-2 text-2xl font-bold text-[#0A2E6E] tabular-nums",
-								children: [activeEnterprises, " Empresas"]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-								className: "mt-1 text-xs text-slate-500 tabular-nums",
-								children: [events.length, " registos históricos e eventos"]
-							})
-						]
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Saldo Caixa Familiar" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Landmark, { className: "w-4 h-4 text-[#F4B400]" })]
+							}), currentUser?.treasuryAccessRevoked && currentUser.role !== "super_admin" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "mt-1.5 text-sm font-bold text-amber-800",
+								children: "Visualização Revogada"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "mt-0.5 text-[11px] text-slate-500",
+								children: "Restaurada ao retomar contribuições na Caixa."
+							})] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "mt-1.5 text-xl sm:text-2xl font-bold text-[#0A2E6E] tabular-nums break-words",
+								children: formatAOA(treasuryBalance)
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+								className: "mt-0.5 text-[11px] text-slate-500 tabular-nums",
+								children: [
+									"Entradas: ",
+									formatAOA(confirmedIn),
+									" · Gastos: ",
+									formatAOA(totalOut)
+								]
+							})] })]
+						}), !(currentUser?.treasuryAccessRevoked && currentUser.role !== "super_admin") && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
+							series: [
+								{
+									label: "Saldo",
+									values: treasuryWaveSeries.balance,
+									color: "#00E5FF"
+								},
+								{
+									label: "Entradas",
+									values: treasuryWaveSeries.totalIn,
+									color: "#00F5A0"
+								},
+								{
+									label: "Despesas",
+									values: treasuryWaveSeries.totalOut,
+									color: "#FF3D71"
+								}
+							],
+							height: 74,
+							ariaLabel: "Comparação financeira: Saldo, Entradas e Despesas"
+						})]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "p-3.5 pb-2",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center justify-between text-xs font-medium text-slate-500",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Empresas & Eventos" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Building2, { className: "w-4 h-4 text-[#155EEF]" })]
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+									className: "mt-1.5 text-2xl font-bold text-[#0A2E6E] tabular-nums",
+									children: [activeEnterprises, " Empresas"]
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+									className: "mt-0.5 text-[11px] text-slate-500 tabular-nums",
+									children: [events.length, " registos históricos e eventos"]
+								})
+							]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
+							series: [
+								{
+									label: "Total",
+									values: activityWaveSeries.combined,
+									color: "#00E5FF"
+								},
+								{
+									label: "Eventos",
+									values: activityWaveSeries.events,
+									color: "#C06CFF"
+								},
+								{
+									label: "Empresas",
+									values: activityWaveSeries.enterprises,
+									color: "#FFD000",
+									dashed: true
+								}
+							],
+							height: 74,
+							ariaLabel: "Comparação de empresas, eventos e total"
+						})]
 					})
 				]
 			}),
@@ -94418,6 +95505,15 @@ var DocumentPreviewModal = ({ payload, actor, onClose }) => {
 											}),
 											className: "w-full px-3 py-1.5 text-xs text-slate-700 bg-white border border-slate-300 rounded-lg"
 										})] })]
+									}),
+									(draft.kind === "treasury" || (draft.kind === "dossier" || draft.kind === "history") && ((payload.contributions?.length || 0) > 0 || (payload.expenses?.length || 0) > 0 || (payload.loans?.length || 0) > 0)) && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TreasuryComparisonWaveCard, {
+										contributions: payload.contributions || [],
+										expenses: payload.expenses || [],
+										loans: payload.loans || [],
+										enterprises: payload.enterprises || [],
+										title: draft.kind === "treasury" ? "Gráfico Ondulado do Relatório da Caixa" : "Panorama Ondulado da Caixa da Família",
+										subtitle: "Este gráfico é incluído automaticamente no topo do documento PDF gerado.",
+										height: 270
 									}),
 									draft.kind === "member" && payload.member && (() => {
 										const pool = deduplicateFamilyMembers(payload.allMembers?.length ? payload.allMembers : [payload.member]);
@@ -100380,365 +101476,6 @@ var FamilyNameAutocomplete = ({ value, onChange, suggestions, placeholder = "Ex:
 		})]
 	});
 };
-// src/components/TreasuryWaveCharts.tsx
-var TreasuryWaveChart = ({ points, series, height = 240, emptyMessage = "Sem dados financeiros suficientes para desenhar o gráfico ondulado." }) => {
-	const gradPrefix = (0, import_react.useId)().replace(/[^a-zA-Z0-9_-]/g, "");
-	const [hiddenKeys, setHiddenKeys] = (0, import_react.useState)({});
-	const [hoverIdx, setHoverIdx] = (0, import_react.useState)(null);
-	const activeSeries = (0, import_react.useMemo)(() => series.filter((s) => !hiddenKeys[s.key]), [series, hiddenKeys]);
-	const viewW = 720;
-	const viewH = Math.max(180, height);
-	const padL = 52;
-	const padT = 18;
-	const padB = 34;
-	const innerW = 648;
-	const innerH = viewH - padT - padB;
-	const baselineY = padT + innerH;
-	const maxValue = (0, import_react.useMemo)(() => {
-		let m = 0;
-		for (const pt of points) for (const s of activeSeries) {
-			const v = Number(pt.values[s.key] || 0);
-			if (v > m) m = v;
-		}
-		if (m <= 0) return 1e3;
-		const magnitude = Math.pow(10, Math.floor(Math.log10(m)));
-		const normalized = m / magnitude;
-		return Math.ceil((normalized <= 1.2 ? 1.2 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10) * magnitude);
-	}, [points, activeSeries]);
-	const xAt = (idx) => {
-		if (points.length <= 1) return 376;
-		return padL + idx / (points.length - 1) * innerW;
-	};
-	const yAt = (val) => {
-		return baselineY - Math.max(0, Math.min(maxValue, val)) / maxValue * innerH;
-	};
-	const toggleSeries = (key) => {
-		setHiddenKeys((prev) => {
-			const next = {
-				...prev,
-				[key]: !prev[key]
-			};
-			if (series.every((s) => next[s.key])) return prev;
-			return next;
-		});
-	};
-	if (points.length === 0) return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-		className: "h-36 flex items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 text-xs text-slate-500 px-4 text-center",
-		children: emptyMessage
-	});
-	const gridTicks = [
-		0,
-		.25,
-		.5,
-		.75,
-		1
-	];
-	const labelStride = Math.max(1, Math.ceil(points.length / 8));
-	const hoveredPoint = hoverIdx !== null && points[hoverIdx] ? points[hoverIdx] : null;
-	const hoverX = hoverIdx !== null ? xAt(hoverIdx) : 0;
-	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-		className: "space-y-3",
-		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-			className: "flex flex-wrap items-center gap-2",
-			children: series.map((s) => {
-				const isHidden = Boolean(hiddenKeys[s.key]);
-				return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-					type: "button",
-					onClick: () => toggleSeries(s.key),
-					className: `inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-all ${isHidden ? "border-slate-200 bg-slate-50 text-slate-400 line-through" : "border-[#DCE6F5] bg-white text-slate-700 hover:bg-slate-50 shadow-2xs"}`,
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-						className: "w-2.5 h-2.5 rounded-full shrink-0",
-						style: {
-							backgroundColor: isHidden ? "#CBD5E1" : s.color,
-							opacity: s.dashed ? .85 : 1
-						}
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: s.label })]
-				}, s.key);
-			})
-		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: "relative w-full overflow-x-auto",
-			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("svg", {
-				viewBox: `0 0 ${viewW} ${viewH}`,
-				className: "w-full h-auto min-w-[340px] select-none",
-				role: "img",
-				"aria-label": "Gráfico ondulado comparativo da Caixa da Família",
-				onMouseLeave: () => setHoverIdx(null),
-				children: [
-					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("defs", { children: series.map((s) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("linearGradient", {
-						id: `${gradPrefix}_${s.key}`,
-						x1: "0",
-						y1: "0",
-						x2: "0",
-						y2: "1",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
-							offset: "0%",
-							stopColor: s.color,
-							stopOpacity: s.dashed ? .14 : .28
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
-							offset: "100%",
-							stopColor: s.color,
-							stopOpacity: .01
-						})]
-					}, s.key)) }),
-					gridTicks.map((ratio) => {
-						const val = maxValue * ratio;
-						const y = yAt(val);
-						return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("g", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
-							x1: padL,
-							x2: 700,
-							y1: y,
-							y2: y,
-							stroke: ratio === 0 ? "#CBD5E1" : "#E2E8F0",
-							strokeDasharray: ratio === 0 ? void 0 : "4 4",
-							strokeWidth: 1
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("text", {
-							x: 44,
-							y: y + 3.5,
-							textAnchor: "end",
-							className: "fill-slate-400 text-[10px] font-mono",
-							children: formatCompactAOA(val)
-						})] }, ratio);
-					}),
-					activeSeries.map((s) => {
-						const coords = points.map((pt, idx) => ({
-							x: xAt(idx),
-							y: yAt(Number(pt.values[s.key] || 0))
-						}));
-						const linePath = buildSmoothWavePath(coords);
-						const first = coords[0];
-						const areaPath = `${linePath} L ${coords[coords.length - 1].x.toFixed(1)} ${baselineY.toFixed(1)} L ${first.x.toFixed(1)} ${baselineY.toFixed(1)} Z`;
-						return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("g", { children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", {
-								d: areaPath,
-								fill: `url(#${gradPrefix}_${s.key})`
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", {
-								d: linePath,
-								fill: "none",
-								stroke: s.color,
-								strokeWidth: s.dashed ? 2 : 2.6,
-								strokeDasharray: s.dashed ? "6 4" : void 0,
-								strokeLinecap: "round",
-								strokeLinejoin: "round"
-							}),
-							coords.map((pt, idx) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("circle", {
-								cx: pt.x,
-								cy: pt.y,
-								r: hoverIdx === idx ? 4.8 : points.length <= 8 ? 3 : 0,
-								fill: "#FFFFFF",
-								stroke: s.color,
-								strokeWidth: 2,
-								className: "transition-all duration-150"
-							}, `${s.key}-${idx}`))
-						] }, s.key);
-					}),
-					hoveredPoint && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
-						x1: hoverX,
-						x2: hoverX,
-						y1: padT,
-						y2: baselineY,
-						stroke: "#94A3B8",
-						strokeDasharray: "3 3",
-						strokeWidth: 1.2
-					}),
-					points.map((pt, idx) => {
-						if (idx % labelStride !== 0 && idx !== points.length - 1) return null;
-						return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("text", {
-							x: xAt(idx),
-							y: viewH - 10,
-							textAnchor: "middle",
-							className: `text-[10px] font-medium ${hoverIdx === idx ? "fill-[#0A2E6E] font-bold" : "fill-slate-500"}`,
-							children: pt.label
-						}, pt.periodKey);
-					}),
-					points.map((pt, idx) => {
-						const x = xAt(idx);
-						const colW = points.length > 1 ? innerW / (points.length - 1) : innerW;
-						return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("rect", {
-							x: Math.max(padL, x - colW / 2),
-							y: padT,
-							width: colW,
-							height: innerH,
-							fill: "transparent",
-							className: "cursor-crosshair",
-							onMouseEnter: () => setHoverIdx(idx),
-							onClick: () => setHoverIdx(idx === hoverIdx ? null : idx)
-						}, `hit-${pt.periodKey}`);
-					})
-				]
-			}), hoveredPoint && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "mt-1 px-3 py-2 rounded-lg bg-[#0A2E6E] text-white text-[11px] flex flex-wrap items-center justify-between gap-2 shadow-sm",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-					className: "font-bold text-[#F4B400]",
-					children: hoveredPoint.label
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-					className: "flex flex-wrap items-center gap-x-4 gap-y-1",
-					children: activeSeries.map((s) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-						className: "inline-flex items-center gap-1.5 tabular-nums",
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-								className: "w-2 h-2 rounded-full",
-								style: { backgroundColor: s.color }
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-								className: "text-blue-100",
-								children: [s.label, ":"]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
-								className: "font-mono",
-								children: formatAOA(Number(hoveredPoint.values[s.key] || 0))
-							})
-						]
-					}, s.key))
-				})]
-			})]
-		})]
-	});
-};
-var TreasuryComparisonWaveCard = ({ contributions, expenses, loans, enterprises, title = "Comparação Ondulada da Caixa", subtitle = "Evolução mensal de receitas (contribuições), despesas, empréstimos concedidos e dívidas/empresas.", height = 240 }) => {
-	const points = (0, import_react.useMemo)(() => buildMonthlyComparisonWaveSeries(contributions, expenses, loans, enterprises), [
-		contributions,
-		expenses,
-		loans,
-		enterprises
-	]);
-	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-		className: "bg-white border border-[#DCE6F5] rounded-xl p-4 sm:p-5 space-y-3",
-		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: "flex flex-wrap items-start justify-between gap-2",
-			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "space-y-0.5",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "inline-flex items-center gap-1.5 text-xs sm:text-sm font-bold text-[#0A2E6E]",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Activity, { className: "w-4 h-4 text-[#155EEF]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: title })]
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-					className: "text-[11px] text-slate-500",
-					children: subtitle
-				})]
-			}), points.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-				className: "text-[11px] font-semibold text-slate-500 bg-slate-100 px-2.5 py-1 rounded-md",
-				children: [points.length, " mês(es)"]
-			})]
-		}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TreasuryWaveChart, {
-			points,
-			series: COMPARISON_WAVE_SERIES,
-			height,
-			emptyMessage: "Registe contribuições, gastos ou empréstimos datados para visualizar as ondas comparativas."
-		})]
-	});
-};
-var MemberTreasuryWaveCard = ({ target, contributions, loans, events = [], attendancesByEvent = {}, allMembers = [], compact = false, onClearSelection }) => {
-	const timeline = (0, import_react.useMemo)(() => buildMemberTreasuryWaveTimeline(target, contributions, loans, events, attendancesByEvent, allMembers), [
-		target,
-		contributions,
-		loans,
-		events,
-		attendancesByEvent,
-		allMembers
-	]);
-	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-		className: "bg-gradient-to-br from-[#F8FAFF] to-white border border-[#BFD3F5] rounded-xl p-4 sm:p-5 space-y-3",
-		children: [
-			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "flex flex-wrap items-start justify-between gap-2",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "space-y-0.5",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "inline-flex items-center gap-1.5 text-xs sm:text-sm font-bold text-[#0A2E6E]",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TrendingUp, { className: "w-4 h-4 text-[#155EEF]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: ["Evolução Individual na Caixa — ", timeline.displayName] })]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-						className: "text-[11px] text-slate-500",
-						children: "Comparação mensal das contribuições individuais face à média dos contribuintes e empréstimos/dívidas."
-					})]
-				}), onClearSelection && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-					type: "button",
-					onClick: onClearSelection,
-					className: "text-xs font-semibold text-[#155EEF] hover:underline",
-					children: "Limpar seleção"
-				})]
-			}),
-			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: `grid grid-cols-2 ${compact ? "sm:grid-cols-4" : "lg:grid-cols-4"} gap-2`,
-				children: [
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-blue-100 rounded-lg px-3 py-2",
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-								className: "text-[10px] font-semibold text-slate-500",
-								children: "Total Contribuído"
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-								className: "text-xs sm:text-sm font-extrabold text-[#0A2E6E] tabular-nums",
-								children: formatAOA(timeline.totalContributedAOA)
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "text-[10px] text-emerald-700 tabular-nums",
-								children: ["Confirmado: ", formatAOA(timeline.confirmedAOA)]
-							})
-						]
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-emerald-100 rounded-lg px-3 py-2",
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-								className: "text-[10px] font-semibold text-slate-500",
-								children: "Nº Contribuições"
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-								className: "text-xs sm:text-sm font-extrabold text-emerald-700 tabular-nums",
-								children: timeline.contributionCount
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-								className: "text-[10px] text-slate-500",
-								children: timeline.pendingAOA > 0 ? `Pendente: ${formatAOA(timeline.pendingAOA)}` : "Sem pendências"
-							})
-						]
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-amber-100 rounded-lg px-3 py-2",
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-								className: "text-[10px] font-semibold text-slate-500",
-								children: "Empréstimos / Dívidas"
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-								className: "text-xs sm:text-sm font-extrabold text-amber-700 tabular-nums",
-								children: formatAOA(timeline.openLoansAOA)
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "text-[10px] text-slate-500",
-								children: [timeline.loansCount, " registo(s)"]
-							})
-						]
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-indigo-100 rounded-lg px-3 py-2",
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "inline-flex items-center gap-1 text-[10px] font-semibold text-slate-500",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Users, { className: "w-3 h-3 text-[#155EEF]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Assiduidade" })]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-								className: "text-xs sm:text-sm font-extrabold text-[#0A2E6E] tabular-nums",
-								children: timeline.totalMeetings > 0 ? `${timeline.attendancePct}%` : "—"
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-								className: "text-[10px] text-slate-500",
-								children: timeline.totalMeetings > 0 ? `${timeline.meetingsAttended}/${timeline.totalMeetings} reuniões` : "Sem reuniões"
-							})
-						]
-					})
-				]
-			}),
-			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TreasuryWaveChart, {
-				points: timeline.points,
-				series: MEMBER_WAVE_SERIES,
-				height: compact ? 195 : 225,
-				emptyMessage: "Ainda não existem movimentos financeiros datados para este membro."
-			})
-		]
-	});
-};
 // src/components/MembersModule.tsx
 function isSafeHttpUrl(url) {
 	try {
@@ -106689,7 +107426,7 @@ function registerSW(options = {}) {
 	return updateServiceWorker;
 }
 // src/hooks/usePWAUpdate.ts
-var LOCAL_VERSION = "1.6.0-2026-12-23T16-18-22-813Z";
+var LOCAL_VERSION = "1.9.0-2026-12-23T17-33-37-234Z";
 var initialized = false;
 var currentState = {
 	needRefresh: false,
@@ -145841,6 +146578,12 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 		loanMetricsById,
 		events
 	]);
+	const kpiSparklines = (0, import_react.useMemo)(() => buildTreasuryKpiSparklines(contributions, expenses, loans, enterprises), [
+		contributions,
+		expenses,
+		loans,
+		enterprises
+	]);
 	const personalSummary = (0, import_react.useMemo)(() => computePersonalTreasurySummary(currentUser || {
 		uid: currentUid,
 		displayName: currentUserName
@@ -145851,6 +146594,19 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 		members,
 		contributions,
 		loans
+	]);
+	const personalWaveTimeline = (0, import_react.useMemo)(() => buildMemberTreasuryWaveTimeline({
+		memberId: currentUser?.linkedMemberId,
+		linkedUid: currentUser?.uid || currentUid,
+		displayName: currentUser?.displayName || currentUserName
+	}, contributions, loans, events, {}, members), [
+		currentUser,
+		currentUid,
+		currentUserName,
+		contributions,
+		loans,
+		events,
+		members
 	]);
 	const memberSummaries = (0, import_react.useMemo)(() => buildMemberContributionSummaries(contributions, members, directory), [
 		contributions,
@@ -147678,219 +148434,245 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				})]
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4",
+				className: "relative overflow-hidden bg-gradient-to-br from-[#061530] via-[#0A2558] to-[#071A3E] border border-[#1E4A8F] rounded-2xl p-3.5 sm:p-4 space-y-3 shadow-md",
 				children: [
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-[#0A2E6E] text-white rounded-xl p-5",
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex items-center justify-between text-xs text-blue-200",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Saldo Atual da Caixa" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Landmark, { className: "w-4 h-4 text-amber-300" })]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-								className: "mt-2 text-2xl font-bold tabular-nums",
-								children: formatAOA(stats.balance)
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-								className: "mt-1 text-xs text-blue-200 tabular-nums",
-								children: ["Pendente confirmação: ", formatAOA(stats.pendingIn)]
-							})
-						]
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						"aria-hidden": "true",
+						className: "pointer-events-none absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-[#00E5FF] via-[#00F5A0] via-60% to-[#FFD000]"
 					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-slate-200 rounded-xl p-5",
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex items-center justify-between text-xs text-slate-500",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Contribuições & Receitas" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TrendingUp, { className: "w-4 h-4 text-emerald-600" })]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-								className: "mt-2 text-2xl font-bold text-slate-900 tabular-nums",
-								children: formatAOA(stats.totalIn)
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-								className: "mt-1 text-xs text-slate-500 tabular-nums",
+						className: "flex flex-wrap items-center justify-between gap-2 px-0.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-2 min-w-0",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(UserCheck, { className: "w-4 h-4 text-[#00F5A0] shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h2", {
+								className: "text-xs sm:text-sm font-bold text-white truncate",
+								children: ["Resumo Consolidado da Caixa — ", currentUser?.displayName || currentUserName]
+							})]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex flex-wrap items-center gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "text-[11px] font-semibold text-blue-200/90 tabular-nums",
 								children: [
-									contributions.length,
-									" lançamentos (",
-									formatAOA(stats.eventInTotal),
-									" de eventos)"
+									"Empresas: ",
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+										className: "text-[#FFD000]",
+										children: formatAOA(stats.enterpriseAnnual)
+									}),
+									" (",
+									enterprises.length,
+									")"
 								]
-							})
-						]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: `px-2 py-0.5 rounded-md text-[10.5px] font-bold border ${personalSummary.isContributor ? "bg-emerald-500/15 text-[#00F5A0] border-emerald-400/35" : "bg-white/10 text-blue-100 border-white/15"}`,
+								children: personalSummary.isContributor ? "Contribuinte Ativo" : "Sem contrib. confirmadas"
+							})]
+						})]
 					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-slate-200 rounded-xl p-5",
+						className: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3",
 						children: [
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex items-center justify-between text-xs text-slate-500",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Gastos Aprovados & Pagos" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TrendingDown, { className: "w-4 h-4 text-red-600" })]
+								className: "bg-white/8 backdrop-blur-xs border border-cyan-400/25 rounded-xl overflow-hidden flex flex-col justify-between hover:border-cyan-300/55 transition-colors",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "p-3.5 pb-2 space-y-1",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center justify-between text-[11px] font-semibold text-blue-200",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Saldo Geral da Caixa" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Landmark, { className: "w-4 h-4 text-[#00E5FF]" })]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+											className: "text-xl font-extrabold text-white tabular-nums tracking-tight",
+											children: formatAOA(stats.balance)
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex flex-wrap items-center justify-between gap-x-2 text-[10.5px] text-blue-200/85 tabular-nums",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: ["Pend.: ", /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+												className: "text-[#FFD000]",
+												children: formatAOA(stats.pendingIn)
+											})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: ["Entr.: ", /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+												className: "text-[#00F5A0]",
+												children: formatAOA(stats.totalIn)
+											})] })]
+										})
+									]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
+									series: [
+										{
+											label: "Saldo",
+											values: kpiSparklines.balance,
+											color: "#00E5FF"
+										},
+										{
+											label: "Receitas",
+											values: kpiSparklines.totalIn,
+											color: "#00F5A0"
+										},
+										{
+											label: "Despesas",
+											values: kpiSparklines.totalOut,
+											color: "#FF3D71"
+										}
+									],
+									tone: "dark",
+									height: 72,
+									ariaLabel: "Comparação do saldo geral: Saldo, Receitas e Despesas"
+								})]
 							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-								className: "mt-2 text-2xl font-bold text-slate-900 tabular-nums",
-								children: formatAOA(stats.totalOut)
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-								className: "mt-1 text-xs text-slate-500 tabular-nums",
-								children: [
-									expenses.length,
-									" despesas (",
-									formatAOA(stats.eventOutTotal),
-									" de eventos)"
-								]
-							})
-						]
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-slate-200 rounded-xl p-5",
-						children: [
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex items-center justify-between text-xs text-slate-500",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Previsão Empresas Ativas" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Building2, { className: "w-4 h-4 text-[#F4B400]" })]
+								className: "bg-white/8 backdrop-blur-xs border border-emerald-400/25 rounded-xl overflow-hidden flex flex-col justify-between hover:border-emerald-300/55 transition-colors",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "p-3.5 pb-2 space-y-1",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center justify-between text-[11px] font-semibold text-blue-200",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Receitas & Despesas" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TrendingUp, { className: "w-4 h-4 text-[#00F5A0]" })]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-baseline justify-between gap-2",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+												className: "text-xl font-extrabold text-[#00F5A0] tabular-nums tracking-tight",
+												children: formatAOA(stats.totalIn)
+											}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+												className: "text-[10.5px] font-bold text-[#FF3D71] tabular-nums whitespace-nowrap",
+												children: ["−", formatAOA(stats.totalOut)]
+											})]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex flex-wrap items-center justify-between gap-x-2 text-[10.5px] text-blue-200/85 tabular-nums",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+												contributions.length,
+												" entradas (",
+												formatAOA(stats.eventInTotal),
+												" ev.)"
+											] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [expenses.length, " gastos"] })]
+										})
+									]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
+									series: [
+										{
+											label: "Receitas",
+											values: kpiSparklines.totalIn,
+											color: "#00F5A0"
+										},
+										{
+											label: "Despesas",
+											values: kpiSparklines.totalOut,
+											color: "#FF3D71"
+										},
+										{
+											label: "Pendentes",
+											values: kpiSparklines.pendingIn,
+											color: "#FFD000",
+											dashed: true
+										}
+									],
+									tone: "dark",
+									height: 72,
+									ariaLabel: "Comparação de receitas, despesas e pendentes"
+								})]
 							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-								className: "mt-2 text-2xl font-bold text-slate-900 tabular-nums",
-								children: formatAOA(stats.enterpriseAnnual)
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "bg-white/8 backdrop-blur-xs border border-amber-400/25 rounded-xl overflow-hidden flex flex-col justify-between hover:border-amber-300/55 transition-colors",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "p-3.5 pb-2 space-y-1",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center justify-between text-[11px] font-semibold text-blue-200",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Empréstimos & Dívidas" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(HandCoins, { className: "w-4 h-4 text-[#FFD000]" })]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-baseline justify-between gap-2",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+												className: "text-xl font-extrabold text-[#00E5FF] tabular-nums tracking-tight",
+												children: formatAOA(stats.openLoansReceivable)
+											}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+												className: "text-[10.5px] font-bold text-[#FFD000] tabular-nums whitespace-nowrap",
+												children: [stats.openLoansCount, " emp."]
+											})]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex flex-wrap items-center justify-between gap-x-2 text-[10.5px] text-blue-200/85 tabular-nums",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: ["Dívidas: ", /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+												className: "text-[#FF3D71]",
+												children: formatAOA(stats.openDebtsPayableWithInterest)
+											})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [stats.openDebtsCount, " em aberto"] })]
+										})
+									]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
+									series: [
+										{
+											label: "A Receber",
+											values: kpiSparklines.openLoans,
+											color: "#00E5FF"
+										},
+										{
+											label: "Dívidas",
+											values: kpiSparklines.openDebts,
+											color: "#FFD000"
+										},
+										{
+											label: "Outros",
+											values: kpiSparklines.interestAndOthers,
+											color: "#C06CFF",
+											dashed: true
+										}
+									],
+									tone: "dark",
+									height: 72,
+									ariaLabel: "Comparação de empréstimos a receber, dívidas e outros"
+								})]
 							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-								className: "mt-1 text-xs text-slate-500 tabular-nums",
-								children: [enterprises.length, " iniciativas familiares"]
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "bg-white/8 backdrop-blur-xs border border-purple-400/25 rounded-xl overflow-hidden flex flex-col justify-between hover:border-purple-300/55 transition-colors",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "p-3.5 pb-2 space-y-1",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center justify-between text-[11px] font-semibold text-blue-200",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Você & Empresas Ativas" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Building2, { className: "w-4 h-4 text-[#C06CFF]" })]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+											className: "text-xl font-extrabold text-[#FFD000] tabular-nums tracking-tight",
+											children: formatAOA(personalSummary.myConfirmedAOA)
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex flex-wrap items-center justify-between gap-x-2 text-[10.5px] text-blue-200/85 tabular-nums",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [personalSummary.myCount, " contrib. pessoal(ais)"] }), personalSummary.myOpenDebtAOA + personalSummary.myOpenLoanAOA > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+												className: "text-[#FF3D71]",
+												children: ["Conta: ", formatAOA(personalSummary.myOpenDebtAOA + personalSummary.myOpenLoanAOA)]
+											}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: ["Emp.: ", /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+												className: "text-[#C06CFF]",
+												children: formatAOA(stats.enterpriseAnnual)
+											})] })]
+										})
+									]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
+									series: [
+										{
+											label: "Você",
+											values: personalWaveTimeline.points.map((p) => p.values.membro || 0),
+											color: "#00F5A0"
+										},
+										{
+											label: "Média Fam.",
+											values: personalWaveTimeline.points.map((p) => p.values.mediaFamilia || 0),
+											color: "#00E5FF",
+											dashed: true
+										},
+										{
+											label: "Empresas",
+											values: kpiSparklines.enterprises,
+											color: "#C06CFF"
+										}
+									],
+									tone: "dark",
+									height: 72,
+									ariaLabel: "Comparação da sua contribuição face à média da família e empresas"
+								})]
 							})
 						]
 					})
 				]
-			}),
-			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "grid grid-cols-1 sm:grid-cols-2 gap-4",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "bg-[#F8FAFF] border border-[#DCE6F5] rounded-xl p-4 flex items-center justify-between gap-4",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center gap-3",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: "w-10 h-10 rounded-lg bg-[#DCEEFF] text-[#0A2E6E] flex items-center justify-center shrink-0",
-							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(HandCoins, { className: "w-5 h-5" })
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: "text-xs font-semibold text-slate-500",
-							children: "A Receber (Empréstimos Concedidos)"
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: "text-lg font-bold text-[#0A2E6E] tabular-nums",
-							children: formatAOA(stats.openLoansReceivable)
-						})] })]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-						className: "text-xs font-semibold text-[#155EEF] whitespace-nowrap",
-						children: [stats.openLoansCount, " em aberto"]
-					})]
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "bg-[#FFFDF5] border border-[#F4D88A] rounded-xl p-4 flex items-center justify-between gap-4",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center gap-3",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: "w-10 h-10 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center shrink-0",
-							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Wallet, { className: "w-5 h-5" })
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: "text-xs font-semibold text-slate-500",
-							children: "Dívidas em Aberto (A Pagar)"
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: "text-lg font-bold text-slate-900 tabular-nums",
-							children: formatAOA(stats.openDebtsPayable)
-						})] })]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-						className: "text-xs font-semibold text-amber-800 whitespace-nowrap",
-						children: [stats.openDebtsCount, " em aberto"]
-					})]
-				})]
-			}),
-			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "bg-[#F8FAFF] border border-[#DCE6F5] rounded-2xl p-4 sm:p-5 space-y-3",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "flex flex-wrap items-center justify-between gap-2",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center gap-2",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(UserCheck, { className: "w-4 h-4 text-[#155EEF]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h2", {
-							className: "text-xs sm:text-sm font-bold text-[#0A2E6E]",
-							children: ["Resumo do Membro Contribuinte — ", currentUser?.displayName || currentUserName]
-						})]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-						className: `px-2.5 py-0.5 rounded text-[11px] font-bold border ${personalSummary.isContributor ? "bg-emerald-50 text-emerald-700 border-emerald-200" : "bg-slate-100 text-slate-600 border-slate-200"}`,
-						children: personalSummary.isContributor ? "Membro Contribuinte Ativo" : "Sem contribuições confirmadas"
-					})]
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3",
-					children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "bg-white border border-[#DCE6F5] rounded-xl p-3.5",
-							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-									className: "text-[11px] font-semibold text-slate-500",
-									children: "Valor Geral na Caixa"
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-									className: "mt-1 text-lg font-extrabold text-[#0A2E6E] tabular-nums",
-									children: formatAOA(stats.balance)
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-									className: "text-[11px] text-slate-500 tabular-nums",
-									children: ["Entradas: ", formatAOA(stats.totalIn)]
-								})
-							]
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "bg-white border border-[#DCE6F5] rounded-xl p-3.5",
-							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-									className: "text-[11px] font-semibold text-slate-500",
-									children: "Dívidas em Aberto"
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-									className: "mt-1 text-lg font-extrabold text-amber-800 tabular-nums",
-									children: formatAOA(stats.openDebtsPayableWithInterest)
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-									className: "text-[11px] text-slate-500 tabular-nums",
-									children: personalSummary.myOpenDebtAOA + personalSummary.myOpenLoanAOA > 0 ? `Sua conta: ${formatAOA(personalSummary.myOpenDebtAOA + personalSummary.myOpenLoanAOA)}` : `A receber: ${formatAOA(stats.openLoansReceivableWithInterest)}`
-								})
-							]
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "bg-white border border-emerald-200 rounded-xl p-3.5",
-							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-									className: "text-[11px] font-semibold text-emerald-700",
-									children: "O Valor que Já Contribuiu"
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-									className: "mt-1 text-lg font-extrabold text-emerald-800 tabular-nums",
-									children: formatAOA(personalSummary.myConfirmedAOA)
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-									className: "text-[11px] text-slate-500 tabular-nums",
-									children: [
-										personalSummary.myCount,
-										" lançamento(s)",
-										personalSummary.myPendingAOA > 0 ? ` · Pend.: ${formatAOA(personalSummary.myPendingAOA)}` : ""
-									]
-								})
-							]
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "bg-white border border-[#DCE6F5] rounded-xl p-3.5",
-							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-									className: "text-[11px] font-semibold text-slate-500",
-									children: "Despesas Totais da Caixa"
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-									className: "mt-1 text-lg font-extrabold text-red-700 tabular-nums",
-									children: formatAOA(stats.totalOut)
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-									className: "text-[11px] text-slate-500 tabular-nums",
-									children: [expenses.length, " gasto(s) registado(s)"]
-								})
-							]
-						})
-					]
-				})]
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				className: "flex flex-wrap items-center justify-between gap-3",
@@ -148551,7 +149333,7 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 							expenses,
 							loans,
 							enterprises,
-							height: 215
+							height: 295
 						})] });
 					})(),
 					(showMemberSummaryPanel || reportMode === "summary") && memberReportRows.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -150381,7 +151163,7 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 						enterprises,
 						title: "Gráficos Ondulados de Comparação da Caixa",
 						subtitle: "Receitas (contribuições), despesas, empréstimos concedidos e dívidas/empresas ao longo dos meses.",
-						height: 270
+						height: 340
 					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						className: "grid grid-cols-1 lg:grid-cols-2 gap-6",
@@ -153529,6 +154311,7 @@ function FamilyPlatformApp() {
 							members,
 							contributions,
 							expenses,
+							loans,
 							enterprises,
 							events,
 							posts,

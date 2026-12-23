@@ -2398,6 +2398,7 @@ function FamilyPlatformApp() {
               members={members}
               contributions={contributions}
               expenses={expenses}
+              loans={loans}
               enterprises={enterprises}
               events={events}
               posts={posts}

@@ -58,6 +58,7 @@ import {
   PdfPreviewSourcePayload,
 } from '../lib/pdfPreviewTypes';
 import { FamilyImage } from './FamilyImage';
+import { TreasuryComparisonWaveCard } from './TreasuryWaveCharts';
 
 interface DocumentPreviewModalProps {
   payload: PdfPreviewSourcePayload | null;
@@ -1236,6 +1237,27 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
                         />
                       </div>
                     </div>
+
+                    {/* Wave comparison chart right at the top of Treasury Reports & Official/Historical Documents */}
+                    {(draft.kind === 'treasury' ||
+                      ((draft.kind === 'dossier' || draft.kind === 'history') &&
+                        ((payload.contributions?.length || 0) > 0 ||
+                          (payload.expenses?.length || 0) > 0 ||
+                          (payload.loans?.length || 0) > 0))) && (
+                      <TreasuryComparisonWaveCard
+                        contributions={payload.contributions || []}
+                        expenses={payload.expenses || []}
+                        loans={payload.loans || []}
+                        enterprises={payload.enterprises || []}
+                        title={
+                          draft.kind === 'treasury'
+                            ? 'Gráfico Ondulado do Relatório da Caixa'
+                            : 'Panorama Ondulado da Caixa da Família'
+                        }
+                        subtitle="Este gráfico é incluído automaticamente no topo do documento PDF gerado."
+                        height={270}
+                      />
+                    )}
 
                     {/* Member Bio & Autobiography Quick Preview */}
                     {draft.kind === 'member' && payload.member && (() => {

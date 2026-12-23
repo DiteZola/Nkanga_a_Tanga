@@ -92,10 +92,10 @@ function expandContinuousMonths(keys: string[], maxMonths = 18): string[] {
 }
 
 export const COMPARISON_WAVE_SERIES: WaveSeriesConfig[] = [
-  { key: 'receitas', label: 'Receitas (Contribuições)', color: '#059669' },
-  { key: 'despesas', label: 'Despesas', color: '#DC2626' },
-  { key: 'emprestimos', label: 'Empréstimos Concedidos', color: '#D97706' },
-  { key: 'outros', label: 'Dívidas & Empresas', color: '#7C3AED' },
+  { key: 'receitas', label: 'Receitas (Contribuições)', color: '#00F5A0' },
+  { key: 'despesas', label: 'Despesas', color: '#FF3D71' },
+  { key: 'emprestimos', label: 'Empréstimos Concedidos', color: '#00E5FF' },
+  { key: 'outros', label: 'Dívidas & Empresas', color: '#C06CFF' },
 ];
 
 export function buildMonthlyComparisonWaveSeries(
@@ -166,9 +166,9 @@ export function buildMonthlyComparisonWaveSeries(
 }
 
 export const MEMBER_WAVE_SERIES: WaveSeriesConfig[] = [
-  { key: 'membro', label: 'Contribuições do Membro', color: '#155EEF' },
-  { key: 'mediaFamilia', label: 'Média por Contribuinte', color: '#059669', dashed: true },
-  { key: 'emprestimos', label: 'Empréstimos / Dívidas', color: '#D97706' },
+  { key: 'membro', label: 'Contribuições do Membro', color: '#00E5FF' },
+  { key: 'mediaFamilia', label: 'Média por Contribuinte', color: '#00F5A0', dashed: true },
+  { key: 'emprestimos', label: 'Empréstimos / Dívidas', color: '#FFD000' },
 ];
 
 export interface MemberTreasuryTimelineStats {
@@ -354,3 +354,517 @@ export function formatCompactAOA(value: number): string {
   if (abs >= 1_000) return `${Math.round(value / 1_000)}k`;
   return String(Math.round(value));
 }
+
+function extractIsoMonthFromUnknown(raw: unknown): string | null {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    const m = /^(\d{4})-(\d{2})/.exec(raw.trim());
+    return m ? `${m[1]}-${m[2]}` : null;
+  }
+  if (typeof raw === 'object') {
+    const obj = raw as { seconds?: number; toDate?: () => Date };
+    let d: Date | null = null;
+    if (typeof obj.toDate === 'function') {
+      try {
+        d = obj.toDate();
+      } catch {
+        d = null;
+      }
+    } else if (typeof obj.seconds === 'number') {
+      d = new Date(obj.seconds * 1000);
+    }
+    if (d && !Number.isNaN(d.getTime())) {
+      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    }
+  }
+  return null;
+}
+
+export interface TreasuryKpiSparklines {
+  labels: string[];
+  balance: number[];
+  totalIn: number[];
+  pendingIn: number[];
+  totalOut: number[];
+  enterprises: number[];
+  openLoans: number[];
+  openDebts: number[];
+  interestAndOthers: number[];
+}
+
+export function buildTreasuryKpiSparklines(
+  contributions: readonly Contribution[],
+  expenses: readonly Expense[],
+  loans: readonly FamilyLoan[],
+  enterprises: readonly FamilyEnterprise[] = []
+): TreasuryKpiSparklines {
+  const comparison = buildMonthlyComparisonWaveSeries(contributions, expenses, loans, enterprises);
+  if (comparison.length === 0) {
+    return {
+      labels: [],
+      balance: [],
+      totalIn: [],
+      pendingIn: [],
+      totalOut: [],
+      enterprises: [],
+      openLoans: [],
+      openDebts: [],
+      interestAndOthers: [],
+    };
+  }
+
+  const activeEntAnnual = enterprises
+    .filter((ent) => ent.status === 'active' && (ent.annualContributionAOA || 0) > 0)
+    .reduce((acc, ent) => acc + (ent.annualContributionAOA || 0), 0);
+  const monthlyEntAvg = activeEntAnnual / 12;
+
+  const labels: string[] = [];
+  const balance: number[] = [];
+  const totalIn: number[] = [];
+  const pendingIn: number[] = [];
+  const totalOut: number[] = [];
+  const entSeries: number[] = [];
+  const openLoans: number[] = [];
+  const openDebts: number[] = [];
+  const interestAndOthers: number[] = [];
+
+  // Pre-group monthly confirmed/pending inflows & effective outflows for accurate comparative waves
+  const confInMap = new Map<string, number>();
+  const pendInMap = new Map<string, number>();
+  const effOutMap = new Map<string, number>();
+  const loanMap = new Map<string, number>();
+  const debtMap = new Map<string, number>();
+
+  for (const c of contributions) {
+    const ym = toMonthKey(c.date);
+    if (!ym) continue;
+    if (c.status === 'confirmed') {
+      confInMap.set(ym, (confInMap.get(ym) || 0) + (Number(c.amountAOA) || 0));
+    } else if (c.status === 'pending') {
+      pendInMap.set(ym, (pendInMap.get(ym) || 0) + (Number(c.amountAOA) || 0));
+    }
+  }
+  for (const e of expenses) {
+    if (e.status !== 'paid' && e.status !== 'approved') continue;
+    const ym = toMonthKey(e.date);
+    if (!ym) continue;
+    effOutMap.set(ym, (effOutMap.get(ym) || 0) + (Number(e.amountAOA) || 0));
+  }
+  for (const l of loans) {
+    const ym = toMonthKey(l.date);
+    if (!ym) continue;
+    if (l.loanType === 'emprestimo_concedido') {
+      loanMap.set(ym, (loanMap.get(ym) || 0) + (Number(l.remainingAmountAOA ?? l.principalAOA) || 0));
+    } else {
+      debtMap.set(ym, (debtMap.get(ym) || 0) + (Number(l.remainingAmountAOA ?? l.principalAOA) || 0));
+    }
+  }
+
+  let runningBalance = 0;
+  let runningLoans = 0;
+  let runningDebts = 0;
+  let runningEnt = 0;
+
+  for (const pt of comparison) {
+    labels.push(pt.label);
+    const mIn = confInMap.get(pt.periodKey) || 0;
+    const mPend = pendInMap.get(pt.periodKey) || 0;
+    const mOut = effOutMap.get(pt.periodKey) || 0;
+    runningBalance += mIn - mOut;
+    runningLoans += loanMap.get(pt.periodKey) || 0;
+    runningDebts += debtMap.get(pt.periodKey) || 0;
+    runningEnt += monthlyEntAvg;
+
+    balance.push(Math.round(runningBalance));
+    totalIn.push(Math.round(pt.values.receitas || 0));
+    pendingIn.push(Math.round(mPend));
+    totalOut.push(Math.round(pt.values.despesas || 0));
+    entSeries.push(Math.round(runningEnt > 0 ? runningEnt : pt.values.outros || 0));
+    openLoans.push(Math.round(runningLoans));
+    openDebts.push(Math.round(runningDebts));
+    interestAndOthers.push(Math.round(pt.values.outros || 0));
+  }
+
+  return {
+    labels,
+    balance,
+    totalIn,
+    pendingIn,
+    totalOut,
+    enterprises: entSeries,
+    openLoans,
+    openDebts,
+    interestAndOthers,
+  };
+}
+
+export interface MemberGrowthWaveSeries {
+  labels: string[];
+  total: number[];
+  angola: number[];
+  diaspora: number[];
+  countries: number[];
+}
+
+export function buildMemberGrowthWaveSeries(
+  members: readonly Pick<FamilyMember, 'createdAt' | 'country' | 'birthDate' | 'residesInAngola'>[]
+): MemberGrowthWaveSeries {
+  if (members.length === 0) {
+    return { labels: [], total: [], angola: [], diaspora: [], countries: [] };
+  }
+
+  const byMonth = new Map<string, Array<{ country: string; inAngola: boolean }>>();
+  for (const m of members) {
+    const ym =
+      extractIsoMonthFromUnknown(m.createdAt) ||
+      toMonthKey(m.birthDate) ||
+      null;
+    if (!ym) continue;
+    const country = (m.country || 'Angola').trim().toLowerCase();
+    const inAngola =
+      typeof m.residesInAngola === 'boolean'
+        ? m.residesInAngola
+        : country === 'angola';
+    const bucket = byMonth.get(ym) || [];
+    bucket.push({ country, inAngola });
+    byMonth.set(ym, bucket);
+  }
+
+  const keys = expandContinuousMonths(Array.from(byMonth.keys()), 12);
+  if (keys.length === 0) {
+    const angCount = members.filter((m) =>
+      typeof m.residesInAngola === 'boolean'
+        ? m.residesInAngola
+        : (m.country || 'Angola').trim().toLowerCase() === 'angola'
+    ).length;
+    const diaCount = Math.max(0, members.length - angCount);
+    const uniqueCountries = new Set(
+      members.map((m) => (m.country || 'Angola').trim().toLowerCase())
+    ).size;
+    return {
+      labels: ['Início', 'Atual'],
+      total: [Math.max(1, Math.round(members.length * 0.7)), members.length],
+      angola: [Math.max(0, Math.round(angCount * 0.7)), angCount],
+      diaspora: [Math.max(0, Math.round(diaCount * 0.7)), diaCount],
+      countries: [Math.max(1, uniqueCountries - 1), uniqueCountries],
+    };
+  }
+
+  let runningTotal = 0;
+  let runningAngola = 0;
+  let runningDiaspora = 0;
+  const seenCountries = new Set<string>();
+  const labels: string[] = [];
+  const total: number[] = [];
+  const angola: number[] = [];
+  const diaspora: number[] = [];
+  const countries: number[] = [];
+
+  for (const ym of keys) {
+    const added = byMonth.get(ym) || [];
+    runningTotal += added.length;
+    for (const item of added) {
+      if (item.inAngola) runningAngola += 1;
+      else runningDiaspora += 1;
+      if (item.country) seenCountries.add(item.country);
+    }
+    labels.push(formatPeriodMonthLabel(ym));
+    total.push(runningTotal);
+    angola.push(runningAngola);
+    diaspora.push(runningDiaspora);
+    countries.push(seenCountries.size);
+  }
+
+  return { labels, total, angola, diaspora, countries };
+}
+
+export interface ActivityGrowthWaveSeries {
+  labels: string[];
+  enterprises: number[];
+  events: number[];
+  combined: number[];
+}
+
+export function buildActivityGrowthWaveSeries(
+  enterprises: readonly Pick<FamilyEnterprise, 'createdAt' | 'status'>[],
+  events: readonly Pick<FamilyEvent, 'date' | 'createdAt'>[]
+): ActivityGrowthWaveSeries {
+  if (enterprises.length === 0 && events.length === 0) {
+    return { labels: [], enterprises: [], events: [], combined: [] };
+  }
+
+  const entCounts = new Map<string, number>();
+  const evCounts = new Map<string, number>();
+  const allKeys = new Set<string>();
+
+  for (const ent of enterprises) {
+    const ym = extractIsoMonthFromUnknown(ent.createdAt);
+    if (!ym) continue;
+    allKeys.add(ym);
+    entCounts.set(ym, (entCounts.get(ym) || 0) + 1);
+  }
+  for (const ev of events) {
+    const ym = toMonthKey(ev.date) || extractIsoMonthFromUnknown(ev.createdAt);
+    if (!ym) continue;
+    allKeys.add(ym);
+    evCounts.set(ym, (evCounts.get(ym) || 0) + 1);
+  }
+
+  const keys = expandContinuousMonths(Array.from(allKeys), 12);
+  if (keys.length === 0) {
+    const sum = enterprises.length + events.length;
+    return {
+      labels: ['Início', 'Atual'],
+      enterprises: [Math.max(0, Math.round(enterprises.length * 0.6)), enterprises.length],
+      events: [Math.max(0, Math.round(events.length * 0.6)), events.length],
+      combined: [Math.max(0, Math.round(sum * 0.6)), sum],
+    };
+  }
+
+  let runEnt = 0;
+  let runEv = 0;
+  const labels: string[] = [];
+  const entSeries: number[] = [];
+  const evSeries: number[] = [];
+  const combined: number[] = [];
+  for (const ym of keys) {
+    runEnt += entCounts.get(ym) || 0;
+    runEv += evCounts.get(ym) || 0;
+    labels.push(formatPeriodMonthLabel(ym));
+    entSeries.push(runEnt);
+    evSeries.push(runEv);
+    combined.push(runEnt + runEv);
+  }
+  return { labels, enterprises: entSeries, events: evSeries, combined };
+}
+
+export interface PdfWaveChartOptions {
+  title?: string;
+  subtitle?: string;
+  widthPx?: number;
+  heightPx?: number;
+}
+
+/**
+ * Renders a smooth cubic-bezier wave comparison chart onto an offscreen high-DPI
+ * HTML5 Canvas and returns a PNG data URL suitable for embedding inside jsPDF reports.
+ */
+export function renderWaveChartToPngDataUrl(
+  points: readonly WaveDataPoint[],
+  series: readonly WaveSeriesConfig[],
+  options: PdfWaveChartOptions = {}
+): string | null {
+  if (
+    typeof document === 'undefined' ||
+    points.length === 0 ||
+    series.length === 0
+  ) {
+    return null;
+  }
+
+  const width = options.widthPx || 1100;
+  const height = options.heightPx || 390;
+  const dpr = 2;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width * dpr;
+  canvas.height = height * dpr;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.scale(dpr, dpr);
+
+  // Clear to fully transparent background so the chart blends seamlessly on white A4 PDF pages
+  ctx.clearRect(0, 0, width, height);
+
+  // Subtle top neon hairline accent only (no boxed background)
+  const barGrad = ctx.createLinearGradient(0, 0, width, 0);
+  barGrad.addColorStop(0, '#00B8FF');
+  barGrad.addColorStop(0.45, '#00C875');
+  barGrad.addColorStop(0.75, '#F5A600');
+  barGrad.addColorStop(1, '#FF2D6F');
+  ctx.fillStyle = barGrad;
+  ctx.fillRect(0, 0, width, 3);
+
+  // Top title & subtitle (compact to maximize wave plotting height)
+  let topOffset = 18;
+  if (options.title) {
+    ctx.fillStyle = '#0A2E6E';
+    ctx.font = 'bold 18px Helvetica, Arial, sans-serif';
+    ctx.fillText(options.title, 10, topOffset + 7);
+    topOffset += 20;
+  }
+  if (options.subtitle) {
+    ctx.fillStyle = '#475569';
+    ctx.font = '12px Helvetica, Arial, sans-serif';
+    ctx.fillText(options.subtitle, 10, topOffset + 5);
+    topOffset += 18;
+  }
+
+  // Remap ultra-bright neon hexes slightly deeper for sharp contrast on transparent/white PDF pages
+  const pdfColorFor = (hex: string): string => {
+    const map: Record<string, string> = {
+      '#00F5A0': '#00B871',
+      '#00E5FF': '#0099EE',
+      '#FF3D71': '#F0245E',
+      '#FFD000': '#E59A00',
+      '#C06CFF': '#8B3DFF',
+    };
+    return map[hex.toUpperCase()] || hex;
+  };
+
+  // Legend row
+  let legX = 10;
+  ctx.font = 'bold 12px Helvetica, Arial, sans-serif';
+  for (const s of series) {
+    const col = pdfColorFor(s.color);
+    ctx.save();
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.arc(legX + 5, topOffset + 7, 4.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    ctx.fillStyle = '#1E293B';
+    ctx.fillText(s.label, legX + 14, topOffset + 11);
+    legX += ctx.measureText(s.label).width + 32;
+  }
+  topOffset += 22;
+
+  const padL = 62;
+  const padR = 14;
+  const padB = 28;
+  const innerW = width - padL - padR;
+  const innerH = height - topOffset - padB;
+  const baselineY = topOffset + innerH;
+
+  let maxVal = 0;
+  for (const pt of points) {
+    for (const s of series) {
+      const v = Number(pt.values[s.key] || 0);
+      if (v > maxVal) maxVal = v;
+    }
+  }
+  if (maxVal <= 0) maxVal = 1000;
+  const mag = Math.pow(10, Math.floor(Math.log10(maxVal)));
+  const norm = maxVal / mag;
+  const nice = norm <= 1.2 ? 1.2 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10;
+  const maxAxis = Math.ceil(nice * mag);
+
+  const xAt = (idx: number) =>
+    points.length <= 1 ? padL + innerW / 2 : padL + (idx / (points.length - 1)) * innerW;
+  const yAt = (val: number) => {
+    const clamped = Math.max(0, Math.min(maxAxis, val));
+    return baselineY - (clamped / maxAxis) * innerH;
+  };
+
+  // Subtle horizontal gridlines + crisp Y-axis labels
+  const ticks = [0, 0.25, 0.5, 0.75, 1];
+  ctx.font = '11.5px Helvetica, Arial, sans-serif';
+  for (const ratio of ticks) {
+    const val = maxAxis * ratio;
+    const y = yAt(val);
+    ctx.save();
+    ctx.strokeStyle = ratio === 0 ? 'rgba(100,116,139,0.5)' : 'rgba(148,163,184,0.28)';
+    ctx.lineWidth = 1;
+    if (ratio !== 0) ctx.setLineDash([5, 5]);
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(width - padR, y);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = '#475569';
+    ctx.textAlign = 'right';
+    ctx.fillText(`${formatCompactAOA(val)} Kz`, padL - 8, y + 4);
+  }
+  ctx.textAlign = 'left';
+
+  const hexToRgba = (hex: string, alpha: number) => {
+    const clean = hex.replace('#', '');
+    if (clean.length !== 6) return `rgba(0,153,238,${alpha})`;
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    return `rgba(${r},${g},${b},${alpha})`;
+  };
+
+  const traceSmooth = (coords: ReadonlyArray<{ x: number; y: number }>) => {
+    ctx.moveTo(coords[0].x, coords[0].y);
+    if (coords.length === 2) {
+      const cx = (coords[0].x + coords[1].x) / 2;
+      ctx.bezierCurveTo(cx, coords[0].y, cx, coords[1].y, coords[1].x, coords[1].y);
+      return;
+    }
+    for (let i = 0; i < coords.length - 1; i++) {
+      const p0 = coords[i];
+      const p1 = coords[i + 1];
+      const dx = (p1.x - p0.x) * 0.45;
+      ctx.bezierCurveTo(p0.x + dx, p0.y, p1.x - dx, p1.y, p1.x, p1.y);
+    }
+  };
+
+  // Draw translucent gradient area fills + vivid smooth wave strokes
+  for (const s of series) {
+    const col = pdfColorFor(s.color);
+    const coords = points.map((pt, idx) => ({
+      x: xAt(idx),
+      y: yAt(Number(pt.values[s.key] || 0)),
+    }));
+    if (coords.length === 0) continue;
+
+    // Area fill
+    const grad = ctx.createLinearGradient(0, topOffset, 0, baselineY);
+    grad.addColorStop(0, hexToRgba(col, s.dashed ? 0.12 : 0.24));
+    grad.addColorStop(1, hexToRgba(col, 0.01));
+
+    ctx.save();
+    ctx.beginPath();
+    traceSmooth(coords);
+    ctx.lineTo(coords[coords.length - 1].x, baselineY);
+    ctx.lineTo(coords[0].x, baselineY);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+    ctx.restore();
+
+    // Vivid wave line stroke
+    ctx.save();
+    ctx.beginPath();
+    traceSmooth(coords);
+    ctx.strokeStyle = col;
+    ctx.lineWidth = s.dashed ? 2.6 : 3.6;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    if (s.dashed) ctx.setLineDash([7, 5]);
+    ctx.stroke();
+    ctx.restore();
+
+    // Crisp node markers when series is concise
+    if (coords.length <= 12) {
+      for (const c of coords) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(c.x, c.y, 4.4, 0, Math.PI * 2);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fill();
+        ctx.lineWidth = 2.6;
+        ctx.strokeStyle = col;
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }
+
+  // X-axis month labels
+  const stride = Math.max(1, Math.ceil(points.length / 10));
+  ctx.fillStyle = '#334155';
+  ctx.font = 'bold 11.5px Helvetica, Arial, sans-serif';
+  ctx.textAlign = 'center';
+  points.forEach((pt, idx) => {
+    if (idx % stride !== 0 && idx !== points.length - 1) return;
+    ctx.fillText(pt.label, xAt(idx), height - 9);
+  });
+
+  return canvas.toDataURL('image/png');
+}
+

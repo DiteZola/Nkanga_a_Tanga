@@ -39,6 +39,7 @@ import {
   FAMILY_ID,
   FamilyEnterprise,
   FamilyEvent,
+  FamilyLoan,
   FamilyMember,
   FamilySettings,
   MemberDirectoryEntry,
@@ -65,12 +66,19 @@ import {
 } from '../lib/privacyFilter';
 import { ChronologicalTextView } from './ChronologicalTextView';
 import { getLineageShortLabel } from '../lib/lineage';
+import {
+  buildActivityGrowthWaveSeries,
+  buildMemberGrowthWaveSeries,
+  buildTreasuryKpiSparklines,
+} from '../lib/treasuryChartUtils';
+import { ComparativeWaveSparkline } from './TreasuryWaveCharts';
 
 interface DashboardHomeProps {
   settings: FamilySettings;
   members: FamilyMember[];
   contributions: Contribution[];
   expenses: Expense[];
+  loans?: FamilyLoan[];
   enterprises: FamilyEnterprise[];
   events: FamilyEvent[];
   posts?: SocialPost[];
@@ -122,6 +130,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
   members,
   contributions,
   expenses,
+  loans = [],
   enterprises,
   events,
   posts = [],
@@ -145,6 +154,19 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
     .reduce((sum, e) => sum + e.amountAOA, 0);
   const treasuryBalance = confirmedIn - totalOut;
   const activeEnterprises = enterprises.filter((e) => e.status === 'active').length;
+
+  const memberWaveSeries = useMemo(
+    () => buildMemberGrowthWaveSeries(members),
+    [members]
+  );
+  const treasuryWaveSeries = useMemo(
+    () => buildTreasuryKpiSparklines(contributions, expenses, loans, enterprises),
+    [contributions, expenses, loans, enterprises]
+  );
+  const activityWaveSeries = useMemo(
+    () => buildActivityGrowthWaveSeries(enterprises, events),
+    [enterprises, events]
+  );
 
   // Feed interactive state
   const [userReactions, setUserReactions] = useState<Record<string, boolean>>({});
@@ -605,70 +627,116 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
 
       {/* Live Family KPI Summary Strip (Core Family Members Only) */}
       {isCoreFamilyMember && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="bg-white border border-[#DCE6F5] rounded-xl p-4">
-            <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-              <span>Membros Registados</span>
-              <Users className="w-4 h-4 text-[#155EEF]" />
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+          <div className="bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow">
+            <div className="p-3.5 pb-2">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+                <span>Membros Registados</span>
+                <Users className="w-4 h-4 text-[#155EEF]" />
+              </div>
+              <p className="mt-1.5 text-2xl font-bold text-[#0A2E6E] tabular-nums">
+                {members.length}
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                {angolaCount} em Angola · {diasporaCount} na Diáspora
+              </p>
             </div>
-            <p className="mt-2 text-2xl font-bold text-[#0A2E6E] tabular-nums">
-              {members.length}
-            </p>
-            <p className="mt-1 text-xs text-slate-500 tabular-nums">
-              {angolaCount} em Angola · {diasporaCount} na Diáspora
-            </p>
+            <ComparativeWaveSparkline
+              series={[
+                { label: 'Total', values: memberWaveSeries.total, color: '#00E5FF' },
+                { label: 'Angola', values: memberWaveSeries.angola, color: '#00F5A0' },
+                { label: 'Diáspora', values: memberWaveSeries.diaspora, color: '#FFD000', dashed: true },
+              ]}
+              height={74}
+              ariaLabel="Comparação de membros: Total, Angola e Diáspora"
+            />
           </div>
 
-          <div className="bg-white border border-[#DCE6F5] rounded-xl p-4">
-            <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-              <span>Presença Global</span>
-              <Globe className="w-4 h-4 text-emerald-600" />
+          <div className="bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow">
+            <div className="p-3.5 pb-2">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+                <span>Presença Global</span>
+                <Globe className="w-4 h-4 text-emerald-600" />
+              </div>
+              <p className="mt-1.5 text-2xl font-bold text-[#0A2E6E] tabular-nums">
+                {new Set(members.map((m) => m.country)).size} Países
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                Angola & Comunidade Exterior
+              </p>
             </div>
-            <p className="mt-2 text-2xl font-bold text-[#0A2E6E] tabular-nums">
-              {new Set(members.map((m) => m.country)).size} Países
-            </p>
-            <p className="mt-1 text-xs text-slate-500">
-              Angola & Comunidade Exterior
-            </p>
+            <ComparativeWaveSparkline
+              series={[
+                { label: 'Países', values: memberWaveSeries.countries, color: '#00F5A0' },
+                { label: 'Diáspora', values: memberWaveSeries.diaspora, color: '#FFD000' },
+                { label: 'Angola', values: memberWaveSeries.angola, color: '#00E5FF', dashed: true },
+              ]}
+              height={74}
+              ariaLabel="Comparação de presença global: Países, Diáspora e Angola"
+            />
           </div>
 
-          <div className="bg-white border border-[#DCE6F5] rounded-xl p-4">
-            <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-              <span>Saldo Caixa Familiar</span>
-              <Landmark className="w-4 h-4 text-[#F4B400]" />
+          <div className="bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow">
+            <div className="p-3.5 pb-2">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+                <span>Saldo Caixa Familiar</span>
+                <Landmark className="w-4 h-4 text-[#F4B400]" />
+              </div>
+              {currentUser?.treasuryAccessRevoked && currentUser.role !== 'super_admin' ? (
+                <>
+                  <p className="mt-1.5 text-sm font-bold text-amber-800">
+                    Visualização Revogada
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-500">
+                    Restaurada ao retomar contribuições na Caixa.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="mt-1.5 text-xl sm:text-2xl font-bold text-[#0A2E6E] tabular-nums break-words">
+                    {formatAOA(treasuryBalance)}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                    Entradas: {formatAOA(confirmedIn)} · Gastos: {formatAOA(totalOut)}
+                  </p>
+                </>
+              )}
             </div>
-            {currentUser?.treasuryAccessRevoked && currentUser.role !== 'super_admin' ? (
-              <>
-                <p className="mt-2 text-sm font-bold text-amber-800">
-                  Visualização Revogada
-                </p>
-                <p className="mt-1 text-xs text-slate-500">
-                  Restaurada ao retomar contribuições na Caixa.
-                </p>
-              </>
-            ) : (
-              <>
-                <p className="mt-2 text-xl sm:text-2xl font-bold text-[#0A2E6E] tabular-nums break-words">
-                  {formatAOA(treasuryBalance)}
-                </p>
-                <p className="mt-1 text-xs text-slate-500 tabular-nums">
-                  Entradas: {formatAOA(confirmedIn)}
-                </p>
-              </>
+            {!(currentUser?.treasuryAccessRevoked && currentUser.role !== 'super_admin') && (
+              <ComparativeWaveSparkline
+                series={[
+                  { label: 'Saldo', values: treasuryWaveSeries.balance, color: '#00E5FF' },
+                  { label: 'Entradas', values: treasuryWaveSeries.totalIn, color: '#00F5A0' },
+                  { label: 'Despesas', values: treasuryWaveSeries.totalOut, color: '#FF3D71' },
+                ]}
+                height={74}
+                ariaLabel="Comparação financeira: Saldo, Entradas e Despesas"
+              />
             )}
           </div>
 
-          <div className="bg-white border border-[#DCE6F5] rounded-xl p-4">
-            <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-              <span>Empresas & Eventos</span>
-              <Building2 className="w-4 h-4 text-[#155EEF]" />
+          <div className="bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow">
+            <div className="p-3.5 pb-2">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+                <span>Empresas & Eventos</span>
+                <Building2 className="w-4 h-4 text-[#155EEF]" />
+              </div>
+              <p className="mt-1.5 text-2xl font-bold text-[#0A2E6E] tabular-nums">
+                {activeEnterprises} Empresas
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                {events.length} registos históricos e eventos
+              </p>
             </div>
-            <p className="mt-2 text-2xl font-bold text-[#0A2E6E] tabular-nums">
-              {activeEnterprises} Empresas
-            </p>
-            <p className="mt-1 text-xs text-slate-500 tabular-nums">
-              {events.length} registos históricos e eventos
-            </p>
+            <ComparativeWaveSparkline
+              series={[
+                { label: 'Total', values: activityWaveSeries.combined, color: '#00E5FF' },
+                { label: 'Eventos', values: activityWaveSeries.events, color: '#C06CFF' },
+                { label: 'Empresas', values: activityWaveSeries.enterprises, color: '#FFD000', dashed: true },
+              ]}
+              height={74}
+              ariaLabel="Comparação de empresas, eventos e total"
+            />
           </div>
         </div>
       )}

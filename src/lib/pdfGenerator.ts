@@ -40,7 +40,14 @@ import { isFsMediaUrl, resolveFamilyMediaUrl } from './mediaResolver';
 import { readOfflineSnapshot, writeOfflineSnapshot } from './offlineCache';
 import { PdfCuratedDraft } from './pdfPreviewTypes';
 import { claimUniquePhotos, deduplicatePhotos } from './pdfPhotoUtils';
-import { matchesMemberTreasuryRecord } from './treasuryChartUtils';
+import {
+  buildMemberTreasuryWaveTimeline,
+  buildMonthlyComparisonWaveSeries,
+  COMPARISON_WAVE_SERIES,
+  matchesMemberTreasuryRecord,
+  MEMBER_WAVE_SERIES,
+  renderWaveChartToPngDataUrl,
+} from './treasuryChartUtils';
 import {
   buildExpenseSummaryBreakdown,
   compareTreasuryRecordsAscByEvent,
@@ -1999,6 +2006,36 @@ export async function generateMemberLineagePDF(
     });
     y += 20;
 
+    // Smooth wave chart for the individual member's treasury history
+    const memberTimeline = buildMemberTreasuryWaveTimeline(
+      {
+        memberId: member.id,
+        linkedUid: member.linkedUid,
+        displayName: member.fullName,
+      },
+      memberContribsInput,
+      memberLoansInput,
+      meetingEventsList,
+      cachedAttMap,
+      allMembers
+    );
+    const memberWavePng = renderWaveChartToPngDataUrl(
+      memberTimeline.points,
+      MEMBER_WAVE_SERIES,
+      {
+        title: `Evolução Financeira Individual — ${member.fullName}`,
+        subtitle:
+          'Contribuições mensais comparadas com a média por contribuinte da família e empréstimos/dívidas.',
+        widthPx: 1100,
+        heightPx: 410,
+      }
+    );
+    if (memberWavePng) {
+      y = ensurePageSpace(doc, y, 75);
+      doc.addImage(memberWavePng, 'PNG', 12, y, 186, 69.3);
+      y += 74;
+    }
+
     if (memberContribs.length > 0) {
       autoTable(doc, {
         startY: y,
@@ -2237,6 +2274,30 @@ export async function generateTreasuryPDF(
   });
 
   y += 24;
+
+  // Top wave comparison chart for Treasury Reports (Summary & Detailed)
+  const treasuryWavePoints = buildMonthlyComparisonWaveSeries(
+    contributions,
+    expenses,
+    loans,
+    enterprises
+  );
+  const treasuryWavePng = renderWaveChartToPngDataUrl(
+    treasuryWavePoints,
+    COMPARISON_WAVE_SERIES,
+    {
+      title: 'Comparação Ondulada da Caixa da Família',
+      subtitle:
+        'Evolução mensal de receitas (contribuições), despesas, empréstimos concedidos e dívidas/empresas.',
+      widthPx: 1100,
+      heightPx: 440,
+    }
+  );
+  if (treasuryWavePng) {
+    y = ensurePageSpace(doc, y, 80);
+    doc.addImage(treasuryWavePng, 'PNG', 12, y, 186, 74.4);
+    y += 79;
+  }
 
   if (sortedSummaryRows.length > 0) {
     y = ensurePageSpace(doc, y, 22);
@@ -2814,6 +2875,38 @@ async function buildUnifiedHistoricalOfficialPDF(
     settings,
     isOfficialDocument ? 'official' : 'dossier'
   );
+
+  // Include smooth wave comparison chart right at the top of Official Documents & Historical Dossiers
+  const topContribs = options.contributions || [];
+  const topExpenses = options.expenses || [];
+  const topLoans = options.loans || [];
+  const topEnterprises = options.enterprises || [];
+  if (topContribs.length > 0 || topExpenses.length > 0 || topLoans.length > 0) {
+    const topWavePoints = buildMonthlyComparisonWaveSeries(
+      topContribs,
+      topExpenses,
+      topLoans,
+      topEnterprises
+    );
+    const topWavePng = renderWaveChartToPngDataUrl(
+      topWavePoints,
+      COMPARISON_WAVE_SERIES,
+      {
+        title: isOfficialDocument
+          ? 'Panorama Financeiro Ondulado da Caixa da Família'
+          : 'Evolução Mensal da Caixa — Dossiê Histórico',
+        subtitle:
+          'Comparação de receitas (contribuições), despesas, empréstimos concedidos e dívidas/empresas.',
+        widthPx: 1100,
+        heightPx: 420,
+      }
+    );
+    if (topWavePng) {
+      y = ensurePageSpace(doc, y, 77);
+      doc.addImage(topWavePng, 'PNG', 12, y, 186, 71);
+      y += 76;
+    }
+  }
 
   const curatedEntriesMap = curatedDraft?.entries
     ? new Map(curatedDraft.entries.map((e) => [e.id, e]))
