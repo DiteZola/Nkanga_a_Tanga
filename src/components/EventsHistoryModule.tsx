@@ -1718,6 +1718,8 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
                     stories,
                     memberDocuments,
                     kinshipAssertions,
+                    contributions,
+                    expenses,
                     eventCommentsByEvent: previewCommentsByEvent,
                   });
                 } else {

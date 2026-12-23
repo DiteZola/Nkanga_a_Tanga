@@ -9,6 +9,7 @@ const snapshotMemoryMap = new Map<string, unknown>();
 let idbPromise: Promise<IDBDatabase | null> | null = null;
 let hydratedOnce = false;
 let hydrationPromise: Promise<void> | null = null;
+let snapshotWriteChain: Promise<void> = Promise.resolve();
 
 function isFirestoreTimestampLike(val: unknown): boolean {
   return Boolean(
@@ -50,6 +51,10 @@ export function serializeOfflineValue(val: unknown, depth = 0): unknown {
   return undefined;
 }
 
+export function resetOfflineIDBHandle(): void {
+  idbPromise = null;
+}
+
 export function openOfflineIDB(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   if (idbPromise) return idbPromise;
@@ -72,13 +77,20 @@ export function openOfflineIDB(): Promise<IDBDatabase | null> {
           idbPromise = null;
         };
         db.onversionchange = () => {
-          db.close();
+          try {
+            db.close();
+          } catch {
+            // Ignore
+          }
           idbPromise = null;
         };
         resolve(db);
       };
       req.onerror = () => {
         idbPromise = null;
+        resolve(null);
+      };
+      req.onblocked = () => {
         resolve(null);
       };
     } catch {
@@ -164,6 +176,7 @@ export async function hydrateOfflineCacheFromIDB(): Promise<void> {
         );
       }
     } catch {
+      resetOfflineIDBHandle();
       hydratedOnce = true;
     }
   })();
@@ -191,6 +204,29 @@ export function readOfflineSnapshot<T>(key: string): T | null {
   return null;
 }
 
+async function putSnapshotRecord(key: string, clean: unknown, retry = true): Promise<void> {
+  const db = await openOfflineIDB();
+  if (!db) return;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(SNAPSHOT_STORE, 'readwrite');
+      tx.objectStore(SNAPSHOT_STORE).put({
+        key,
+        value: clean,
+        updatedAt: Date.now(),
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('IDB snapshot write failed'));
+      tx.onabort = () => reject(tx.error || new Error('IDB snapshot write aborted'));
+    });
+  } catch {
+    resetOfflineIDBHandle();
+    if (retry) {
+      await putSnapshotRecord(key, clean, false);
+    }
+  }
+}
+
 export function writeOfflineSnapshot<T>(key: string, data: T): void {
   const clean = serializeOfflineValue(data);
   snapshotMemoryMap.set(key, clean);
@@ -204,19 +240,13 @@ export function writeOfflineSnapshot<T>(key: string, data: T): void {
     }
   }
 
-  void openOfflineIDB().then((db) => {
-    if (!db) return;
-    try {
-      const tx = db.transaction(SNAPSHOT_STORE, 'readwrite');
-      tx.objectStore(SNAPSHOT_STORE).put({
-        key,
-        value: clean,
-        updatedAt: Date.now(),
-      });
-    } catch {
-      // Ignore IDB transient errors cleanly
-    }
-  });
+  snapshotWriteChain = snapshotWriteChain
+    .catch(() => undefined)
+    .then(() => putSnapshotRecord(key, clean, true));
+}
+
+export function flushOfflineSnapshotWrites(): Promise<void> {
+  return snapshotWriteChain.catch(() => undefined);
 }
 
 export function clearInMemoryOfflineSnapshots(): void {

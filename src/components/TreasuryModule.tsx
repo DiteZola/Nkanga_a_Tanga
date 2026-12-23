@@ -78,6 +78,10 @@ import {
 import { DocumentPreviewModal } from './DocumentPreviewModal';
 import { SmartSuggestInput, SmartSuggestOption } from './SmartSuggestInput';
 import {
+  MemberTreasuryWaveCard,
+  TreasuryComparisonWaveCard,
+} from './TreasuryWaveCharts';
+import {
   Contribution,
   ContributionCategory,
   CurrencyCode,
@@ -3618,6 +3622,105 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             </div>
           </div>
 
+          {/* Individual Member Wave Chart (auto-shown when searching or selecting a member) */}
+          {(() => {
+            const selectedMemberRow =
+              cMemberFilterKey !== 'all'
+                ? memberReportRows.find((mr) => mr.memberKey === cMemberFilterKey)
+                : null;
+            const searchQuery = cSearch.trim();
+            let searchMatches: Array<{ memberId?: string; linkedUid?: string; displayName: string; key: string }> = [];
+
+            if (!selectedMemberRow && searchQuery.length >= 2) {
+              const normQ = normalizeText(searchQuery);
+              const seen = new Set<string>();
+              for (const mr of memberReportRows) {
+                if (normalizeText(mr.displayName).includes(normQ) && !seen.has(mr.memberKey)) {
+                  seen.add(mr.memberKey);
+                  searchMatches.push({
+                    key: mr.memberKey,
+                    memberId: mr.memberId,
+                    linkedUid: mr.linkedUid,
+                    displayName: mr.displayName,
+                  });
+                }
+              }
+              for (const m of members) {
+                const mk = normalizeText(m.fullName);
+                if (mk.includes(normQ) && !seen.has(mk) && !searchMatches.some((s) => normalizeText(s.displayName) === mk)) {
+                  seen.add(mk);
+                  searchMatches.push({
+                    key: mk,
+                    memberId: m.id,
+                    linkedUid: m.linkedUid,
+                    displayName: m.fullName,
+                  });
+                }
+              }
+              searchMatches = searchMatches
+                .sort((a, b) => a.displayName.localeCompare(b.displayName, 'pt', { sensitivity: 'base' }))
+                .slice(0, 6);
+            }
+
+            const activeTarget = selectedMemberRow
+              ? {
+                  memberId: selectedMemberRow.memberId,
+                  linkedUid: selectedMemberRow.linkedUid,
+                  displayName: selectedMemberRow.displayName,
+                }
+              : searchMatches.length > 0
+              ? searchMatches[0]
+              : null;
+
+            return (
+              <>
+                {activeTarget && (
+                  <div className="space-y-2">
+                    {!selectedMemberRow && searchMatches.length > 1 && (
+                      <div className="flex flex-wrap items-center gap-1.5 px-1">
+                        <span className="text-[11px] font-semibold text-slate-500">
+                          Gráfico individual — selecionar membro:
+                        </span>
+                        {searchMatches.map((match) => (
+                          <button
+                            key={match.key}
+                            type="button"
+                            onClick={() => setCMemberFilterKey(match.key)}
+                            className="px-2.5 py-1 rounded-full text-[11px] font-semibold border border-[#DCE6F5] bg-white text-[#0A2E6E] hover:bg-blue-50"
+                          >
+                            {match.displayName}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <MemberTreasuryWaveCard
+                      target={activeTarget}
+                      contributions={contributions}
+                      loans={loans}
+                      events={events}
+                      attendancesByEvent={meetingAttendancesByEvent}
+                      allMembers={members}
+                      onClearSelection={() => {
+                        setCMemberFilterKey('all');
+                        setCSearch('');
+                      }}
+                    />
+                  </div>
+                )}
+
+                {!activeTarget && (
+                  <TreasuryComparisonWaveCard
+                    contributions={contributions}
+                    expenses={expenses}
+                    loans={loans}
+                    enterprises={enterprises}
+                    height={215}
+                  />
+                )}
+              </>
+            );
+          })()}
+
           {/* Per-Member Contribution & Meeting Attendance Summary Table (Alphabetical) */}
           {(showMemberSummaryPanel || reportMode === 'summary') && memberReportRows.length > 0 && (
             <div className="bg-white border border-[#DCE6F5] rounded-xl overflow-hidden">
@@ -5240,6 +5343,15 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       {/* STATISTICS TAB */}
       {tab === 'stats' && (
         <div className="space-y-6">
+          <TreasuryComparisonWaveCard
+            contributions={contributions}
+            expenses={expenses}
+            loans={loans}
+            enterprises={enterprises}
+            title="Gráficos Ondulados de Comparação da Caixa"
+            subtitle="Receitas (contribuições), despesas, empréstimos concedidos e dívidas/empresas ao longo dos meses."
+            height={270}
+          />
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
               <h3 className="text-base font-bold text-[#0A2E6E]">

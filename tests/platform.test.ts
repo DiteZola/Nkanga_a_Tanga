@@ -28,8 +28,16 @@ import {
 } from '../src/lib/offlineCache';
 import {
   applyReplayOpsToList,
+  mergeReplayResultsWithConcurrentOps,
+  pruneReplayOpsSafe,
   type OfflineReplayOperation,
 } from '../src/lib/offlineSyncQueue';
+import {
+  buildMemberTreasuryWaveTimeline,
+  buildMonthlyComparisonWaveSeries,
+  buildSmoothWavePath,
+  matchesMemberTreasuryRecord,
+} from '../src/lib/treasuryChartUtils';
 import {
   claimUniquePhotos,
   deduplicatePhotos,
@@ -1119,6 +1127,191 @@ test('applyReplayOpsToList overlays offline set, update (with __deleteField__), 
   assert.equal(merged.find((x) => x.id === 'd3')?.name, 'Untouched');
   assert.equal(merged.find((x) => x.id === 'd4')?.name, 'Created Offline');
 });
+
+// ---------------------------------------------------------------------------
+// 9. Offline Sync Queue Safety (Pruning & Concurrent Replay Merge) Tests
+// ---------------------------------------------------------------------------
+test('pruneReplayOpsSafe keeps active unsynced ops ahead of permanently failed ones', () => {
+  const mkOp = (id: string, createdAt: number, failedPermanent = false): OfflineReplayOperation => ({
+    id,
+    label: `Op ${id}`,
+    collectionName: 'contributions',
+    docId: id,
+    opType: 'set',
+    payload: { amountAOA: 1000 },
+    createdAt,
+    failedPermanent,
+  });
+
+  const ops = [
+    mkOp('fail_old', 1, true),
+    mkOp('active_1', 2, false),
+    mkOp('fail_mid', 3, true),
+    mkOp('active_2', 4, false),
+    mkOp('fail_new', 5, true),
+    mkOp('active_3', 6, false),
+  ];
+
+  // Limit to 4 items: all 3 active ops MUST survive; only newest 1 failed op kept
+  const pruned = pruneReplayOpsSafe(ops, 4);
+  assert.equal(pruned.length, 4);
+  assert.deepEqual(
+    pruned.map((op) => op.id),
+    ['active_1', 'active_2', 'fail_new', 'active_3']
+  );
+
+  // Deduplication keeps latest entry for same ID
+  const deduped = pruneReplayOpsSafe([mkOp('dup', 10), { ...mkOp('dup', 10), label: 'Updated' }], 10);
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].label, 'Updated');
+});
+
+test('mergeReplayResultsWithConcurrentOps preserves new offline ops queued during replay', () => {
+  const op1: OfflineReplayOperation = {
+    id: 'op_batch_ok',
+    label: 'Synced ok',
+    collectionName: 'contributions',
+    docId: 'c1',
+    opType: 'set',
+    createdAt: 1,
+  };
+  const op2: OfflineReplayOperation = {
+    id: 'op_batch_retry',
+    label: 'Needs retry',
+    collectionName: 'contributions',
+    docId: 'c2',
+    opType: 'set',
+    createdAt: 2,
+    retryCount: 1,
+  };
+  const opConcurrent: OfflineReplayOperation = {
+    id: 'op_added_mid_replay',
+    label: 'Added offline mid-replay',
+    collectionName: 'expenses',
+    docId: 'e1',
+    opType: 'set',
+    createdAt: 3,
+  };
+
+  const processedIds = new Set([op1.id, op2.id]);
+  const remainingFromBatch = [op2];
+  const currentLiveOps = [op1, op2, opConcurrent];
+
+  const merged = mergeReplayResultsWithConcurrentOps(processedIds, remainingFromBatch, currentLiveOps);
+  assert.deepEqual(
+    merged.map((op) => op.id),
+    ['op_batch_retry', 'op_added_mid_replay']
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 10. Treasury Wave Charts & Member Matching Tests
+// ---------------------------------------------------------------------------
+test('treasuryChartUtils builds continuous monthly wave comparisons, member timelines, and smooth SVG paths', () => {
+  const comparison = buildMonthlyComparisonWaveSeries(
+    SAMPLE_CONTRIBUTIONS,
+    SAMPLE_EXPENSES,
+    SAMPLE_LOANS,
+    [
+      {
+        id: 'ent1',
+        familyId: 'ne-nkanga',
+        name: 'Comércio Tanga',
+        sector: 'Comércio',
+        location: 'Luanda',
+        inAngola: true,
+        managerName: 'Manuel Ngonga',
+        annualContributionAOA: 120000,
+        status: 'active',
+        createdBy: 'u1',
+      },
+    ]
+  );
+
+  // Continuous months covering 2026-03 and 2026-04
+  assert.deepEqual(
+    comparison.map((p) => p.periodKey),
+    ['2026-03', '2026-04']
+  );
+  assert.equal(comparison[0].label, 'Mar/26');
+  assert.equal(comparison[0].values.receitas, 50000);
+  assert.equal(comparison[0].values.despesas, 30000);
+  assert.equal(comparison[0].values.emprestimos, 40000);
+  // 20000 divida_contraida + 10000 monthly enterprise avg (120000 / 12)
+  assert.equal(comparison[0].values.outros, 30000);
+
+  assert.equal(comparison[1].values.receitas, 125000);
+  assert.equal(comparison[1].values.despesas, 35000);
+  assert.equal(comparison[1].values.emprestimos, 0);
+  assert.equal(comparison[1].values.outros, 10000);
+
+  // Member matching by memberId, debtorUid, and normalized name
+  assert.equal(
+    matchesMemberTreasuryRecord(SAMPLE_CONTRIBUTIONS[0], { memberId: 'm1', fullName: 'Outro Nome' }),
+    true
+  );
+  assert.equal(
+    matchesMemberTreasuryRecord(SAMPLE_LOANS[0], { linkedUid: 'u1', fullName: 'Outro Nome' }),
+    true
+  );
+  assert.equal(
+    matchesMemberTreasuryRecord(SAMPLE_CONTRIBUTIONS[1], { fullName: 'manuel ngonga' }),
+    true
+  );
+  assert.equal(
+    matchesMemberTreasuryRecord(SAMPLE_CONTRIBUTIONS[2], { memberId: 'm1', fullName: 'Manuel Ngonga' }),
+    false
+  );
+
+  const memberTimeline = buildMemberTreasuryWaveTimeline(
+    { memberId: 'm1', linkedUid: 'u1', displayName: 'Manuel Ngonga' },
+    SAMPLE_CONTRIBUTIONS,
+    SAMPLE_LOANS,
+    [
+      {
+        id: 'ev_m1',
+        eventType: 'Assembleia',
+        title: 'Assembleia 2026',
+        eventStatus: 'planned',
+      },
+    ],
+    {
+      ev_m1: [{ memberId: 'm1', fullName: 'Manuel Ngonga' }],
+    },
+    SAMPLE_MEMBERS
+  );
+  assert.equal(memberTimeline.totalContributedAOA, 75000);
+  assert.equal(memberTimeline.confirmedAOA, 50000);
+  assert.equal(memberTimeline.pendingAOA, 25000);
+  assert.equal(memberTimeline.contributionCount, 2);
+  assert.equal(memberTimeline.openLoansAOA, 15000);
+  assert.equal(memberTimeline.meetingsAttended, 1);
+  assert.equal(memberTimeline.totalMeetings, 1);
+  assert.equal(memberTimeline.attendancePct, 100);
+  // 2026-03 family avg = 50000 / 1 contributor = 50000
+  assert.equal(memberTimeline.points[0].values.membro, 50000);
+  assert.equal(memberTimeline.points[0].values.mediaFamilia, 50000);
+  assert.equal(memberTimeline.points[0].values.emprestimos, 20000);
+  // 2026-04 family avg = (25000 + 100000) / 2 contributors = 62500
+  assert.equal(memberTimeline.points[1].values.membro, 25000);
+  assert.equal(memberTimeline.points[1].values.mediaFamilia, 62500);
+
+  // Smooth SVG path generation
+  assert.equal(buildSmoothWavePath([]), '');
+  assert.equal(buildSmoothWavePath([{ x: 10, y: 20 }]), 'M 10.0 20.0');
+  const twoPt = buildSmoothWavePath([
+    { x: 0, y: 100 },
+    { x: 100, y: 20 },
+  ]);
+  assert.ok(twoPt.startsWith('M 0.0 100.0 C'));
+  const multiPt = buildSmoothWavePath([
+    { x: 0, y: 100 },
+    { x: 50, y: 20 },
+    { x: 100, y: 60 },
+  ]);
+  assert.equal((multiPt.match(/ C /g) || []).length, 2);
+});
+
 
 
 

@@ -100,16 +100,26 @@ import {
   UnlinkedParentMatch,
   UnlinkedSpouseMatch,
 } from '../lib/familyIntelligence';
+import { readOfflineSnapshot } from '../lib/offlineCache';
 import { PdfPreviewSourcePayload } from '../lib/pdfPreviewTypes';
-import { DocumentPreviewModal } from './DocumentPreviewModal';
 import {
+  canViewTreasuryOverview,
+  computePersonalTreasurySummary,
+} from '../lib/treasuryUtils';
+import { DocumentPreviewModal } from './DocumentPreviewModal';
+import { MemberTreasuryWaveCard } from './TreasuryWaveCharts';
+import {
+  Contribution,
   CustomFieldType,
   CustomMemberField,
   DeathReport,
   DocumentType,
   EventAttendance,
+  Expense,
   FAMILY_ID,
+  FamilyEnterprise,
   FamilyEvent,
+  FamilyLoan,
   FamilyMember,
   FamilySettings,
   FamilyStory,
@@ -138,6 +148,10 @@ interface MembersModuleProps {
   deathReports?: DeathReport[];
   memberDocuments?: MemberUploadedDocument[];
   kinshipAssertions?: KinshipAssertion[];
+  contributions?: Contribution[];
+  expenses?: Expense[];
+  loans?: FamilyLoan[];
+  enterprises?: FamilyEnterprise[];
   settings: FamilySettings;
   currentUid: string;
   currentUser?: UserAccount;
@@ -197,6 +211,10 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   deathReports = [],
   memberDocuments = [],
   kinshipAssertions = [],
+  contributions = [],
+  expenses = [],
+  loans = [],
+  enterprises = [],
   settings,
   currentUid,
   currentUser,
@@ -207,6 +225,32 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
   externalIdentifiedMemberId = null,
   onClearExternalMember,
 }) => {
+  const cachedAttendancesByEvent = useMemo(
+    () =>
+      readOfflineSnapshot<Record<string, EventAttendance[]>>('meetingAttendancesByEvent') || {},
+    [events.length]
+  );
+
+  const viewerTreasuryPersonal = useMemo(
+    () =>
+      computePersonalTreasurySummary(
+        currentUser || { uid: currentUid, displayName: '' },
+        members,
+        contributions,
+        loans
+      ),
+    [currentUser, currentUid, members, contributions, loans]
+  );
+
+  const viewerCanSeeFamilyTreasury = useMemo(
+    () =>
+      canViewTreasuryOverview(
+        currentUser || { role: userRole, status: 'active' as const },
+        { isContributor: viewerTreasuryPersonal.isContributor }
+      ),
+    [currentUser, userRole, viewerTreasuryPersonal.isContributor]
+  );
+
   const [subView, setSubView] = useState<'directory' | 'register' | 'tree' | 'identificacao'>(
     externalIdentifiedMemberId ? 'identificacao' : initialView
   );
@@ -3378,6 +3422,10 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                             stories,
                             memberDocuments: docsForIdentifiedMember,
                             kinshipAssertions: recordedKinshipsForIdentified,
+                            contributions: viewerCanSeeFamilyTreasury || isOwnMemberRecord(identifiedMember) ? contributions : [],
+                            expenses: viewerCanSeeFamilyTreasury ? expenses : [],
+                            loans: viewerCanSeeFamilyTreasury || isOwnMemberRecord(identifiedMember) ? loans : [],
+                            enterprises,
                           })
                         : onRequestFileAccess()
                     }
@@ -3416,6 +3464,23 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                   </button>
                 </div>
               </div>
+
+              {(viewerCanSeeFamilyTreasury || isOwnMemberRecord(identifiedMember)) &&
+                (contributions.length > 0 || loans.length > 0) && (
+                  <MemberTreasuryWaveCard
+                    target={{
+                      memberId: identifiedMember.id,
+                      linkedUid: identifiedMember.linkedUid,
+                      displayName: identifiedMember.fullName,
+                    }}
+                    contributions={contributions}
+                    loans={loans}
+                    events={events}
+                    attendancesByEvent={cachedAttendancesByEvent}
+                    allMembers={members}
+                    compact
+                  />
+                )}
 
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
                 {/* 1. Kinship Relations & Persisted Kinship Assertions */}
@@ -6432,6 +6497,25 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                       </p>
                     )}
                   </div>
+
+                  {(viewerCanSeeFamilyTreasury || isOwnMemberRecord(selectedMember)) &&
+                    (contributions.length > 0 || loans.length > 0) && (
+                      <div className="pt-2">
+                        <MemberTreasuryWaveCard
+                          target={{
+                            memberId: selectedMember.id,
+                            linkedUid: selectedMember.linkedUid,
+                            displayName: selectedMember.fullName,
+                          }}
+                          contributions={contributions}
+                          loans={loans}
+                          events={events}
+                          attendancesByEvent={cachedAttendancesByEvent}
+                          allMembers={members}
+                          compact
+                        />
+                      </div>
+                    )}
                 </>
               )}
             </div>
@@ -6461,6 +6545,10 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
                           stories,
                           memberDocuments,
                           kinshipAssertions,
+                          contributions: viewerCanSeeFamilyTreasury || isOwnMemberRecord(selectedMember) ? contributions : [],
+                          expenses: viewerCanSeeFamilyTreasury ? expenses : [],
+                          loans: viewerCanSeeFamilyTreasury || isOwnMemberRecord(selectedMember) ? loans : [],
+                          enterprises,
                         })
                       : onRequestFileAccess()
                   }

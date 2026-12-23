@@ -13,11 +13,13 @@ import {
 } from 'firebase/firestore';
 import { auth, db, ensureFreshAuthToken, isPermissionDeniedError } from './firebase';
 import {
+  flushOfflineSnapshotWrites,
   openOfflineIDB,
   REPLAY_STORE,
   readLastSyncedTimestamp,
   readOfflineSnapshot,
   recordLastSyncedNow,
+  resetOfflineIDBHandle,
   serializeOfflineValue,
   writeOfflineSnapshot,
 } from './offlineCache';
@@ -68,8 +70,10 @@ export interface SyncSnapshot {
 
 const STORAGE_KEY = 'nkanga_sync_queue_v1';
 const LEGACY_REPLAY_STORAGE_KEY = 'nkanga_offline_replay_v1';
-const MAX_STORED_ITEMS = 30;
-const MAX_REPLAY_ITEMS = 120;
+const REPLAY_BACKUP_STORAGE_KEY = 'nkanga_offline_replay_backup_v1';
+const MAX_REPLAY_BACKUP_CHARS = 220_000;
+const MAX_STORED_ITEMS = 60;
+const MAX_REPLAY_ITEMS = 500;
 const FAMILY_ID_CONST = 'ne-nkanga';
 
 const OWNER_UID_FIELDS_ON_SET = [
@@ -153,29 +157,139 @@ function persistQueue() {
   }
 }
 
-async function persistReplayOpsToIDB(ops: OfflineReplayOperation[]): Promise<void> {
+/**
+ * Prunes replay operations ONLY when exceeding maxItems, dropping permanently-failed
+ * oldest ops first so active unsynced user operations are never silently discarded.
+ */
+export function pruneReplayOpsSafe(
+  ops: readonly OfflineReplayOperation[],
+  maxItems = MAX_REPLAY_ITEMS
+): OfflineReplayOperation[] {
+  const deduped = new Map<string, OfflineReplayOperation>();
+  for (const op of ops) {
+    if (op && typeof op.id === 'string') {
+      deduped.set(op.id, op);
+    }
+  }
+  const sorted = Array.from(deduped.values()).sort(
+    (a, b) => (a.createdAt || 0) - (b.createdAt || 0)
+  );
+  if (sorted.length <= maxItems) return sorted;
+
+  const active = sorted.filter((op) => !op.failedPermanent);
+  const failed = sorted.filter((op) => Boolean(op.failedPermanent));
+  const allowedFailed = Math.max(0, maxItems - active.length);
+  const keepFailed = failed.slice(failed.length - allowedFailed);
+  return [...active, ...keepFailed].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+}
+
+/**
+ * Pure merge helper used after an async replay pass finishes so operations
+ * enqueued while replay was in-flight are never overwritten or lost.
+ */
+export function mergeReplayResultsWithConcurrentOps(
+  processedIds: ReadonlySet<string>,
+  remainingFromBatch: readonly OfflineReplayOperation[],
+  currentLiveOps: readonly OfflineReplayOperation[]
+): OfflineReplayOperation[] {
+  const concurrentAdded = currentLiveOps.filter((op) => !processedIds.has(op.id));
+  return pruneReplayOpsSafe([...remainingFromBatch, ...concurrentAdded]);
+}
+
+let replayPersistChain: Promise<void> = Promise.resolve();
+
+function writeReplayBackupSync(ops: readonly OfflineReplayOperation[]) {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
+  try {
+    if (ops.length === 0) {
+      localStorage.removeItem(REPLAY_BACKUP_STORAGE_KEY);
+      return;
+    }
+    const serializedOps = ops
+      .filter((op) => !op.failedPermanent || ops.length <= 40)
+      .map((op) => serializeOfflineValue(op))
+      .filter((op): op is OfflineReplayOperation => Boolean(op && typeof op === 'object'));
+
+    // Guard localStorage quota strictly so Firestore multi-tab state is never pressured
+    const raw = JSON.stringify(serializedOps);
+    if (raw.length <= MAX_REPLAY_BACKUP_CHARS) {
+      localStorage.setItem(REPLAY_BACKUP_STORAGE_KEY, raw);
+      return;
+    }
+    // If oversized due to a single large payload, keep only compact non-huge ops in sync backup
+    const compact = serializedOps.filter((op) => {
+      try {
+        return JSON.stringify(op).length <= 16_000;
+      } catch {
+        return false;
+      }
+    });
+    const compactRaw = JSON.stringify(compact.slice(-120));
+    if (compactRaw.length <= MAX_REPLAY_BACKUP_CHARS) {
+      localStorage.setItem(REPLAY_BACKUP_STORAGE_KEY, compactRaw);
+    }
+  } catch {
+    // Ignore quota errors (IndexedDB still holds the complete queue)
+  }
+}
+
+function readReplayBackupSync(): OfflineReplayOperation[] {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(REPLAY_BACKUP_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (op): op is OfflineReplayOperation =>
+        Boolean(op && typeof op === 'object' && typeof (op as OfflineReplayOperation).id === 'string')
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function commitReplayOpsToIDB(
+  opsSnapshot: OfflineReplayOperation[],
+  retry = true
+): Promise<void> {
   const db = await openOfflineIDB();
   if (!db) return;
   try {
-    await new Promise<void>((resolve) => {
+    await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(REPLAY_STORE, 'readwrite');
       const store = tx.objectStore(REPLAY_STORE);
-      store.clear();
-      for (const op of ops.slice(-MAX_REPLAY_ITEMS)) {
-        const cleanOp = serializeOfflineValue(op);
-        if (cleanOp && typeof cleanOp === 'object') {
-          store.put(cleanOp);
+      const keepIds = new Set(opsSnapshot.map((op) => op.id));
+
+      const keysReq = store.getAllKeys();
+      keysReq.onsuccess = () => {
+        const existingKeys = Array.isArray(keysReq.result) ? keysReq.result : [];
+        for (const k of existingKeys) {
+          if (typeof k === 'string' && !keepIds.has(k)) {
+            store.delete(k);
+          }
         }
-      }
+        for (const op of opsSnapshot) {
+          const cleanOp = serializeOfflineValue(op);
+          if (cleanOp && typeof cleanOp === 'object') {
+            store.put(cleanOp);
+          }
+        }
+      };
       tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('IDB replay write failed'));
+      tx.onabort = () => reject(tx.error || new Error('IDB replay write aborted'));
     });
   } catch {
-    // Ignore IDB errors
+    resetOfflineIDBHandle();
+    if (retry) {
+      await commitReplayOpsToIDB(opsSnapshot, false);
+    }
   }
 }
 
 function persistReplayOps() {
+  replayOps = pruneReplayOpsSafe(replayOps);
   if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
     try {
       localStorage.removeItem(LEGACY_REPLAY_STORAGE_KEY);
@@ -183,7 +297,20 @@ function persistReplayOps() {
       // Ignore
     }
   }
-  void persistReplayOpsToIDB(replayOps);
+  const snapshot = replayOps.map((op) => ({ ...op }));
+  // Synchronous backup ensures closing/refreshing immediately after an offline edit never drops it
+  writeReplayBackupSync(snapshot);
+  // Serialized IDB persistence prevents overlapping transactions from racing or aborting
+  replayPersistChain = replayPersistChain
+    .catch(() => undefined)
+    .then(() => commitReplayOpsToIDB(snapshot, true));
+}
+
+export function flushOfflineReplayPersistence(): Promise<void> {
+  return Promise.all([
+    replayPersistChain.catch(() => undefined),
+    flushOfflineSnapshotWrites(),
+  ]).then(() => undefined);
 }
 
 export async function hydrateReplayQueueFromIDB(): Promise<void> {
@@ -198,7 +325,7 @@ export async function hydrateReplayQueueFromIDB(): Promise<void> {
         if (raw) {
           const parsed = JSON.parse(raw);
           if (Array.isArray(parsed)) {
-            legacyOps = parsed.slice(-MAX_REPLAY_ITEMS);
+            legacyOps = parsed;
           }
           localStorage.removeItem(LEGACY_REPLAY_STORAGE_KEY);
         }
@@ -210,6 +337,9 @@ export async function hydrateReplayQueueFromIDB(): Promise<void> {
         }
       }
     }
+
+    // Synchronous backup mirror catches edits saved right before an abrupt refresh/close
+    const backupOps = readReplayBackupSync();
 
     const idb = await openOfflineIDB();
     let storedOps: OfflineReplayOperation[] = [];
@@ -223,23 +353,28 @@ export async function hydrateReplayQueueFromIDB(): Promise<void> {
           req.onerror = () => resolve([]);
         });
       } catch {
+        resetOfflineIDBHandle();
         storedOps = [];
       }
     }
 
+    // Merge stored IDB ops, synchronous backup mirror, legacy ops, and any in-memory ops
     const mergedById = new Map<string, OfflineReplayOperation>();
-    for (const op of [...storedOps, ...legacyOps, ...replayOps]) {
+    for (const op of [...storedOps, ...backupOps, ...legacyOps, ...replayOps]) {
       if (op && typeof op.id === 'string') {
-        mergedById.set(op.id, op);
+        const existing = mergedById.get(op.id);
+        // Prefer the version with higher retryCount or explicit failedPermanent state if present
+        if (!existing || (op.retryCount ?? 0) >= (existing.retryCount ?? 0)) {
+          mergedById.set(op.id, op);
+        }
       }
     }
-    replayOps = Array.from(mergedById.values())
-      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
-      .slice(-MAX_REPLAY_ITEMS);
+    replayOps = pruneReplayOpsSafe(Array.from(mergedById.values()));
     replayHydrated = true;
 
-    if (legacyOps.length > 0) {
-      await persistReplayOpsToIDB(replayOps);
+    if (legacyOps.length > 0 || backupOps.length > storedOps.length) {
+      persistReplayOps();
+      await replayPersistChain.catch(() => undefined);
     }
     notify();
     if (
@@ -366,7 +501,7 @@ export function enqueueOfflineReplay(
     id,
     createdAt: now,
   };
-  replayOps = [...replayOps, fullOp].slice(-MAX_REPLAY_ITEMS);
+  replayOps = pruneReplayOpsSafe([...replayOps, fullOp]);
   persistReplayOps();
 
   const syncItem: SyncQueueItem = {
@@ -510,6 +645,9 @@ export async function replayOfflineMutationsNow(): Promise<number> {
   let lastErrorMsg = '';
   const remaining: OfflineReplayOperation[] = [];
 
+  const batchSnapshot = replayOps.map((op) => ({ ...op }));
+  const processedIds = new Set(batchSnapshot.map((op) => op.id));
+
   try {
     // Ensure Firebase Auth IndexedDB persistence and ID token are ready before touching Firestore
     const initialToken = await ensureFreshAuthToken(false);
@@ -525,7 +663,7 @@ export async function replayOfflineMutationsNow(): Promise<number> {
       forcedTokenRefreshDone = true;
     }
 
-    for (const op of replayOps) {
+    for (const op of batchSnapshot) {
       if (op.failedPermanent) {
         remaining.push(op);
         continue;
@@ -581,14 +719,23 @@ export async function replayOfflineMutationsNow(): Promise<number> {
           code === 'unavailable' ||
           code === 'deadline-exceeded' ||
           code === 'aborted' ||
+          code === 'internal' ||
+          code === 'unknown' ||
           code === 'resource-exhausted' ||
+          code === 'failed-precondition' ||
           lower.includes('offline') ||
           lower.includes('unavailable') ||
           lower.includes('network') ||
+          lower.includes('timeout') ||
+          lower.includes('timed out') ||
           lower.includes('failed to fetch');
 
         const retries = op.retryCount ?? 0;
-        if (isTransient || (isPermissionDeniedError(finalErr) && retries < 2)) {
+        if (
+          isTransient ||
+          (isPermissionDeniedError(finalErr) && retries < 3) ||
+          (code === 'not-found' && op.opType === 'update' && retries < 2)
+        ) {
           remaining.push({ ...op, retryCount: retries + 1, failedPermanent: false, lastError: msg.slice(0, 160) });
           updateItemStatus(op.id, 'pending');
         } else {
@@ -601,7 +748,8 @@ export async function replayOfflineMutationsNow(): Promise<number> {
       }
     }
 
-    replayOps = remaining;
+    // Preserve any new offline ops added while this replay pass was in-flight
+    replayOps = mergeReplayResultsWithConcurrentOps(processedIds, remaining, replayOps);
     persistReplayOps();
   } finally {
     replayingInFlight = false;
@@ -882,7 +1030,18 @@ function ensureGlobalSyncListeners() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       tryAutoSync();
+    } else {
+      // Flush compact backup mirror synchronously & kick off IDB flush before backgrounding
+      writeReplayBackupSync(replayOps);
+      void flushOfflineReplayPersistence();
     }
+  });
+  window.addEventListener('pagehide', () => {
+    writeReplayBackupSync(replayOps);
+    void flushOfflineReplayPersistence();
+  });
+  window.addEventListener('beforeunload', () => {
+    writeReplayBackupSync(replayOps);
   });
   window.addEventListener('focus', tryAutoSync);
 
@@ -942,7 +1101,12 @@ export async function fastCommit<T>(
   label: string,
   target: string,
   writePromise: Promise<T>,
-  options?: { timeoutMs?: number; silentToast?: boolean; toastOnSuccess?: boolean }
+  options?: {
+    timeoutMs?: number;
+    silentToast?: boolean;
+    toastOnSuccess?: boolean;
+    fallbackReplay?: Omit<OfflineReplayOperation, 'id' | 'createdAt'>;
+  }
 ): Promise<void> {
   ensureGlobalSyncListeners();
 
@@ -964,7 +1128,24 @@ export async function fastCommit<T>(
   persistQueue();
   notify();
 
+  let enrolledReplayId: string | null = null;
+  const ensureFallbackEnrolled = () => {
+    if (!options?.fallbackReplay || enrolledReplayId) return;
+    enrolledReplayId = enqueueOfflineReplay(options.fallbackReplay, { silentToast: true });
+  };
+  const clearFallbackIfEnrolled = () => {
+    if (!enrolledReplayId) return;
+    const rid = enrolledReplayId;
+    enrolledReplayId = null;
+    replayOps = replayOps.filter((op) => op.id !== rid);
+    queueItems = queueItems.filter((item) => item.id !== rid);
+    persistReplayOps();
+    persistQueue();
+    notify();
+  };
+
   if (!online) {
+    ensureFallbackEnrolled();
     updateItemStatus(itemId, 'pending');
     if (!options?.silentToast) {
       emitSyncToast(
@@ -976,6 +1157,7 @@ export async function fastCommit<T>(
     // Always attach settlement handlers so offline Firestore writes never emit unhandled rejections
     void writePromise
       .then(() => {
+        clearFallbackIfEnrolled();
         lastSyncedAtValue = recordLastSyncedNow();
         updateItemStatus(itemId, 'synced');
       })
@@ -996,12 +1178,20 @@ export async function fastCommit<T>(
     return;
   }
 
+  let settled = false;
   let timedOut = false;
+  let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
   const timeoutMs = options?.timeoutMs ?? 4500;
 
   try {
     await Promise.race([
       writePromise.then(() => {
+        settled = true;
+        if (timeoutHandle) {
+          clearTimeout(timeoutHandle);
+          timeoutHandle = null;
+        }
+        clearFallbackIfEnrolled();
         lastSyncedAtValue = recordLastSyncedNow();
         updateItemStatus(itemId, 'synced');
         if ((timedOut || options?.toastOnSuccess) && !options?.silentToast) {
@@ -1013,8 +1203,14 @@ export async function fastCommit<T>(
         }
       }),
       new Promise<void>((resolve) => {
-        setTimeout(() => {
+        timeoutHandle = setTimeout(() => {
+          timeoutHandle = null;
+          if (settled) {
+            resolve();
+            return;
+          }
           timedOut = true;
+          ensureFallbackEnrolled();
           updateItemStatus(itemId, 'pending');
           if (!options?.silentToast) {
             emitSyncToast(
@@ -1024,25 +1220,32 @@ export async function fastCommit<T>(
               3600
             );
           }
+          scheduleAutoSync(2500);
           resolve();
         }, timeoutMs);
       }),
     ]);
 
-    if (timedOut) {
+    if (timedOut && !settled) {
       void writePromise
         .then(() => {
+          settled = true;
+          clearFallbackIfEnrolled();
           lastSyncedAtValue = recordLastSyncedNow();
           updateItemStatus(itemId, 'synced');
         })
         .catch((err: unknown) => {
+          settled = true;
           const msg = err instanceof Error ? err.message : String(err);
+          const lower = msg.toLowerCase();
           const isTransientOffline =
-            !navigator.onLine ||
-            msg.toLowerCase().includes('offline') ||
-            msg.toLowerCase().includes('unavailable') ||
-            msg.toLowerCase().includes('network');
+            (typeof navigator !== 'undefined' && !navigator.onLine) ||
+            lower.includes('offline') ||
+            lower.includes('unavailable') ||
+            lower.includes('network') ||
+            lower.includes('timeout');
           if (isTransientOffline) {
+            ensureFallbackEnrolled();
             updateItemStatus(itemId, 'pending');
             scheduleAutoSync(1500);
           } else {
@@ -1052,6 +1255,11 @@ export async function fastCommit<T>(
         });
     }
   } catch (err: unknown) {
+    settled = true;
+    if (timeoutHandle) {
+      clearTimeout(timeoutHandle);
+      timeoutHandle = null;
+    }
     const msg = err instanceof Error ? err.message : String(err);
     const lower = msg.toLowerCase();
     const isTransientOffline =
@@ -1083,9 +1291,17 @@ export async function fastCommit<T>(
 }
 
 export function clearSyncedQueueItems(): void {
-  queueItems = queueItems.filter((item) => item.status === 'pending' || item.status === 'syncing');
-  // Clear permanently failed replay entries explicitly when user clears history
-  replayOps = replayOps.filter((op) => !op.failedPermanent);
+  // Never discard pending, syncing, or errored items — only clear completed synced history entries
+  queueItems = queueItems.filter(
+    (item) => item.status === 'pending' || item.status === 'syncing' || item.status === 'error'
+  );
+  persistQueue();
+  notify();
+}
+
+export function discardFailedReplayItem(id: string): void {
+  replayOps = replayOps.filter((op) => op.id !== id);
+  queueItems = queueItems.filter((item) => item.id !== id);
   persistReplayOps();
   persistQueue();
   notify();

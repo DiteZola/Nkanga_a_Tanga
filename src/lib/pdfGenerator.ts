@@ -40,9 +40,11 @@ import { isFsMediaUrl, resolveFamilyMediaUrl } from './mediaResolver';
 import { readOfflineSnapshot, writeOfflineSnapshot } from './offlineCache';
 import { PdfCuratedDraft } from './pdfPreviewTypes';
 import { claimUniquePhotos, deduplicatePhotos } from './pdfPhotoUtils';
+import { matchesMemberTreasuryRecord } from './treasuryChartUtils';
 import {
   buildExpenseSummaryBreakdown,
   compareTreasuryRecordsAscByEvent,
+  isMeetingEvent,
   type MemberTreasuryReportRow,
 } from './treasuryUtils';
 import {
@@ -773,6 +775,10 @@ export interface MemberLineagePdfOptions {
   stories?: FamilyStory[];
   memberDocuments?: MemberUploadedDocument[];
   kinshipAssertions?: KinshipAssertion[];
+  contributions?: Contribution[];
+  expenses?: Expense[];
+  loans?: FamilyLoan[];
+  enterprises?: FamilyEnterprise[];
   eventCommentsByEvent?: Record<string, EventComment[]>;
   postCommentsByPost?: Record<string, PostComment[]>;
 }
@@ -1881,6 +1887,202 @@ export async function generateMemberLineagePDF(
     seenMemberPdfPhotoKeys
   );
 
+  // Detailed Individual Member Treasury Section (Contributions, Loans/Debts & Meeting Attendance)
+  const memberContribsInput = options.contributions || [];
+  const memberLoansInput = options.loans || [];
+  const hasTreasuryContext = memberContribsInput.length > 0 || memberLoansInput.length > 0;
+  if (hasTreasuryContext) {
+    const memberContribs = memberContribsInput
+      .filter((c) =>
+        matchesMemberTreasuryRecord(c, {
+          memberId: member.id,
+          linkedUid: member.linkedUid,
+          fullName: member.fullName,
+        })
+      )
+      .sort((a, b) =>
+        compareTreasuryRecordsAscByEvent(
+          { date: a.date, eventTitle: a.eventTitle, createdAt: a.createdAt, label: a.memberName },
+          { date: b.date, eventTitle: b.eventTitle, createdAt: b.createdAt, label: b.memberName }
+        )
+      );
+    const memberLoans = memberLoansInput
+      .filter((l) =>
+        matchesMemberTreasuryRecord(l, {
+          memberId: member.id,
+          linkedUid: member.linkedUid,
+          fullName: member.fullName,
+        })
+      )
+      .sort((a, b) =>
+        compareTreasuryRecordsAscByEvent(
+          { date: a.date, eventTitle: a.eventTitle, createdAt: a.createdAt, label: a.partyName },
+          { date: b.date, eventTitle: b.eventTitle, createdAt: b.createdAt, label: b.partyName }
+        )
+      );
+
+    const defaultRate = settings.defaultLoanInterestRate || 0;
+    const defaultPeriod = settings.defaultLoanInterestPeriod || 'monthly';
+    const confirmedAOA = memberContribs
+      .filter((c) => c.status === 'confirmed')
+      .reduce((acc, c) => acc + (c.amountAOA || 0), 0);
+    const pendingAOA = memberContribs
+      .filter((c) => c.status === 'pending')
+      .reduce((acc, c) => acc + (c.amountAOA || 0), 0);
+    const totalContributedAOA = confirmedAOA + pendingAOA;
+
+    const memberLoansWithMetrics = memberLoans.map((l) => ({
+      loan: l,
+      metrics: calculateLoanMetrics(l, defaultRate, defaultPeriod),
+    }));
+    const openLoanBalanceAOA = memberLoansWithMetrics
+      .filter((x) => x.loan.status !== 'settled')
+      .reduce((acc, x) => acc + x.metrics.remainingWithInterestAOA, 0);
+
+    const meetingEventsList = (options.events || []).filter(
+      (ev) => ev.eventStatus !== 'cancelled' && isMeetingEvent(ev)
+    );
+    const normSelfName = normalizeText(member.fullName);
+    const cachedAttMap =
+      readOfflineSnapshot<Record<string, EventAttendance[]>>('meetingAttendancesByEvent') || {};
+    let meetingsAttended = 0;
+    for (const ev of meetingEventsList) {
+      const fromOptions = (options.attendances || []).filter((a) => a.eventId === ev.id);
+      const fromCache = cachedAttMap[ev.id] || [];
+      const combined = fromOptions.length > 0 ? fromOptions : fromCache;
+      const present = combined.some(
+        (a) =>
+          a.memberId === member.id ||
+          (member.linkedUid && a.uid === member.linkedUid) ||
+          (normSelfName && normalizeText(a.fullName) === normSelfName)
+      );
+      if (present) meetingsAttended += 1;
+    }
+    const attendancePct =
+      meetingEventsList.length > 0
+        ? Math.round((meetingsAttended / meetingEventsList.length) * 100)
+        : 0;
+
+    y = ensurePageSpace(doc, y, 36);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.8);
+    doc.setTextColor(...DEEP_NAVY);
+    doc.text('Situação Detalhada na Caixa da Família', 14, y);
+    y += 4.5;
+
+    const kpiW = 43.5;
+    const kpiBoxes = [
+      { label: 'Total Contribuído', val: formatAOA(totalContributedAOA) },
+      { label: 'Confirmado', val: formatAOA(confirmedAOA) },
+      {
+        label: 'Contrib. / Assiduidade',
+        val:
+          meetingEventsList.length > 0
+            ? `${memberContribs.length} contrib. · ${attendancePct}%`
+            : `${memberContribs.length} contrib.`,
+      },
+      { label: 'Empréstimos / Dívidas', val: formatAOA(openLoanBalanceAOA) },
+    ];
+    kpiBoxes.forEach((b, i) => {
+      const x = 14 + i * (kpiW + 2.6);
+      doc.setFillColor(239, 246, 255);
+      doc.setDrawColor(191, 219, 254);
+      doc.roundedRect(x, y, kpiW, 15.5, 2, 2, 'FD');
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7);
+      doc.setTextColor(...TEXT_MUTED);
+      doc.text(b.label, x + 2.8, y + 5.5);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.8);
+      doc.setTextColor(...DEEP_NAVY);
+      doc.text(b.val, x + 2.8, y + 11.8);
+    });
+    y += 20;
+
+    if (memberContribs.length > 0) {
+      autoTable(doc, {
+        startY: y,
+        head: [['Data', 'Evento / Referência', 'Categoria', 'Origem', 'Original', 'Valor (Kz)', 'Estado']],
+        body: [
+          ...memberContribs.map((c) => [
+            c.date || '—',
+            c.eventTitle || c.reference || '—',
+            c.category,
+            c.fundOrigin || '—',
+            c.currency !== 'AOA' ? `${c.amount} ${c.currency}` : formatAOA(c.amount),
+            formatAOA(c.amountAOA),
+            c.status === 'confirmed' ? 'Confirmado' : 'Pendente',
+          ]),
+          [
+            'TOTAL',
+            `${memberContribs.length} lançamento(s)`,
+            '—',
+            pendingAOA > 0 ? `Pendente: ${formatAOA(pendingAOA)}` : 'Sem pendências',
+            '—',
+            formatAOA(totalContributedAOA),
+            '—',
+          ],
+        ],
+        styles: { fontSize: 7.4, cellPadding: 2 },
+        headStyles: { fillColor: [10, 46, 110], textColor: [255, 255, 255] },
+        didParseCell: (data) => {
+          if (data.section === 'body' && data.row.index === memberContribs.length) {
+            data.cell.styles.fontStyle = 'bold';
+            data.cell.styles.fillColor = [239, 246, 255];
+            data.cell.styles.textColor = [10, 46, 110];
+          }
+        },
+        columnStyles: {
+          4: { halign: 'right' },
+          5: { halign: 'right' },
+          6: { halign: 'center' },
+        },
+        margin: { left: 14, right: 14, bottom: 20 },
+      });
+      y = getLastTableY(doc, y);
+    } else {
+      y = ensurePageSpace(doc, y, 10);
+      doc.setFont('helvetica', 'italic');
+      doc.setFontSize(8.3);
+      doc.setTextColor(...TEXT_MUTED);
+      doc.text('Sem contribuições individuais registadas até à data.', 14, y);
+      y += 6;
+    }
+
+    if (memberLoansWithMetrics.length > 0) {
+      y = ensurePageSpace(doc, y, 20);
+      autoTable(doc, {
+        startY: y,
+        head: [['Tipo', 'Data', 'Finalidade', 'Principal', 'Juros Acum.', 'Pago', 'Saldo c/ Juros', 'Estado']],
+        body: memberLoansWithMetrics.map(({ loan, metrics }) => [
+          loan.loanType === 'emprestimo_concedido' ? 'Empréstimo' : 'Dívida',
+          loan.date || '—',
+          loan.purpose || '—',
+          formatAOA(loan.principalAOA),
+          formatAOA(metrics.accumulatedInterestAOA),
+          formatAOA(loan.paidAmountAOA),
+          formatAOA(metrics.remainingWithInterestAOA),
+          loan.status === 'settled'
+            ? 'Liquidado'
+            : loan.status === 'partially_paid'
+            ? 'Parcial'
+            : 'Em Aberto',
+        ]),
+        styles: { fontSize: 7.3, cellPadding: 2 },
+        headStyles: { fillColor: [180, 83, 9], textColor: [255, 255, 255] },
+        columnStyles: {
+          3: { halign: 'right' },
+          4: { halign: 'right' },
+          5: { halign: 'right' },
+          6: { halign: 'right' },
+          7: { halign: 'center' },
+        },
+        margin: { left: 14, right: 14, bottom: 20 },
+      });
+      y = getLastTableY(doc, y);
+    }
+  }
+
   if (approvedPhotos.length > 0) {
     await renderOfficialPhotoGallerySection(
       doc,
@@ -2476,6 +2678,10 @@ export interface HistoryPdfOptions {
   stories?: FamilyStory[];
   memberDocuments?: MemberUploadedDocument[];
   kinshipAssertions?: KinshipAssertion[];
+  contributions?: Contribution[];
+  expenses?: Expense[];
+  loans?: FamilyLoan[];
+  enterprises?: FamilyEnterprise[];
   eventCommentsByEvent?: Record<string, EventComment[]>;
   postCommentsByPost?: Record<string, PostComment[]>;
 }
@@ -2484,6 +2690,10 @@ export interface OfficialElderDossierOptions {
   stories?: FamilyStory[];
   memberDocuments?: MemberUploadedDocument[];
   kinshipAssertions?: KinshipAssertion[];
+  contributions?: Contribution[];
+  expenses?: Expense[];
+  loans?: FamilyLoan[];
+  enterprises?: FamilyEnterprise[];
   eventCommentsByEvent?: Record<string, EventComment[]>;
   postCommentsByPost?: Record<string, PostComment[]>;
 }
@@ -2577,6 +2787,10 @@ async function buildUnifiedHistoricalOfficialPDF(
     posts?: SocialPost[];
     stories?: FamilyStory[];
     memberDocuments?: MemberUploadedDocument[];
+    contributions?: Contribution[];
+    expenses?: Expense[];
+    loans?: FamilyLoan[];
+    enterprises?: FamilyEnterprise[];
     eventCommentsByEvent?: Record<string, EventComment[]>;
     postCommentsByPost?: Record<string, PostComment[]>;
   },
@@ -3351,6 +3565,117 @@ async function buildUnifiedHistoricalOfficialPDF(
     }
   }
 
+  // Summarized Treasury Section for Official Document & Historical Dossier
+  const optContribs = options.contributions || [];
+  const optExpenses = options.expenses || [];
+  const optLoans = options.loans || [];
+  const optEnterprises = options.enterprises || [];
+  if (
+    optContribs.length > 0 ||
+    optExpenses.length > 0 ||
+    optLoans.length > 0 ||
+    optEnterprises.length > 0
+  ) {
+    const defaultRate = settings.defaultLoanInterestRate || 0;
+    const defaultPeriod = settings.defaultLoanInterestPeriod || 'monthly';
+    const confirmedIn = optContribs
+      .filter((c) => c.status === 'confirmed')
+      .reduce((acc, c) => acc + (c.amountAOA || 0), 0);
+    const pendingIn = optContribs
+      .filter((c) => c.status === 'pending')
+      .reduce((acc, c) => acc + (c.amountAOA || 0), 0);
+    const totalOut = optExpenses
+      .filter((e) => e.status === 'paid' || e.status === 'approved')
+      .reduce((acc, e) => acc + (e.amountAOA || 0), 0);
+    const balance = confirmedIn - totalOut;
+    const loanMetrics = optLoans.map((l) => ({
+      loan: l,
+      metrics: calculateLoanMetrics(l, defaultRate, defaultPeriod),
+    }));
+    const openLoansReceivable = loanMetrics
+      .filter((x) => x.loan.loanType === 'emprestimo_concedido' && x.loan.status !== 'settled')
+      .reduce((acc, x) => acc + x.metrics.remainingWithInterestAOA, 0);
+    const openDebtsPayable = loanMetrics
+      .filter((x) => x.loan.loanType === 'divida_contraida' && x.loan.status !== 'settled')
+      .reduce((acc, x) => acc + x.metrics.remainingWithInterestAOA, 0);
+    const totalInterestAccrued = loanMetrics.reduce(
+      (acc, x) => acc + x.metrics.accumulatedInterestAOA,
+      0
+    );
+    const activeContributorsSet = new Set(
+      optContribs.map((c) => c.memberId || normalizeText(c.memberName)).filter(Boolean)
+    );
+    const expBreakdown = buildExpenseSummaryBreakdown(optExpenses);
+
+    y = ensurePageSpace(doc, y, 42);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    doc.setTextColor(...DEEP_NAVY);
+    doc.text(
+      `${nextSectionNumber}. Resumo Financeiro da Caixa da Família (${activeContributorsSet.size} contribuintes ativos)`,
+      14,
+      y
+    );
+    nextSectionNumber += 1;
+    y += 5;
+
+    const boxW = 43.5;
+    const officialTreasuryBoxes = [
+      { label: 'Saldo em Caixa', val: formatAOA(balance) },
+      { label: 'Entradas Confirmadas', val: formatAOA(confirmedIn) },
+      { label: 'Despesas Pagas/Aprov.', val: formatAOA(totalOut) },
+      { label: 'Empréstimos c/ Juros', val: formatAOA(openLoansReceivable) },
+    ];
+    officialTreasuryBoxes.forEach((b, i) => {
+      const x = 14 + i * (boxW + 2.6);
+      doc.setFillColor(236, 253, 245);
+      doc.setDrawColor(167, 243, 208);
+      doc.roundedRect(x, y, boxW, 15.5, 2, 2, 'FD');
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7);
+      doc.setTextColor(...TEXT_MUTED);
+      doc.text(b.label, x + 2.8, y + 5.5);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.8);
+      doc.setTextColor(12, 74, 62);
+      doc.text(b.val, x + 2.8, y + 11.8);
+    });
+    y += 20;
+
+    autoTable(doc, {
+      startY: y,
+      head: [['Indicador da Caixa da Família', 'Detalhe Resumido', 'Valor (Kz)']],
+      body: [
+        ['Contribuições Confirmadas', `${optContribs.filter((c) => c.status === 'confirmed').length} registo(s)`, formatAOA(confirmedIn)],
+        ['Contribuições Pendentes', `${optContribs.filter((c) => c.status === 'pending').length} registo(s)`, formatAOA(pendingIn)],
+        ...expBreakdown.byCategory.map((cat) => [
+          `Despesa: ${cat.category}`,
+          `${cat.count} registo(s)`,
+          formatAOA(cat.totalAOA),
+        ]),
+        ['Empréstimos Concedidos (a receber)', `${optLoans.filter((l) => l.loanType === 'emprestimo_concedido' && l.status !== 'settled').length} em aberto`, formatAOA(openLoansReceivable)],
+        ['Dívidas Contraídas (a pagar)', `${optLoans.filter((l) => l.loanType === 'divida_contraida' && l.status !== 'settled').length} em aberto`, formatAOA(openDebtsPayable)],
+        ['Juros Acumulados Totais', `${optLoans.length} operação(ões)`, formatAOA(totalInterestAccrued)],
+        [
+          'Empresas Familiares Ativas',
+          `${optEnterprises.filter((ent) => ent.status === 'active').length} ativa(s)`,
+          formatAOA(
+            optEnterprises
+              .filter((ent) => ent.status === 'active')
+              .reduce((acc, ent) => acc + (ent.annualContributionAOA || 0), 0)
+          ),
+        ],
+      ],
+      styles: { fontSize: 7.8, cellPadding: 2.2 },
+      headStyles: { fillColor: [10, 46, 110], textColor: [255, 255, 255] },
+      columnStyles: {
+        2: { halign: 'right', fontStyle: 'bold' },
+      },
+      margin: { left: 14, right: 14, bottom: 20 },
+    });
+    y = getLastTableY(doc, y);
+  }
+
   addFooters(doc, settings);
   doc.save(outputFilename);
 }
@@ -3371,6 +3696,10 @@ export async function generateHistoryEventsPDF(
       posts: options.posts,
       stories: options.stories,
       memberDocuments: options.memberDocuments,
+      contributions: options.contributions,
+      expenses: options.expenses,
+      loans: options.loans,
+      enterprises: options.enterprises,
       eventCommentsByEvent: options.eventCommentsByEvent,
       postCommentsByPost: options.postCommentsByPost,
     },
@@ -3398,6 +3727,10 @@ export async function generateOfficialElderDossierPDF(
       posts,
       stories: options.stories,
       memberDocuments: options.memberDocuments,
+      contributions: options.contributions,
+      expenses: options.expenses,
+      loans: options.loans,
+      enterprises: options.enterprises,
       eventCommentsByEvent: options.eventCommentsByEvent,
       postCommentsByPost: options.postCommentsByPost,
     },

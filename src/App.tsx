@@ -2458,6 +2458,10 @@ function FamilyPlatformApp() {
                 deathReports={deathReports}
                 memberDocuments={memberDocuments}
                 kinshipAssertions={kinshipAssertions}
+                contributions={contributions}
+                expenses={expenses}
+                loans={loans}
+                enterprises={enterprises}
                 settings={settings}
                 currentUid={activeAccount.uid}
                 currentUser={activeAccount}

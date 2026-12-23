@@ -965,6 +965,10 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
                   stories,
                   memberDocuments,
                   kinshipAssertions,
+                  contributions,
+                  expenses,
+                  loans,
+                  enterprises,
                 })
               }
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs font-extrabold hover:bg-[#E0A300] whitespace-nowrap"
@@ -1272,6 +1276,10 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
                 stories,
                 memberDocuments,
                 kinshipAssertions,
+                contributions,
+                expenses,
+                loans,
+                enterprises,
               })
             )
           }
@@ -1418,6 +1426,10 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
                     stories,
                     memberDocuments,
                     kinshipAssertions,
+                    contributions,
+                    expenses,
+                    loans,
+                    enterprises,
                   })
                 )
               }
@@ -1479,6 +1491,10 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
                     stories,
                     memberDocuments,
                     kinshipAssertions,
+                    contributions,
+                    expenses,
+                    loans,
+                    enterprises,
                   });
                 if (isOwnSelectedMember || canDownloadProtectedFiles) {
                   run();
