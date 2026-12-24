@@ -315,15 +315,23 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
           ...(isElderOrAdmin ? { approvedForOfficialDoc } : {}),
         };
 
+        applyOptimisticCollectionCache<FamilyStory>('stories', (prev) =>
+          prev.map((s) =>
+            s.id === editingStory.id ? ({ ...s, ...updatePlain } as FamilyStory) : s
+          )
+        );
+
+        const storyUpdateReplay = {
+          label: `Edição da história "${cleanTitle}"`,
+          collectionName: 'stories' as const,
+          docId: editingStory.id,
+          opType: 'update' as const,
+          payload: updatePlain,
+          timestampFields: ['updatedAt'],
+        };
+
         if (!isLiveOnline) {
-          enqueueOfflineReplay({
-            label: `Edição da história "${cleanTitle}"`,
-            collectionName: 'stories',
-            docId: editingStory.id,
-            opType: 'update',
-            payload: updatePlain,
-            timestampFields: ['updatedAt'],
-          });
+          enqueueOfflineReplay(storyUpdateReplay);
         } else {
           await fastCommit(
             `Atualização da história "${cleanTitle}"`,
@@ -332,15 +340,9 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
               ...updatePlain,
               updatedAt: serverTimestamp(),
             }),
-            { toastOnSuccess: true }
+            { toastOnSuccess: true, fallbackReplay: storyUpdateReplay }
           );
         }
-
-        applyOptimisticCollectionCache<FamilyStory>('stories', (prev) =>
-          prev.map((s) =>
-            s.id === editingStory.id ? ({ ...s, ...updatePlain } as FamilyStory) : s
-          )
-        );
 
         void recordAuditLog(
           { uid: effectiveActorUid, displayName: safeAuthor, role: userRole },
@@ -372,15 +374,26 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
           createdBy: effectiveActorUid,
         };
 
+        applyOptimisticCollectionCache<FamilyStory>('stories', (prev) => [
+          {
+            id: storyId,
+            ...(newPlain as Omit<FamilyStory, 'id'>),
+            createdAt: { seconds: Math.floor(Date.now() / 1000) },
+          },
+          ...prev.filter((s) => s.id !== storyId),
+        ]);
+
+        const storyCreateReplay = {
+          label: `Nova história "${cleanTitle}"`,
+          collectionName: 'stories' as const,
+          docId: storyId,
+          opType: 'set' as const,
+          payload: newPlain,
+          timestampFields: ['createdAt', 'updatedAt'],
+        };
+
         if (!isLiveOnline) {
-          enqueueOfflineReplay({
-            label: `Nova história "${cleanTitle}"`,
-            collectionName: 'stories',
-            docId: storyId,
-            opType: 'set',
-            payload: newPlain,
-            timestampFields: ['createdAt', 'updatedAt'],
-          });
+          enqueueOfflineReplay(storyCreateReplay);
         } else {
           const now = serverTimestamp();
           await fastCommit(
@@ -391,18 +404,9 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
               createdAt: now,
               updatedAt: now,
             }),
-            { toastOnSuccess: true }
+            { toastOnSuccess: true, fallbackReplay: storyCreateReplay }
           );
         }
-
-        applyOptimisticCollectionCache<FamilyStory>('stories', (prev) => [
-          {
-            id: storyId,
-            ...(newPlain as Omit<FamilyStory, 'id'>),
-            createdAt: { seconds: Math.floor(Date.now() / 1000) },
-          },
-          ...prev.filter((s) => s.id !== storyId),
-        ]);
 
         void recordAuditLog(
           { uid: effectiveActorUid, displayName: safeAuthor, role: userRole },
@@ -445,15 +449,19 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
     const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
     try {
       const next = !story.approvedForOfficialDoc;
+      applyOptimisticCollectionCache<FamilyStory>('stories', (prev) =>
+        prev.map((s) => (s.id === story.id ? { ...s, approvedForOfficialDoc: next } : s))
+      );
+      const toggleReplay = {
+        label: 'Aprovação de história no Dossiê Oficial',
+        collectionName: 'stories' as const,
+        docId: story.id,
+        opType: 'update' as const,
+        payload: { approvedForOfficialDoc: next },
+        timestampFields: ['updatedAt'],
+      };
       if (!isLiveOnline) {
-        enqueueOfflineReplay({
-          label: 'Aprovação de história no Dossiê Oficial',
-          collectionName: 'stories',
-          docId: story.id,
-          opType: 'update',
-          payload: { approvedForOfficialDoc: next },
-          timestampFields: ['updatedAt'],
-        });
+        enqueueOfflineReplay(toggleReplay);
       } else {
         await fastCommit(
           'Aprovação de história no Dossiê Oficial',
@@ -461,12 +469,10 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
           updateDoc(doc(db, 'stories', story.id), {
             approvedForOfficialDoc: next,
             updatedAt: serverTimestamp(),
-          })
+          }),
+          { fallbackReplay: toggleReplay }
         );
       }
-      applyOptimisticCollectionCache<FamilyStory>('stories', (prev) =>
-        prev.map((s) => (s.id === story.id ? { ...s, approvedForOfficialDoc: next } : s))
-      );
       void recordAuditLog(
         { uid: currentUid, displayName: authorName, role: userRole },
         next ? 'APROVAR_HISTORIA_OFICIAL' : 'REMOVER_HISTORIA_OFICIAL',
@@ -474,7 +480,8 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
         story.id
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `stories/${story.id}`);
+      console.error('Erro ao aprovar história:', error);
+      setFormError('Não foi possível atualizar a aprovação da história.');
     }
   };
 
@@ -482,23 +489,25 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
     if (!isElderOrAdmin && story.createdBy !== currentUid) return;
     const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
     try {
+      applyOptimisticCollectionCache<FamilyStory>('stories', (prev) =>
+        prev.filter((s) => s.id !== story.id)
+      );
+      const delReplay = {
+        label: `Remoção da história "${story.title}"`,
+        collectionName: 'stories' as const,
+        docId: story.id,
+        opType: 'delete' as const,
+      };
       if (!isLiveOnline) {
-        enqueueOfflineReplay({
-          label: `Remoção da história "${story.title}"`,
-          collectionName: 'stories',
-          docId: story.id,
-          opType: 'delete',
-        });
+        enqueueOfflineReplay(delReplay);
       } else {
         await fastCommit(
           'Remoção de história',
           `stories/${story.id}`,
-          deleteDoc(doc(db, 'stories', story.id))
+          deleteDoc(doc(db, 'stories', story.id)),
+          { fallbackReplay: delReplay }
         );
       }
-      applyOptimisticCollectionCache<FamilyStory>('stories', (prev) =>
-        prev.filter((s) => s.id !== story.id)
-      );
       void recordAuditLog(
         { uid: currentUid, displayName: authorName, role: userRole },
         'ELIMINAR_HISTORIA',
@@ -507,7 +516,8 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
       );
       setFeedback('História removida do arquivo.');
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `stories/${story.id}`);
+      console.error('Erro ao remover história:', error);
+      setFormError('Não foi possível remover a história do arquivo.');
     }
   };
 

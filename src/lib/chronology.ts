@@ -166,3 +166,134 @@ export function formatChronologicalSlicesText(
     .map((s) => `[${s.displayDate}] ${s.text}`)
     .join('\n\n');
 }
+
+export type UnifiedHomeFeedKind = 'post' | 'event' | 'story' | 'remedy';
+
+export interface UnifiedHomeFeedEntry<T = unknown> {
+  kind: UnifiedHomeFeedKind;
+  id: string;
+  key: string;
+  sortMs: number;
+  displayDate?: string;
+  item: T;
+}
+
+function getFirestoreSecondsMs(ts: unknown): number {
+  if (ts && typeof ts === 'object' && 'seconds' in ts) {
+    const sec = (ts as { seconds?: unknown }).seconds;
+    if (typeof sec === 'number' && Number.isFinite(sec) && sec > 0) {
+      return sec * 1000;
+    }
+  }
+  if (ts && typeof ts === 'object' && 'toMillis' in ts) {
+    try {
+      const ms = (ts as { toMillis: () => number }).toMillis();
+      if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) return ms;
+    } catch {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Resolves a numeric epoch timestamp (ms) from a flexible date string (`YYYY-MM-DD`, `DD/MM/YYYY`, `Anos 1980`, etc.).
+ * Returns 0 when no valid date is found.
+ */
+export function resolveDateStringMs(raw?: string): number {
+  const key = normalizeDateToSortKey(raw);
+  if (key === '9999-99-99') return 0;
+  const parts = key.split('-');
+  const year = Number(parts[0]);
+  if (!Number.isFinite(year) || year < 1000 || year > 2200) return 0;
+  const month = Number(parts[1]) || 1;
+  const day = Number(parts[2]) || 1;
+  const safeMonth = Math.max(1, Math.min(12, month));
+  const safeDay = Math.max(1, Math.min(28, day));
+  const ms = Date.UTC(year, safeMonth - 1, safeDay, 12, 0, 0);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/**
+ * Builds a single unified Home feed merging published posts, events, stories, and traditional remedies.
+ * Strictly ordered newest at top -> oldest at bottom (reverse chronological).
+ */
+export function buildUnifiedHomeFeed<
+  P extends { id: string; createdAt?: unknown; referenceDate?: string },
+  E extends { id: string; date?: string; createdAt?: unknown },
+  S extends { id: string; eraOrDate?: string; createdAt?: unknown },
+  R extends { id: string; createdAt?: unknown; updatedAt?: unknown },
+>(input: {
+  posts: P[];
+  events: E[];
+  stories: S[];
+  remedies: R[];
+}): Array<
+  | { kind: 'post'; id: string; key: string; sortMs: number; displayDate?: string; item: P }
+  | { kind: 'event'; id: string; key: string; sortMs: number; displayDate?: string; item: E }
+  | { kind: 'story'; id: string; key: string; sortMs: number; displayDate?: string; item: S }
+  | { kind: 'remedy'; id: string; key: string; sortMs: number; displayDate?: string; item: R }
+> {
+  const entries: Array<
+    | { kind: 'post'; id: string; key: string; sortMs: number; displayDate?: string; item: P }
+    | { kind: 'event'; id: string; key: string; sortMs: number; displayDate?: string; item: E }
+    | { kind: 'story'; id: string; key: string; sortMs: number; displayDate?: string; item: S }
+    | { kind: 'remedy'; id: string; key: string; sortMs: number; displayDate?: string; item: R }
+  > = [];
+
+  for (const item of input.posts) {
+    const refMs = resolveDateStringMs(item.referenceDate);
+    const createdMs = getFirestoreSecondsMs(item.createdAt);
+    entries.push({
+      kind: 'post',
+      id: item.id,
+      key: `post:${item.id}`,
+      sortMs: createdMs || refMs,
+      displayDate: item.referenceDate,
+      item,
+    });
+  }
+
+  for (const item of input.events) {
+    const dateMs = resolveDateStringMs(item.date);
+    const createdMs = getFirestoreSecondsMs(item.createdAt);
+    entries.push({
+      kind: 'event',
+      id: item.id,
+      key: `event:${item.id}`,
+      sortMs: dateMs || createdMs,
+      displayDate: item.date,
+      item,
+    });
+  }
+
+  for (const item of input.stories) {
+    const eraMs = resolveDateStringMs(item.eraOrDate);
+    const createdMs = getFirestoreSecondsMs(item.createdAt);
+    entries.push({
+      kind: 'story',
+      id: item.id,
+      key: `story:${item.id}`,
+      sortMs: eraMs || createdMs,
+      displayDate: item.eraOrDate,
+      item,
+    });
+  }
+
+  for (const item of input.remedies) {
+    const createdMs = getFirestoreSecondsMs(item.createdAt) || getFirestoreSecondsMs(item.updatedAt);
+    entries.push({
+      kind: 'remedy',
+      id: item.id,
+      key: `remedy:${item.id}`,
+      sortMs: createdMs,
+      item,
+    });
+  }
+
+  return entries.sort((a, b) => {
+    if (b.sortMs !== a.sortMs) return b.sortMs - a.sortMs;
+    return b.key.localeCompare(a.key);
+  });
+}
+

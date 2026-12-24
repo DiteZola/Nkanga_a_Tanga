@@ -139,8 +139,18 @@ function createFirestoreClient(): Firestore {
   if (globalScope.__nkangaFirestoreDb__) {
     return globalScope.__nkangaFirestoreDb__;
   }
+  const browserTransportOptions =
+    typeof window !== 'undefined'
+      ? {
+          // Avoid WebChannel streaming stalls behind buffering proxies, iframes, and flaky mobile links
+          experimentalForceLongPolling: true,
+          experimentalLongPollingOptions: { timeoutSeconds: 15 },
+        }
+      : {};
   try {
     return initializeFirestore(app, {
+      ignoreUndefinedProperties: true,
+      ...browserTransportOptions,
       localCache: persistentLocalCache({
         cacheSizeBytes: CACHE_SIZE_UNLIMITED,
         tabManager: persistentMultipleTabManager(),
@@ -149,6 +159,8 @@ function createFirestoreClient(): Firestore {
   } catch {
     try {
       return initializeFirestore(app, {
+        ignoreUndefinedProperties: true,
+        ...browserTransportOptions,
         localCache: persistentLocalCache({
           cacheSizeBytes: CACHE_SIZE_UNLIMITED,
           tabManager: persistentSingleTabManager({ forceOwnership: false }),
@@ -260,13 +272,33 @@ export async function testConnection(): Promise<boolean> {
     return false;
   }
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    return true;
+    await authPersistenceReady;
+    if (typeof auth.authStateReady === 'function') {
+      await auth.authStateReady();
+    }
+    // firestore.rules requires an authenticated session for /test/connection
+    if (!auth.currentUser) {
+      return true;
+    }
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        getDocFromServer(doc(db, 'test', 'connection')),
+        new Promise<never>((_, reject) => {
+          timerId = setTimeout(() => reject(new Error('deadline-exceeded')), 6000);
+        }),
+      ]);
+      return true;
+    } finally {
+      if (timerId) clearTimeout(timerId);
+    }
   } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const code = (error as { code?: string })?.code || '';
     if (
-      error instanceof Error &&
-      (error.message.includes('the client is offline') ||
-        error.message.includes('unavailable'))
+      code === 'unavailable' ||
+      code === 'deadline-exceeded' ||
+      /the client is offline|unavailable|deadline-exceeded|could not reach cloud firestore/i.test(msg)
     ) {
       console.warn('Cliente offline — a usar persistência local do Firestore.');
       return false;
@@ -275,4 +307,6 @@ export async function testConnection(): Promise<boolean> {
   }
 }
 
-void testConnection();
+if (typeof window !== 'undefined') {
+  void testConnection();
+}

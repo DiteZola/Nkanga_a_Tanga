@@ -55617,17 +55617,29 @@ var app = globalScope.__nkangaFirebaseApp__ || (getApps().length > 0 ? getApp() 
 globalScope.__nkangaFirebaseApp__ = app;
 function createFirestoreClient() {
 	if (globalScope.__nkangaFirestoreDb__) return globalScope.__nkangaFirestoreDb__;
+	const browserTransportOptions = typeof window !== "undefined" ? {
+		experimentalForceLongPolling: true,
+		experimentalLongPollingOptions: { timeoutSeconds: 15 }
+	} : {};
 	try {
-		return initializeFirestore(app, { localCache: persistentLocalCache({
-			cacheSizeBytes: -1,
-			tabManager: persistentMultipleTabManager()
-		}) });
+		return initializeFirestore(app, {
+			ignoreUndefinedProperties: true,
+			...browserTransportOptions,
+			localCache: persistentLocalCache({
+				cacheSizeBytes: -1,
+				tabManager: persistentMultipleTabManager()
+			})
+		});
 	} catch {
 		try {
-			return initializeFirestore(app, { localCache: persistentLocalCache({
-				cacheSizeBytes: -1,
-				tabManager: persistentSingleTabManager({ forceOwnership: false })
-			}) });
+			return initializeFirestore(app, {
+				ignoreUndefinedProperties: true,
+				...browserTransportOptions,
+				localCache: persistentLocalCache({
+					cacheSizeBytes: -1,
+					tabManager: persistentSingleTabManager({ forceOwnership: false })
+				})
+			});
 		} catch {
 			return getFirestore(app);
 		}
@@ -55692,17 +55704,29 @@ function handleFirestoreError(error, operationType, path) {
 async function testConnection() {
 	if (typeof navigator !== "undefined" && !navigator.onLine) return false;
 	try {
-		await getDocFromServer(doc(db, "test", "connection"));
-		return true;
+		await authPersistenceReady;
+		if (typeof auth.authStateReady === "function") await auth.authStateReady();
+		if (!auth.currentUser) return true;
+		let timerId;
+		try {
+			await Promise.race([getDocFromServer(doc(db, "test", "connection")), new Promise((_, reject) => {
+				timerId = setTimeout(() => reject(/* @__PURE__ */ new Error("deadline-exceeded")), 6e3);
+			})]);
+			return true;
+		} finally {
+			if (timerId) clearTimeout(timerId);
+		}
 	} catch (error) {
-		if (error instanceof Error && (error.message.includes("the client is offline") || error.message.includes("unavailable"))) {
+		const msg = error instanceof Error ? error.message : String(error);
+		const code = error?.code || "";
+		if (code === "unavailable" || code === "deadline-exceeded" || /the client is offline|unavailable|deadline-exceeded|could not reach cloud firestore/i.test(msg)) {
 			console.warn("Cliente offline — a usar persistência local do Firestore.");
 			return false;
 		}
 		return true;
 	}
 }
-testConnection();
+if (typeof window !== "undefined") testConnection();
 // src/lib/antiDuplication.ts
 function normalizeText(value) {
 	return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
@@ -58200,7 +58224,7 @@ async function confirmOpOnServer(op) {
 		if (snap.metadata.fromCache || snap.metadata.hasPendingWrites) return false;
 		if (op.opType === "delete") return !snap.exists();
 		if (!snap.exists()) return false;
-		if (op.opType === "set") return true;
+		if (op.opType === "set" && !op.merge) return true;
 		const remoteData = snap.data() || {};
 		const entries = Object.entries(op.payload || {});
 		if (entries.length === 0) return false;
@@ -58371,13 +58395,15 @@ async function replayOfflineMutationsNow() {
 	}
 	if (errorCount > 0) emitSyncToast("Erro ao sincronizar com o Firebase", /permission|insufficient/i.test(lastErrorMsg) ? `${errorCount} registo(s) recusado(s) pelas regras do Firebase (PERMISSION_DENIED). Verifique o estado da sua conta e as regras do firestore.rules.` : `${errorCount} registo(s) falharam ao sincronizar: ${lastErrorMsg.slice(0, 120)}`, "error", 7e3);
 	const activeRemaining = replayOps.filter((op) => !op.failedPermanent).length;
+	if (typeof window !== "undefined" && (syncedCount > 0 || errorCount > 0)) window.dispatchEvent(new CustomEvent("nkanga-sync-completed", { detail: {
+		syncedCount,
+		errorCount,
+		remaining: activeRemaining,
+		lastError: lastErrorMsg ? lastErrorMsg.slice(0, 160) : void 0
+	} }));
 	if (syncedCount > 0) {
 		lastSyncedAtValue = recordLastSyncedNow();
 		emitSyncToast(activeRemaining === 0 ? "Sincronização concluída no Firebase" : "Sincronização parcial concluída", activeRemaining === 0 ? `${syncedCount} registo(s) confirmado(s) e guardado(s) no Firebase.` : `${syncedCount} registo(s) guardado(s) no Firebase. ${activeRemaining} ainda protegido(s) na fila.`, activeRemaining === 0 ? "synced" : "queued");
-		if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("nkanga-sync-completed", { detail: {
-			syncedCount,
-			remaining: activeRemaining
-		} }));
 	} else if (isWeakNetworkValue && activeRemaining > 0) emitSyncToast("Rede fraca — dados protegidos na fila", `${activeRemaining} registo(s) continuam guardados offline e serão reenviados automaticamente.`, "offline", 4500);
 	syncStateValue = activeRemaining === 0 ? "synced" : "idle";
 	notify();
@@ -58569,14 +58595,17 @@ function ensureGlobalSyncListeners() {
 		else {
 			writeReplayBackupSync(replayOps);
 			flushOfflineReplayPersistence();
+			flushOfflineSnapshotWrites();
 		}
 	});
 	window.addEventListener("pagehide", () => {
 		writeReplayBackupSync(replayOps);
 		flushOfflineReplayPersistence();
+		flushOfflineSnapshotWrites();
 	});
 	window.addEventListener("beforeunload", () => {
 		writeReplayBackupSync(replayOps);
+		flushOfflineSnapshotWrites();
 	});
 	window.addEventListener("focus", tryAutoSync);
 	const navConnection = navigator.connection;
@@ -58621,33 +58650,48 @@ async function fastCommit(label, target, writePromise, options) {
 		updatedAt: now
 	}, ...queueItems]);
 	persistQueue();
-	let enrolledReplayId = null;
-	if (options?.fallbackReplay) enrolledReplayId = enqueueOfflineReplay(options.fallbackReplay, {
-		silentToast: true,
-		existingItemId: itemId,
-		skipAutoSync: online
+	const allFallbackOps = [];
+	if (options?.fallbackReplays && options.fallbackReplays.length > 0) allFallbackOps.push(...options.fallbackReplays);
+	else if (options?.fallbackReplay) allFallbackOps.push(options.fallbackReplay);
+	const enrolledReplayIds = [];
+	allFallbackOps.forEach((op, idx) => {
+		const enrolledId = enqueueOfflineReplay(op, {
+			silentToast: true,
+			...idx === 0 ? { existingItemId: itemId } : {},
+			skipAutoSync: online
+		});
+		enrolledReplayIds.push(enrolledId);
+		if (idx > 0) inFlightFastCommitIds.add(enrolledId);
 	});
 	inFlightFastCommitIds.add(itemId);
 	notify();
-	const confirmSettledSuccess = () => {
+	const clearEnrolledInFlight = () => {
 		inFlightFastCommitIds.delete(itemId);
-		if (enrolledReplayId) {
-			removeReplayOpConfirmed(enrolledReplayId);
-			enrolledReplayId = null;
+		for (const rId of enrolledReplayIds) inFlightFastCommitIds.delete(rId);
+	};
+	const confirmSettledSuccess = () => {
+		clearEnrolledInFlight();
+		for (const rId of enrolledReplayIds) {
+			removeReplayOpConfirmed(rId);
+			if (rId !== itemId) updateItemStatus(rId, "synced");
 		}
+		enrolledReplayIds.length = 0;
 		lastSyncedAtValue = recordLastSyncedNow();
 		updateItemStatus(itemId, "synced");
 	};
 	const handleSettledError = (err, wasOfflineOrTimedOut) => {
-		inFlightFastCommitIds.delete(itemId);
+		clearEnrolledInFlight();
 		const msg = err instanceof Error ? err.message : String(err);
 		if (isTransientNetworkError(err) || typeof navigator !== "undefined" && !navigator.onLine) {
 			isWeakNetworkValue = true;
 			updateItemStatus(itemId, "pending");
-			if (enrolledReplayId) updateReplayOpMetadata(enrolledReplayId, {
-				failedPermanent: false,
-				lastError: msg.slice(0, 160)
-			});
+			for (const rId of enrolledReplayIds) {
+				updateReplayOpMetadata(rId, {
+					failedPermanent: false,
+					lastError: msg.slice(0, 160)
+				});
+				if (rId !== itemId) updateItemStatus(rId, "pending");
+			}
 			scheduleAutoSync(2e3);
 			return {
 				treatedAsPending: true,
@@ -58655,10 +58699,13 @@ async function fastCommit(label, target, writePromise, options) {
 			};
 		}
 		const friendlyMsg = /permission|insufficient/i.test(msg) && !auth.currentUser ? "Sessão offline precisa de autenticação online para gravar no servidor." : msg.slice(0, 140);
-		if (enrolledReplayId) updateReplayOpMetadata(enrolledReplayId, {
-			failedPermanent: true,
-			lastError: friendlyMsg.slice(0, 160)
-		});
+		for (const rId of enrolledReplayIds) {
+			updateReplayOpMetadata(rId, {
+				failedPermanent: true,
+				lastError: friendlyMsg.slice(0, 160)
+			});
+			if (rId !== itemId) updateItemStatus(rId, "error", friendlyMsg.slice(0, 180));
+		}
 		updateItemStatus(itemId, "error", friendlyMsg.slice(0, 180));
 		if (wasOfflineOrTimedOut) emitSyncToast("Erro ao sincronizar", `${label}: ${friendlyMsg}`, "error", 7e3);
 		return {
@@ -61629,45 +61676,49 @@ var CommunicationsModule = ({ communications, currentUid, authorName, userRole, 
 				authorName: safeAuthor,
 				...cleanLocation ? { authorLocation: cleanLocation } : {}
 			};
-			if (!((typeof navigator === "undefined" || navigator.onLine) && Boolean(auth.currentUser))) enqueueOfflineReplay({
+			applyOptimisticCollectionCache("communications", (prev) => [{
+				id: commId,
+				...basePayload,
+				createdAt: { seconds: Math.floor(Date.now() / 1e3) }
+			}, ...prev.filter((item) => item.id !== commId)]);
+			const commReplay = {
 				label: `Comunicado: ${cleanTitle}`,
 				collectionName: "communications",
 				docId: commId,
 				opType: "set",
 				payload: basePayload,
 				timestampFields: ["createdAt"]
-			});
+			};
+			if (!((typeof navigator === "undefined" || navigator.onLine) && Boolean(auth.currentUser))) enqueueOfflineReplay(commReplay);
 			else await fastCommit(`Comunicado: ${cleanTitle}`, `communications/${commId}`, setDoc(doc(db, "communications", commId), {
 				...basePayload,
 				createdAt: serverTimestamp()
-			}));
-			applyOptimisticCollectionCache("communications", (prev) => [{
-				id: commId,
-				...basePayload,
-				createdAt: { seconds: Math.floor(Date.now() / 1e3) }
-			}, ...prev.filter((item) => item.id !== commId)]);
+			}), { fallbackReplay: commReplay });
 			setTitle("");
 			setBody("");
 			setPriority("normal");
 		} catch (error) {
-			setFormError(error instanceof Error && !error.message.includes("Firestore") ? error.message : "Não foi possível enviar o comunicado neste momento.");
-			handleFirestoreError(error, OperationType.CREATE, "communications");
+			console.error("Erro ao enviar comunicado:", error);
+			const errMsg = error instanceof Error ? error.message : String(error);
+			setFormError(/permission|insufficient/i.test(errMsg) ? "Permissão recusada ao enviar o comunicado." : "Não foi possível enviar o comunicado neste momento.");
 		} finally {
 			setSending(false);
 		}
 	};
 	const handleDelete = async (id) => {
 		try {
-			if (!((typeof navigator === "undefined" || navigator.onLine) && Boolean(auth.currentUser))) enqueueOfflineReplay({
+			applyOptimisticCollectionCache("communications", (prev) => prev.filter((item) => item.id !== id));
+			const delReplay = {
 				label: "Remover comunicado",
 				collectionName: "communications",
 				docId: id,
 				opType: "delete"
-			});
-			else await fastCommit("Remover comunicado", `communications/${id}`, deleteDoc(doc(db, "communications", id)));
-			applyOptimisticCollectionCache("communications", (prev) => prev.filter((item) => item.id !== id));
+			};
+			if (!((typeof navigator === "undefined" || navigator.onLine) && Boolean(auth.currentUser))) enqueueOfflineReplay(delReplay);
+			else await fastCommit("Remover comunicado", `communications/${id}`, deleteDoc(doc(db, "communications", id)), { fallbackReplay: delReplay });
 		} catch (error) {
-			handleFirestoreError(error, OperationType.DELETE, `communications/${id}`);
+			console.error("Erro ao remover comunicado:", error);
+			setFormError("Não foi possível remover o comunicado.");
 		}
 	};
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -62334,6 +62385,93 @@ function formatChronologicalSlicesText(rawText, fallbackDateLabel) {
 	const slices = parseChronologicalSlices(rawText, fallbackDateLabel);
 	if (slices.length <= 1 && !hasChronologicalMarkers(rawText)) return (rawText || "").trim();
 	return slices.map((s) => `[${s.displayDate}] ${s.text}`).join("\n\n");
+}
+function getFirestoreSecondsMs(ts) {
+	if (ts && typeof ts === "object" && "seconds" in ts) {
+		const sec = ts.seconds;
+		if (typeof sec === "number" && Number.isFinite(sec) && sec > 0) return sec * 1e3;
+	}
+	if (ts && typeof ts === "object" && "toMillis" in ts) try {
+		const ms = ts.toMillis();
+		if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) return ms;
+	} catch {
+		return 0;
+	}
+	return 0;
+}
+/**
+* Resolves a numeric epoch timestamp (ms) from a flexible date string (`YYYY-MM-DD`, `DD/MM/YYYY`, `Anos 1980`, etc.).
+* Returns 0 when no valid date is found.
+*/
+function resolveDateStringMs(raw) {
+	const key = normalizeDateToSortKey(raw);
+	if (key === "9999-99-99") return 0;
+	const parts = key.split("-");
+	const year = Number(parts[0]);
+	if (!Number.isFinite(year) || year < 1e3 || year > 2200) return 0;
+	const month = Number(parts[1]) || 1;
+	const day = Number(parts[2]) || 1;
+	const safeMonth = Math.max(1, Math.min(12, month));
+	const safeDay = Math.max(1, Math.min(28, day));
+	const ms = Date.UTC(year, safeMonth - 1, safeDay, 12, 0, 0);
+	return Number.isFinite(ms) ? ms : 0;
+}
+/**
+* Builds a single unified Home feed merging published posts, events, stories, and traditional remedies.
+* Strictly ordered newest at top -> oldest at bottom (reverse chronological).
+*/
+function buildUnifiedHomeFeed(input) {
+	const entries = [];
+	for (const item of input.posts) {
+		const refMs = resolveDateStringMs(item.referenceDate);
+		const createdMs = getFirestoreSecondsMs(item.createdAt);
+		entries.push({
+			kind: "post",
+			id: item.id,
+			key: `post:${item.id}`,
+			sortMs: createdMs || refMs,
+			displayDate: item.referenceDate,
+			item
+		});
+	}
+	for (const item of input.events) {
+		const dateMs = resolveDateStringMs(item.date);
+		const createdMs = getFirestoreSecondsMs(item.createdAt);
+		entries.push({
+			kind: "event",
+			id: item.id,
+			key: `event:${item.id}`,
+			sortMs: dateMs || createdMs,
+			displayDate: item.date,
+			item
+		});
+	}
+	for (const item of input.stories) {
+		const eraMs = resolveDateStringMs(item.eraOrDate);
+		const createdMs = getFirestoreSecondsMs(item.createdAt);
+		entries.push({
+			kind: "story",
+			id: item.id,
+			key: `story:${item.id}`,
+			sortMs: eraMs || createdMs,
+			displayDate: item.eraOrDate,
+			item
+		});
+	}
+	for (const item of input.remedies) {
+		const createdMs = getFirestoreSecondsMs(item.createdAt) || getFirestoreSecondsMs(item.updatedAt);
+		entries.push({
+			kind: "remedy",
+			id: item.id,
+			key: `remedy:${item.id}`,
+			sortMs: createdMs,
+			item
+		});
+	}
+	return entries.sort((a, b) => {
+		if (b.sortMs !== a.sortMs) return b.sortMs - a.sortMs;
+		return b.key.localeCompare(a.key);
+	});
 }
 // node_modules/@babel/runtime/helpers/esm/typeof.js
 function _typeof(o) {
@@ -81780,7 +81918,7 @@ function le() {
 	}, t.allowFsRead = void 0, t.loadImageFile = t.loadFile;
 }(E.API), function(e) {
 	function r() {
-		return (i.html2canvas ? Promise.resolve(i.html2canvas) : __vitePreload(() => import("./html2canvas-Gm1CZlis.js").then((m) => /* @__PURE__ */ __toESM(m.default)), [], import.meta.url)).catch(function(t) {
+		return (i.html2canvas ? Promise.resolve(i.html2canvas) : __vitePreload(() => import("./html2canvas-BJgMVKbG.js").then((m) => /* @__PURE__ */ __toESM(m.default)), [], import.meta.url)).catch(function(t) {
 			return Promise.reject(/* @__PURE__ */ new Error("Could not load html2canvas: " + t));
 		}).then(function(t) {
 			return t.default ? t.default : t;
@@ -82947,7 +83085,7 @@ function le() {
 		ignoreAnimation: !0,
 		ignoreDimensions: !0
 	}, d = this;
-	return (i.canvg ? Promise.resolve(i.canvg) : __vitePreload(() => import("./index.es-Cbk2cypi.js"), [], import.meta.url)).catch(function(t) {
+	return (i.canvg ? Promise.resolve(i.canvg) : __vitePreload(() => import("./index.es-C1Eaztrw.js"), [], import.meta.url)).catch(function(t) {
 		return Promise.reject(/* @__PURE__ */ new Error("Could not load canvg: " + t));
 	}).then(function(t) {
 		return t.default ? t.default : t;
@@ -90457,145 +90595,6 @@ async function generateMemberLineagePDF(memberInput, allMembersInput, contact, s
 		y = getLastTableY(doc, y);
 	}
 	const seenMemberPdfPhotoKeys = /* @__PURE__ */ new Set();
-	if (memberStories.length > 0) {
-		y = ensurePageSpace(doc, y, 24);
-		doc.setFont("helvetica", "bold");
-		doc.setFontSize(10.5);
-		doc.setTextColor(...DEEP_NAVY);
-		doc.text(`Histórias & Crónicas Associadas (${memberStories.length})`, 14, y);
-		y += 5;
-		for (let sIdx = 0; sIdx < memberStories.length; sIdx++) {
-			const st = memberStories[sIdx];
-			const edEntry = curatedEntriesMap?.get(`story:${st.id}`);
-			const stBanner = `História #${sIdx + 1} · ${st.eraOrDate} · ${st.category}${st.narrator ? ` · Narr.: ${st.narrator}` : ""}`;
-			doc.setFont("helvetica", "bold");
-			doc.setFontSize(8);
-			const stBannerLines = doc.splitTextToSize(stBanner, 174);
-			const stBannerH = Math.max(7.6, stBannerLines.length * 4.1 + 3.2);
-			y = ensurePageSpace(doc, y, stBannerH + 18);
-			doc.setFillColor(88, 28, 135);
-			doc.roundedRect(14, y, 182, stBannerH, 1.5, 1.5, "F");
-			doc.setTextColor(255, 255, 255);
-			stBannerLines.forEach((line, lIdx) => {
-				doc.text(line, 17, y + 4.9 + lIdx * 4.1);
-			});
-			y += stBannerH + 3.8;
-			const sTitleLines = doc.splitTextToSize(st.title, 180);
-			doc.setFont("helvetica", "bold");
-			doc.setFontSize(10.2);
-			doc.setTextColor(...TEXT_DARK);
-			y = writeWrappedParagraphLines(doc, sTitleLines, 14, y, 4.7);
-			y += 1;
-			const stBody = formatChronologicalSlicesText(st.body, st.eraOrDate);
-			if (stBody) {
-				doc.setFont("helvetica", "normal");
-				doc.setFontSize(9);
-				doc.setTextColor(...TEXT_DARK);
-				y = writeWrappedParagraphLines(doc, doc.splitTextToSize(stBody, 178), 14, y, 4.4);
-				y += 2;
-			}
-			const uniqueStoryPhotos = claimUniquePhotos(edEntry ? edEntry.photos.map((ph) => ({
-				url: ph.url,
-				caption: ph.caption || st.title
-			})) : st.approvedForOfficialDoc !== false ? (st.photos || []).map((ph) => ({
-				url: ph.url,
-				caption: ph.caption || st.title
-			})) : [], seenMemberPdfPhotoKeys);
-			if (uniqueStoryPhotos.length > 0) {
-				const readyStPhotos = (await Promise.all(uniqueStoryPhotos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null)))).map((photo, pIdx) => photo ? {
-					photo,
-					caption: uniqueStoryPhotos[pIdx].caption
-				} : null).filter((item) => item !== null);
-				if (readyStPhotos.length > 0) y = await renderPhotoGridPairs(doc, readyStPhotos, y);
-			}
-			doc.setDrawColor(226, 232, 240);
-			doc.line(14, y, 196, y);
-			y += 5;
-		}
-	}
-	if (orderedMatchedEvents.length > 0) {
-		const memberEventCommentsMap = await fetchEventCommentsMap(orderedMatchedEvents, options.eventCommentsByEvent);
-		y = ensurePageSpace(doc, y, 26);
-		doc.setFont("helvetica", "bold");
-		doc.setFontSize(10.5);
-		doc.setTextColor(...DEEP_NAVY);
-		doc.text(`Eventos Realizados & Mencionados — Detalhes Completos (${orderedMatchedEvents.length})`, 14, y);
-		y += 6;
-		for (let idx = 0; idx < orderedMatchedEvents.length; idx++) {
-			const ev = orderedMatchedEvents[idx];
-			const edEntry = curatedEntriesMap?.get(`event:${ev.id}`);
-			const evComments = edEntry ? edEntry.comments.map((c) => ({
-				authorName: c.authorName,
-				dateLabel: c.dateLabel || "",
-				text: c.text
-			})) : (memberEventCommentsMap[ev.id] || []).map((c) => ({
-				authorName: c.authorName,
-				dateLabel: formatCommentDateLabel(c.createdAt),
-				text: c.text
-			}));
-			const bannerText = `Evento #${idx + 1} · ${ev.date} · ${ev.eventType} · ${ev.location}${ev.visibility === "private_mentions" ? " · Privado (Mencionados)" : ""}`;
-			doc.setFont("helvetica", "bold");
-			doc.setFontSize(8);
-			const bannerLines = doc.splitTextToSize(bannerText, 174);
-			const bannerH = Math.max(7.8, bannerLines.length * 4.2 + 3.4);
-			y = ensurePageSpace(doc, y, bannerH + 22);
-			doc.setFillColor(...ev.isHistorical ? DEEP_NAVY : ROYAL_BLUE);
-			doc.roundedRect(14, y, 182, bannerH, 1.5, 1.5, "F");
-			doc.setTextColor(255, 255, 255);
-			bannerLines.forEach((line, lIdx) => {
-				doc.text(line, 17, y + 5 + lIdx * 4.2);
-			});
-			y += bannerH + 4;
-			const titleLines = doc.splitTextToSize(ev.title, 180);
-			doc.setFont("helvetica", "bold");
-			doc.setFontSize(10.5);
-			doc.setTextColor(...TEXT_DARK);
-			y = writeWrappedParagraphLines(doc, titleLines, 14, y, 4.8);
-			y += 1;
-			const formattedSummary = formatChronologicalSlicesText(ev.summary, ev.date) || "Sem descrição registada.";
-			doc.setFont("helvetica", "normal");
-			doc.setFontSize(9);
-			doc.setTextColor(...TEXT_DARK);
-			y = writeWrappedParagraphLines(doc, doc.splitTextToSize(formattedSummary, 178), 14, y, 4.4);
-			y += 2;
-			if (evComments.length > 0) {
-				y = ensurePageSpace(doc, y, 12);
-				doc.setFont("helvetica", "bold");
-				doc.setFontSize(8);
-				doc.setTextColor(...DEEP_NAVY);
-				doc.text(`Comentários do Evento (${evComments.length}):`, 14, y);
-				y += 4.5;
-				for (let cIdx = 0; cIdx < evComments.length; cIdx++) {
-					const c = evComments[cIdx];
-					const prefix = `${cIdx + 1}. ${c.authorName}${c.dateLabel ? ` (${c.dateLabel})` : ""}: `;
-					const commentLines = doc.splitTextToSize(`${prefix}${c.text}`, 174);
-					y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.1 + 3));
-					doc.setFont("helvetica", "normal");
-					doc.setFontSize(8.2);
-					doc.setTextColor(...TEXT_DARK);
-					y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4);
-					y += 1;
-				}
-			}
-			const uniqueEventPhotos = claimUniquePhotos(edEntry ? edEntry.photos.map((ph) => ({
-				url: ph.url,
-				caption: ph.caption || ev.title
-			})) : (ev.approvedForOfficialDoc !== false || ev.visibility === "private_mentions") && ev.imageUrls?.length ? ev.imageUrls.map((url, pIdx) => ({
-				url,
-				caption: ev.photoCaptions?.[pIdx]?.trim() || ev.title
-			})) : [], seenMemberPdfPhotoKeys);
-			if (uniqueEventPhotos.length > 0) {
-				const readyEvPhotos = (await Promise.all(uniqueEventPhotos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null)))).map((photo, pIdx) => photo ? {
-					photo,
-					caption: uniqueEventPhotos[pIdx].caption
-				} : null).filter((item) => item !== null);
-				if (readyEvPhotos.length > 0) y = await renderPhotoGridPairs(doc, readyEvPhotos, y);
-			}
-			doc.setDrawColor(226, 232, 240);
-			doc.line(14, y, 196, y);
-			y += 5;
-		}
-	}
 	const effectivePosts = curatedEntriesMap ? orderedTaggedPosts.filter((p) => curatedEntriesMap.has(`post:${p.id}`)).map((p) => {
 		const ed = curatedEntriesMap.get(`post:${p.id}`);
 		return {
@@ -90605,100 +90604,224 @@ async function generateMemberLineagePDF(memberInput, allMembersInput, contact, s
 			referenceDate: ed.date !== "Sem data" ? ed.date : p.referenceDate
 		};
 	}) : orderedTaggedPosts;
-	if (effectivePosts.length > 0) {
-		const memberPostCommentsMap = await fetchPostCommentsMap(effectivePosts, options.postCommentsByPost);
+	const [memberEventCommentsMap, memberPostCommentsMap] = await Promise.all([orderedMatchedEvents.length > 0 ? fetchEventCommentsMap(orderedMatchedEvents, options.eventCommentsByEvent) : Promise.resolve({}), effectivePosts.length > 0 ? fetchPostCommentsMap(effectivePosts, options.postCommentsByPost) : Promise.resolve({})]);
+	const unifiedMemberEntries = [
+		...memberStories.map((item) => ({
+			kind: "story",
+			sortDate: item.eraOrDate || "9999-99-99",
+			item
+		})),
+		...orderedMatchedEvents.map((item) => ({
+			kind: "event",
+			sortDate: item.date || "9999-99-99",
+			item
+		})),
+		...effectivePosts.map((item) => ({
+			kind: "post",
+			sortDate: getPostSortDate(item),
+			item
+		}))
+	].sort((a, b) => compareDateAsc(a.sortDate, b.sortDate));
+	if (unifiedMemberEntries.length > 0) {
 		y = ensurePageSpace(doc, y, 26);
 		doc.setFont("helvetica", "bold");
 		doc.setFontSize(10.5);
 		doc.setTextColor(...DEEP_NAVY);
-		doc.text(`Publicações & Menções Associadas (Mais Antigo -> Mais Novo · ${effectivePosts.length})`, 14, y);
+		doc.text(`Acontecimentos em Ordem Cronológica — Detalhes Completos (Mais Antigo -> Mais Novo · ${unifiedMemberEntries.length})`, 14, y);
 		y += 6;
-		for (let idx = 0; idx < effectivePosts.length; idx++) {
-			const p = effectivePosts[idx];
-			const edEntry = curatedEntriesMap?.get(`post:${p.id}`);
-			const rawComments = memberPostCommentsMap[p.id] || [];
-			const pComments = edEntry ? edEntry.comments.map((c) => ({
-				id: c.id,
-				authorName: c.authorName,
-				text: c.text,
-				dateLabel: c.dateLabel || ""
-			})) : rawComments.map((c) => ({
-				id: c.id,
-				authorName: c.authorName,
-				text: c.text,
-				dateLabel: formatCommentDateLabel(c.createdAt)
-			}));
-			const sortDate = getPostSortDate(p);
-			const dateLabel = edEntry?.date || (sortDate !== "9999-99-99" ? sortDate : "Sem data");
-			const bannerText = `Publicação #${idx + 1} · ${dateLabel} · ${p.authorName}${p.visibility === "private_mentions" ? " · Privada (Mencionados)" : p.approvedForOfficialDoc ? " · Aprovada Dossier Oficial" : ""}`;
-			doc.setFont("helvetica", "bold");
-			doc.setFontSize(8);
-			const bannerLines = doc.splitTextToSize(bannerText, 174);
-			const bannerH = Math.max(7.8, bannerLines.length * 4.2 + 3.4);
-			y = ensurePageSpace(doc, y, bannerH + 22);
-			doc.setFillColor(...p.approvedForOfficialDoc ? DEEP_NAVY : ROYAL_BLUE);
-			doc.roundedRect(14, y, 182, bannerH, 1.5, 1.5, "F");
-			doc.setTextColor(255, 255, 255);
-			bannerLines.forEach((line, lIdx) => {
-				doc.text(line, 17, y + 5 + lIdx * 4.2);
-			});
-			y += bannerH + 4;
-			const postTitle = p.title?.trim() || `Publicação de ${p.authorName}`;
-			const titleLines = doc.splitTextToSize(postTitle, 180);
-			doc.setFont("helvetica", "bold");
-			doc.setFontSize(10.5);
-			doc.setTextColor(...TEXT_DARK);
-			y = writeWrappedParagraphLines(doc, titleLines, 14, y, 4.8);
-			y += 1;
-			const formattedPostBody = formatChronologicalSlicesText(p.content?.trim() || "Sem descrição.", dateLabel !== "Sem data" ? dateLabel : void 0);
-			doc.setFont("helvetica", "normal");
-			doc.setFontSize(9);
-			doc.setTextColor(...TEXT_DARK);
-			y = writeWrappedParagraphLines(doc, doc.splitTextToSize(formattedPostBody, 178), 14, y, 4.4);
-			y += 2;
-			y = ensurePageSpace(doc, y, 12);
-			doc.setFillColor(248, 250, 252);
-			doc.setDrawColor(226, 232, 240);
-			doc.roundedRect(14, y, 182, 6.8, 1.2, 1.2, "FD");
-			doc.setFont("helvetica", "bold");
-			doc.setFontSize(8);
-			doc.setTextColor(...DEEP_NAVY);
-			doc.text(`Comentários (${pComments.length})`, 17, y + 4.6);
-			y += 10;
-			if (pComments.length === 0) {
-				doc.setFont("helvetica", "italic");
+		for (let uIdx = 0; uIdx < unifiedMemberEntries.length; uIdx++) {
+			const entry = unifiedMemberEntries[uIdx];
+			if (entry.kind === "story") {
+				const st = entry.item;
+				const edEntry = curatedEntriesMap?.get(`story:${st.id}`);
+				const stBanner = `Registo #${uIdx + 1} · ${st.eraOrDate} · História (${st.category})${st.narrator ? ` · Narr.: ${st.narrator}` : ""}`;
+				doc.setFont("helvetica", "bold");
 				doc.setFontSize(8);
-				doc.setTextColor(...TEXT_MUTED);
-				doc.text("Sem comentários registados nesta publicação.", 17, y);
-				y += 5;
-			} else {
-				for (let cIdx = 0; cIdx < pComments.length; cIdx++) {
-					const c = pComments[cIdx];
-					const prefix = `${cIdx + 1}. ${c.authorName}${c.dateLabel ? ` (${c.dateLabel})` : ""}: `;
-					const commentLines = doc.splitTextToSize(`${prefix}${c.text}`, 174);
-					y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.1 + 3));
-					doc.setFont("helvetica", "normal");
-					doc.setFontSize(8.2);
-					doc.setTextColor(...TEXT_DARK);
-					y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4);
-					y += 1;
-				}
+				const stBannerLines = doc.splitTextToSize(stBanner, 174);
+				const stBannerH = Math.max(7.6, stBannerLines.length * 4.1 + 3.2);
+				y = ensurePageSpace(doc, y, stBannerH + 18);
+				doc.setFillColor(88, 28, 135);
+				doc.roundedRect(14, y, 182, stBannerH, 1.5, 1.5, "F");
+				doc.setTextColor(255, 255, 255);
+				stBannerLines.forEach((line, lIdx) => {
+					doc.text(line, 17, y + 4.9 + lIdx * 4.1);
+				});
+				y += stBannerH + 3.8;
+				const sTitleLines = doc.splitTextToSize(st.title, 180);
+				doc.setFont("helvetica", "bold");
+				doc.setFontSize(10.2);
+				doc.setTextColor(...TEXT_DARK);
+				y = writeWrappedParagraphLines(doc, sTitleLines, 14, y, 4.7);
 				y += 1;
-			}
-			const rawPostUrls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
-			const uniquePostPhotos = claimUniquePhotos(edEntry ? edEntry.photos.map((ph) => ({
-				url: ph.url,
-				caption: ph.caption || postTitle
-			})) : p.approvedForOfficialDoc || p.visibility === "private_mentions" ? rawPostUrls.map((url, pIdx) => ({
-				url,
-				caption: p.photoCaptions?.[pIdx]?.trim() || p.title?.trim() || formatChronologicalSlicesText(p.content) || `Publicação de ${p.authorName}`
-			})) : [], seenMemberPdfPhotoKeys);
-			if (uniquePostPhotos.length > 0) {
-				const readyPoPhotos = (await Promise.all(uniquePostPhotos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null)))).map((photo, pIdx) => photo ? {
-					photo,
-					caption: uniquePostPhotos[pIdx].caption
-				} : null).filter((item) => item !== null);
-				if (readyPoPhotos.length > 0) y = await renderPhotoGridPairs(doc, readyPoPhotos, y);
+				const stBody = formatChronologicalSlicesText(st.body, st.eraOrDate);
+				if (stBody) {
+					doc.setFont("helvetica", "normal");
+					doc.setFontSize(9);
+					doc.setTextColor(...TEXT_DARK);
+					y = writeWrappedParagraphLines(doc, doc.splitTextToSize(stBody, 178), 14, y, 4.4);
+					y += 2;
+				}
+				const uniqueStoryPhotos = claimUniquePhotos(edEntry ? edEntry.photos.map((ph) => ({
+					url: ph.url,
+					caption: ph.caption || st.title
+				})) : st.approvedForOfficialDoc !== false ? (st.photos || []).map((ph) => ({
+					url: ph.url,
+					caption: ph.caption || st.title
+				})) : [], seenMemberPdfPhotoKeys);
+				if (uniqueStoryPhotos.length > 0) {
+					const readyStPhotos = (await Promise.all(uniqueStoryPhotos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null)))).map((photo, pIdx) => photo ? {
+						photo,
+						caption: uniqueStoryPhotos[pIdx].caption
+					} : null).filter((item) => item !== null);
+					if (readyStPhotos.length > 0) y = await renderPhotoGridPairs(doc, readyStPhotos, y);
+				}
+			} else if (entry.kind === "event") {
+				const ev = entry.item;
+				const edEntry = curatedEntriesMap?.get(`event:${ev.id}`);
+				const evComments = edEntry ? edEntry.comments.map((c) => ({
+					authorName: c.authorName,
+					dateLabel: c.dateLabel || "",
+					text: c.text
+				})) : (memberEventCommentsMap[ev.id] || []).map((c) => ({
+					authorName: c.authorName,
+					dateLabel: formatCommentDateLabel(c.createdAt),
+					text: c.text
+				}));
+				const bannerText = `Registo #${uIdx + 1} · ${ev.date} · Evento (${ev.eventType}) · ${ev.location}${ev.visibility === "private_mentions" ? " · Privado (Mencionados)" : ""}`;
+				doc.setFont("helvetica", "bold");
+				doc.setFontSize(8);
+				const bannerLines = doc.splitTextToSize(bannerText, 174);
+				const bannerH = Math.max(7.8, bannerLines.length * 4.2 + 3.4);
+				y = ensurePageSpace(doc, y, bannerH + 22);
+				doc.setFillColor(...ev.isHistorical ? DEEP_NAVY : ROYAL_BLUE);
+				doc.roundedRect(14, y, 182, bannerH, 1.5, 1.5, "F");
+				doc.setTextColor(255, 255, 255);
+				bannerLines.forEach((line, lIdx) => {
+					doc.text(line, 17, y + 5 + lIdx * 4.2);
+				});
+				y += bannerH + 4;
+				const titleLines = doc.splitTextToSize(ev.title, 180);
+				doc.setFont("helvetica", "bold");
+				doc.setFontSize(10.5);
+				doc.setTextColor(...TEXT_DARK);
+				y = writeWrappedParagraphLines(doc, titleLines, 14, y, 4.8);
+				y += 1;
+				const formattedSummary = formatChronologicalSlicesText(ev.summary, ev.date) || "Sem descrição registada.";
+				doc.setFont("helvetica", "normal");
+				doc.setFontSize(9);
+				doc.setTextColor(...TEXT_DARK);
+				y = writeWrappedParagraphLines(doc, doc.splitTextToSize(formattedSummary, 178), 14, y, 4.4);
+				y += 2;
+				if (evComments.length > 0) {
+					y = ensurePageSpace(doc, y, 12);
+					doc.setFont("helvetica", "bold");
+					doc.setFontSize(8);
+					doc.setTextColor(...DEEP_NAVY);
+					doc.text(`Comentários do Evento (${evComments.length}):`, 14, y);
+					y += 4.5;
+					for (let cIdx = 0; cIdx < evComments.length; cIdx++) {
+						const c = evComments[cIdx];
+						const prefix = `${cIdx + 1}. ${c.authorName}${c.dateLabel ? ` (${c.dateLabel})` : ""}: `;
+						const commentLines = doc.splitTextToSize(`${prefix}${c.text}`, 174);
+						y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.1 + 3));
+						doc.setFont("helvetica", "normal");
+						doc.setFontSize(8.2);
+						doc.setTextColor(...TEXT_DARK);
+						y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4);
+						y += 1;
+					}
+				}
+				const uniqueEventPhotos = claimUniquePhotos(edEntry ? edEntry.photos.map((ph) => ({
+					url: ph.url,
+					caption: ph.caption || ev.title
+				})) : (ev.approvedForOfficialDoc !== false || ev.visibility === "private_mentions") && ev.imageUrls?.length ? ev.imageUrls.map((url, pIdx) => ({
+					url,
+					caption: ev.photoCaptions?.[pIdx]?.trim() || ev.title
+				})) : [], seenMemberPdfPhotoKeys);
+				if (uniqueEventPhotos.length > 0) {
+					const readyEvPhotos = (await Promise.all(uniqueEventPhotos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null)))).map((photo, pIdx) => photo ? {
+						photo,
+						caption: uniqueEventPhotos[pIdx].caption
+					} : null).filter((item) => item !== null);
+					if (readyEvPhotos.length > 0) y = await renderPhotoGridPairs(doc, readyEvPhotos, y);
+				}
+			} else {
+				const p = entry.item;
+				const edEntry = curatedEntriesMap?.get(`post:${p.id}`);
+				const rawComments = memberPostCommentsMap[p.id] || [];
+				const pComments = edEntry ? edEntry.comments.map((c) => ({
+					id: c.id,
+					authorName: c.authorName,
+					text: c.text,
+					dateLabel: c.dateLabel || ""
+				})) : rawComments.map((c) => ({
+					id: c.id,
+					authorName: c.authorName,
+					text: c.text,
+					dateLabel: formatCommentDateLabel(c.createdAt)
+				}));
+				const sortDate = getPostSortDate(p);
+				const dateLabel = edEntry?.date || (sortDate !== "9999-99-99" ? sortDate : "Sem data");
+				const bannerText = `Registo #${uIdx + 1} · ${dateLabel} · Publicação (${p.authorName})${p.visibility === "private_mentions" ? " · Privada (Mencionados)" : p.approvedForOfficialDoc ? " · Aprovada Dossier Oficial" : ""}`;
+				doc.setFont("helvetica", "bold");
+				doc.setFontSize(8);
+				const bannerLines = doc.splitTextToSize(bannerText, 174);
+				const bannerH = Math.max(7.8, bannerLines.length * 4.2 + 3.4);
+				y = ensurePageSpace(doc, y, bannerH + 22);
+				doc.setFillColor(...p.approvedForOfficialDoc ? DEEP_NAVY : ROYAL_BLUE);
+				doc.roundedRect(14, y, 182, bannerH, 1.5, 1.5, "F");
+				doc.setTextColor(255, 255, 255);
+				bannerLines.forEach((line, lIdx) => {
+					doc.text(line, 17, y + 5 + lIdx * 4.2);
+				});
+				y += bannerH + 4;
+				const postTitle = p.title?.trim() || `Publicação de ${p.authorName}`;
+				const titleLines = doc.splitTextToSize(postTitle, 180);
+				doc.setFont("helvetica", "bold");
+				doc.setFontSize(10.5);
+				doc.setTextColor(...TEXT_DARK);
+				y = writeWrappedParagraphLines(doc, titleLines, 14, y, 4.8);
+				y += 1;
+				const formattedPostBody = formatChronologicalSlicesText(p.content?.trim() || "Sem descrição.", dateLabel !== "Sem data" ? dateLabel : void 0);
+				doc.setFont("helvetica", "normal");
+				doc.setFontSize(9);
+				doc.setTextColor(...TEXT_DARK);
+				y = writeWrappedParagraphLines(doc, doc.splitTextToSize(formattedPostBody, 178), 14, y, 4.4);
+				y += 2;
+				if (pComments.length > 0) {
+					y = ensurePageSpace(doc, y, 12);
+					doc.setFont("helvetica", "bold");
+					doc.setFontSize(8);
+					doc.setTextColor(...DEEP_NAVY);
+					doc.text(`Comentários (${pComments.length}):`, 14, y);
+					y += 4.5;
+					for (let cIdx = 0; cIdx < pComments.length; cIdx++) {
+						const c = pComments[cIdx];
+						const prefix = `${cIdx + 1}. ${c.authorName}${c.dateLabel ? ` (${c.dateLabel})` : ""}: `;
+						const commentLines = doc.splitTextToSize(`${prefix}${c.text}`, 174);
+						y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.1 + 3));
+						doc.setFont("helvetica", "normal");
+						doc.setFontSize(8.2);
+						doc.setTextColor(...TEXT_DARK);
+						y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4);
+						y += 1;
+					}
+				}
+				const rawPostUrls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
+				const uniquePostPhotos = claimUniquePhotos(edEntry ? edEntry.photos.map((ph) => ({
+					url: ph.url,
+					caption: ph.caption || postTitle
+				})) : p.approvedForOfficialDoc || p.visibility === "private_mentions" ? rawPostUrls.map((url, pIdx) => ({
+					url,
+					caption: p.photoCaptions?.[pIdx]?.trim() || p.title?.trim() || formatChronologicalSlicesText(p.content) || `Publicação de ${p.authorName}`
+				})) : [], seenMemberPdfPhotoKeys);
+				if (uniquePostPhotos.length > 0) {
+					const readyPoPhotos = (await Promise.all(uniquePostPhotos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null)))).map((photo, pIdx) => photo ? {
+						photo,
+						caption: uniquePostPhotos[pIdx].caption
+					} : null).filter((item) => item !== null);
+					if (readyPoPhotos.length > 0) y = await renderPhotoGridPairs(doc, readyPoPhotos, y);
+				}
 			}
 			doc.setDrawColor(226, 232, 240);
 			doc.line(14, y, 196, y);
@@ -91808,135 +91931,153 @@ async function buildUnifiedHistoricalOfficialPDF(events, documents, settings, op
 		doc.text(st.val, sx + 3.5, y + 12);
 	});
 	y += 22;
+	const unifiedDossierEntries = [
+		...sortedEvents.map((item) => ({
+			kind: "event",
+			sortDate: item.date || "9999-99-99",
+			item
+		})),
+		...sortedStories.map((item) => ({
+			kind: "story",
+			sortDate: item.eraOrDate || "9999-99-99",
+			item
+		})),
+		...approvedDocs.map((item) => ({
+			kind: "doc",
+			sortDate: item.issueDate || "9999-99-99",
+			item
+		})),
+		...approvedMemberDocs.map((item) => ({
+			kind: "mdoc",
+			sortDate: item.docDate || "9999-99-99",
+			item
+		})),
+		...approvedPosts.map((item) => ({
+			kind: "post",
+			sortDate: getPostSortDate(item),
+			item
+		}))
+	].sort((a, b) => compareDateAsc(a.sortDate, b.sortDate));
 	y = ensurePageSpace(doc, y, 22);
 	doc.setFont("helvetica", "bold");
 	doc.setFontSize(11.5);
 	doc.setTextColor(...DEEP_NAVY);
-	doc.text(`1. Cronologia de Eventos & Acontecimentos (Mais Antigo -> Mais Novo · ${sortedEvents.length})`, 14, y);
+	doc.text(`1. Cronologia Unificada de Acontecimentos (Mais Antigo -> Mais Novo · ${unifiedDossierEntries.length})`, 14, y);
 	y += 6;
-	if (sortedEvents.length === 0) {
+	if (unifiedDossierEntries.length === 0) {
 		doc.setFont("helvetica", "italic");
 		doc.setFontSize(9);
 		doc.setTextColor(...TEXT_MUTED);
-		doc.text("Nenhum evento ou marco histórico registado até ao momento.", 14, y);
+		doc.text("Nenhum acontecimento, história, ata ou publicação registada até ao momento.", 14, y);
 		y += 8;
-	} else for (let idx = 0; idx < sortedEvents.length; idx++) {
-		const ev = sortedEvents[idx];
-		const edEntry = curatedEntriesMap?.get(`event:${ev.id}`);
-		const evComments = edEntry ? edEntry.comments.map((c) => ({
-			authorName: c.authorName,
-			dateStr: c.dateLabel || "",
-			text: c.text
-		})) : (eventCommentsMap[ev.id] || []).map((c) => ({
-			authorName: c.authorName,
-			dateStr: formatCommentDateLabel(c.createdAt),
-			text: c.text
-		}));
-		const evStatusLabel = ev.isHistorical ? "Marco Histórico" : ev.eventStatus === "planned" ? "Planeado" : "Realizado";
-		const bannerColor = ev.isHistorical ? DEEP_NAVY : ROYAL_BLUE;
-		const metaBanner = `Evento #${idx + 1} · ${ev.date} · ${evStatusLabel} · ${ev.eventType} · ${ev.location}`;
-		doc.setFont("helvetica", "bold");
-		doc.setFontSize(8.2);
-		const metaBannerLines = doc.splitTextToSize(metaBanner, 174);
-		const metaBannerH = Math.max(8.2, metaBannerLines.length * 4.3 + 3.6);
-		y = ensurePageSpace(doc, y, metaBannerH + 26);
-		doc.setFillColor(...bannerColor);
-		doc.roundedRect(14, y, 182, metaBannerH, 1.5, 1.5, "F");
-		doc.setTextColor(255, 255, 255);
-		metaBannerLines.forEach((line, lIdx) => {
-			doc.text(line, 17, y + 5.2 + lIdx * 4.3);
-		});
-		y += metaBannerH + 4.3;
-		const titleLines = doc.splitTextToSize(ev.title, 180);
-		doc.setFont("helvetica", "bold");
-		doc.setFontSize(11);
-		doc.setTextColor(...TEXT_DARK);
-		y = writeWrappedParagraphLines(doc, titleLines, 14, y, 5);
-		y += 1;
-		const formattedEventSummary = formatChronologicalSlicesText(ev.summary?.trim(), ev.date) || "Sem descrição adicional registada.";
-		doc.setFont("helvetica", "normal");
-		doc.setFontSize(9.2);
-		doc.setTextColor(...TEXT_DARK);
-		y = writeWrappedParagraphLines(doc, doc.splitTextToSize(formattedEventSummary, 178), 14, y, 4.5);
-		y += 2.5;
-		y = ensurePageSpace(doc, y, 14);
-		doc.setFillColor(248, 250, 252);
-		doc.setDrawColor(226, 232, 240);
-		doc.roundedRect(14, y, 182, 7, 1.2, 1.2, "FD");
-		doc.setFont("helvetica", "bold");
-		doc.setFontSize(8.2);
-		doc.setTextColor(...DEEP_NAVY);
-		doc.text(`Comentários do Evento (${evComments.length})`, 17, y + 4.8);
-		y += 10.5;
-		if (evComments.length === 0) {
-			doc.setFont("helvetica", "italic");
+	} else for (let uIdx = 0; uIdx < unifiedDossierEntries.length; uIdx++) {
+		const entry = unifiedDossierEntries[uIdx];
+		if (entry.kind === "event") {
+			const ev = entry.item;
+			const edEntry = curatedEntriesMap?.get(`event:${ev.id}`);
+			const evComments = edEntry ? edEntry.comments.map((c) => ({
+				authorName: c.authorName,
+				dateStr: c.dateLabel || "",
+				text: c.text
+			})) : (eventCommentsMap[ev.id] || []).map((c) => ({
+				authorName: c.authorName,
+				dateStr: formatCommentDateLabel(c.createdAt),
+				text: c.text
+			}));
+			const evStatusLabel = ev.isHistorical ? "Marco Histórico" : ev.eventStatus === "planned" ? "Planeado" : "Realizado";
+			const bannerColor = ev.isHistorical ? DEEP_NAVY : ROYAL_BLUE;
+			const metaBanner = `Acontecimento #${uIdx + 1} · ${ev.date} · ${evStatusLabel} · ${ev.eventType} · ${ev.location}`;
+			doc.setFont("helvetica", "bold");
 			doc.setFontSize(8.2);
-			doc.setTextColor(...TEXT_MUTED);
-			doc.text("Sem comentários registados neste evento.", 17, y);
-			y += 5.5;
-		} else {
-			for (let cIdx = 0; cIdx < evComments.length; cIdx++) {
-				const c = evComments[cIdx];
-				const authorPrefix = `${cIdx + 1}. ${c.authorName}${c.dateStr ? ` (${c.dateStr})` : ""}: `;
-				const commentLines = doc.splitTextToSize(`${authorPrefix}${c.text}`, 174);
-				y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.2 + 3));
-				doc.setFont("helvetica", "normal");
-				doc.setFontSize(8.4);
-				doc.setTextColor(...TEXT_DARK);
-				y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4.1);
-				y += 1;
-			}
-			y += 1.5;
-		}
-		const uniqueEventInline = claimUniquePhotos(edEntry ? edEntry.photos.map((ph) => ({
-			url: ph.url,
-			caption: ph.caption || `${ev.title} (${ev.date})`
-		})) : ev.approvedForOfficialDoc !== false ? (ev.imageUrls || []).map((url, pIdx) => ({
-			url,
-			caption: ev.photoCaptions?.[pIdx]?.trim() || `Fotografia ${pIdx + 1} · ${ev.title} (${ev.date})`
-		})) : [], seenUnifiedPhotoKeys);
-		const selectedEventInline = uniqueEventInline.length > maxPhotosPerItem ? uniqueEventInline.slice(0, maxPhotosPerItem) : uniqueEventInline;
-		const omittedEventPhotos = Math.max(0, uniqueEventInline.length - selectedEventInline.length);
-		if (selectedEventInline.length > 0) {
-			const readyPhotos = (await Promise.all(selectedEventInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null)))).map((photo, pIdx) => photo ? {
-				photo,
-				caption: selectedEventInline[pIdx].caption
-			} : null).filter((item) => item !== null);
-			if (readyPhotos.length > 0) {
-				y = ensurePageSpace(doc, y, 16);
-				doc.setFont("helvetica", "bold");
-				doc.setFontSize(8.5);
-				doc.setTextColor(...ROYAL_BLUE);
-				doc.text(isOfficialDocument ? `Fotografias Selecionadas (${readyPhotos.length} de ${uniqueEventInline.length} · Documento Oficial):` : `Fotografias do Evento (${readyPhotos.length}):`, 14, y);
-				y += 4;
-				y = await renderPhotoGridPairs(doc, readyPhotos, y);
-			}
-			if (omittedEventPhotos > 0) {
-				y = ensurePageSpace(doc, y, 7);
+			const metaBannerLines = doc.splitTextToSize(metaBanner, 174);
+			const metaBannerH = Math.max(8.2, metaBannerLines.length * 4.3 + 3.6);
+			y = ensurePageSpace(doc, y, metaBannerH + 26);
+			doc.setFillColor(...bannerColor);
+			doc.roundedRect(14, y, 182, metaBannerH, 1.5, 1.5, "F");
+			doc.setTextColor(255, 255, 255);
+			metaBannerLines.forEach((line, lIdx) => {
+				doc.text(line, 17, y + 5.2 + lIdx * 4.3);
+			});
+			y += metaBannerH + 4.3;
+			const titleLines = doc.splitTextToSize(ev.title, 180);
+			doc.setFont("helvetica", "bold");
+			doc.setFontSize(11);
+			doc.setTextColor(...TEXT_DARK);
+			y = writeWrappedParagraphLines(doc, titleLines, 14, y, 5);
+			y += 1;
+			const formattedEventSummary = formatChronologicalSlicesText(ev.summary?.trim(), ev.date) || "Sem descrição adicional registada.";
+			doc.setFont("helvetica", "normal");
+			doc.setFontSize(9.2);
+			doc.setTextColor(...TEXT_DARK);
+			y = writeWrappedParagraphLines(doc, doc.splitTextToSize(formattedEventSummary, 178), 14, y, 4.5);
+			y += 2.5;
+			y = ensurePageSpace(doc, y, 14);
+			doc.setFillColor(248, 250, 252);
+			doc.setDrawColor(226, 232, 240);
+			doc.roundedRect(14, y, 182, 7, 1.2, 1.2, "FD");
+			doc.setFont("helvetica", "bold");
+			doc.setFontSize(8.2);
+			doc.setTextColor(...DEEP_NAVY);
+			doc.text(`Comentários do Evento (${evComments.length})`, 17, y + 4.8);
+			y += 10.5;
+			if (evComments.length === 0) {
 				doc.setFont("helvetica", "italic");
-				doc.setFontSize(7.8);
+				doc.setFontSize(8.2);
 				doc.setTextColor(...TEXT_MUTED);
-				doc.text(`Nota: Documento Oficial apresenta apenas as 2 primeiras fotografias (+${omittedEventPhotos} disponíveis no Dossiê Histórico Completo).`, 14, y);
-				y += 4.5;
+				doc.text("Sem comentários registados neste evento.", 17, y);
+				y += 5.5;
+			} else {
+				for (let cIdx = 0; cIdx < evComments.length; cIdx++) {
+					const c = evComments[cIdx];
+					const authorPrefix = `${cIdx + 1}. ${c.authorName}${c.dateStr ? ` (${c.dateStr})` : ""}: `;
+					const commentLines = doc.splitTextToSize(`${authorPrefix}${c.text}`, 174);
+					y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.2 + 3));
+					doc.setFont("helvetica", "normal");
+					doc.setFontSize(8.4);
+					doc.setTextColor(...TEXT_DARK);
+					y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4.1);
+					y += 1;
+				}
+				y += 1.5;
 			}
-		}
-		doc.setDrawColor(226, 232, 240);
-		doc.line(14, y, 196, y);
-		y += 6;
-	}
-	if (sortedStories.length > 0) {
-		y = ensurePageSpace(doc, y, 26);
-		doc.setFont("helvetica", "bold");
-		doc.setFontSize(11.5);
-		doc.setTextColor(...DEEP_NAVY);
-		doc.text(`2. Histórias & Memória Oral da Família (Mais Antigo -> Mais Novo · ${sortedStories.length})`, 14, y);
-		y += 6;
-		for (let sIdx = 0; sIdx < sortedStories.length; sIdx++) {
-			const s = sortedStories[sIdx];
+			const uniqueEventInline = claimUniquePhotos(edEntry ? edEntry.photos.map((ph) => ({
+				url: ph.url,
+				caption: ph.caption || `${ev.title} (${ev.date})`
+			})) : ev.approvedForOfficialDoc !== false ? (ev.imageUrls || []).map((url, pIdx) => ({
+				url,
+				caption: ev.photoCaptions?.[pIdx]?.trim() || `Fotografia ${pIdx + 1} · ${ev.title} (${ev.date})`
+			})) : [], seenUnifiedPhotoKeys);
+			const selectedEventInline = uniqueEventInline.length > maxPhotosPerItem ? uniqueEventInline.slice(0, maxPhotosPerItem) : uniqueEventInline;
+			const omittedEventPhotos = Math.max(0, uniqueEventInline.length - selectedEventInline.length);
+			if (selectedEventInline.length > 0) {
+				const readyPhotos = (await Promise.all(selectedEventInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null)))).map((photo, pIdx) => photo ? {
+					photo,
+					caption: selectedEventInline[pIdx].caption
+				} : null).filter((item) => item !== null);
+				if (readyPhotos.length > 0) {
+					y = ensurePageSpace(doc, y, 16);
+					doc.setFont("helvetica", "bold");
+					doc.setFontSize(8.5);
+					doc.setTextColor(...ROYAL_BLUE);
+					doc.text(isOfficialDocument ? `Fotografias Selecionadas (${readyPhotos.length} de ${uniqueEventInline.length} · Documento Oficial):` : `Fotografias do Evento (${readyPhotos.length}):`, 14, y);
+					y += 4;
+					y = await renderPhotoGridPairs(doc, readyPhotos, y);
+				}
+				if (omittedEventPhotos > 0) {
+					y = ensurePageSpace(doc, y, 7);
+					doc.setFont("helvetica", "italic");
+					doc.setFontSize(7.8);
+					doc.setTextColor(...TEXT_MUTED);
+					doc.text(`Nota: Documento Oficial apresenta apenas as 2 primeiras fotografias (+${omittedEventPhotos} disponíveis no Dossiê Histórico Completo).`, 14, y);
+					y += 4.5;
+				}
+			}
+		} else if (entry.kind === "story") {
+			const s = entry.item;
 			const storyMeta = [
-				`História #${sIdx + 1}`,
+				`Acontecimento #${uIdx + 1}`,
 				s.eraOrDate,
-				s.category,
+				`História (${s.category})`,
 				s.narrator ? `Narr.: ${s.narrator}` : null,
 				s.village || s.location
 			].filter(Boolean).join(" · ");
@@ -91994,106 +92135,61 @@ async function buildUnifiedHistoricalOfficialPDF(events, documents, settings, op
 					y += 4.5;
 				}
 			}
-			doc.setDrawColor(226, 232, 240);
-			doc.line(14, y, 196, y);
-			y += 6;
-		}
-	}
-	if (approvedDocs.length > 0 || approvedMemberDocs.length > 0) {
-		y = ensurePageSpace(doc, y, 26);
-		doc.setFont("helvetica", "bold");
-		doc.setFontSize(11.5);
-		doc.setTextColor(...DEEP_NAVY);
-		doc.text("3. Atas, Estatutos & Documentos Familiares (Mais Antigo -> Mais Novo)", 14, y);
-		y += 5;
-		if (approvedDocs.length > 0) {
-			autoTable(doc, {
-				startY: y,
-				head: [[
-					"Emissão",
-					"Ref.",
-					"Documento / Ata",
-					"Categoria",
-					"Resumo",
-					"Autor"
-				]],
-				body: approvedDocs.map((d) => [
-					d.issueDate,
-					d.referenceCode || "—",
-					d.title,
-					d.category,
-					d.summary || "—",
-					d.authorName
-				]),
-				styles: {
-					fontSize: 8.2,
-					cellPadding: 2.5
-				},
-				columnStyles: { 4: { cellWidth: 60 } },
-				headStyles: {
-					fillColor: DEEP_NAVY,
-					textColor: [
-						255,
-						255,
-						255
-					]
-				},
-				margin: {
-					left: 14,
-					right: 14,
-					bottom: 20
-				}
+		} else if (entry.kind === "doc") {
+			const d = entry.item;
+			const docBanner = `Acontecimento #${uIdx + 1} · ${d.issueDate} · ${d.category}${d.referenceCode ? ` · Ref. ${d.referenceCode}` : ""} · Por ${d.authorName}`;
+			doc.setFont("helvetica", "bold");
+			doc.setFontSize(8.2);
+			const docBannerLines = doc.splitTextToSize(docBanner, 174);
+			const docBannerH = Math.max(8, docBannerLines.length * 4.3 + 3.5);
+			y = ensurePageSpace(doc, y, docBannerH + 16);
+			doc.setFillColor(15, 76, 92);
+			doc.roundedRect(14, y, 182, docBannerH, 1.5, 1.5, "F");
+			doc.setTextColor(255, 255, 255);
+			docBannerLines.forEach((line, lIdx) => {
+				doc.text(line, 17, y + 5.2 + lIdx * 4.3);
 			});
-			y = getLastTableY(doc, y);
-		}
-		if (approvedMemberDocs.length > 0) {
-			autoTable(doc, {
-				startY: y,
-				head: [[
-					"Data",
-					"Documento / Comprovativo",
-					"Categoria",
-					"Resumo / Notas",
-					"Carregado Por"
-				]],
-				body: approvedMemberDocs.map((d) => [
-					d.docDate,
-					d.title,
-					d.category,
-					d.summary || (d.scope === "family" ? "Arquivo da Família" : d.targetMemberName || "Pessoal"),
-					d.uploadedByName
-				]),
-				styles: {
-					fontSize: 8.2,
-					cellPadding: 2.5
-				},
-				columnStyles: { 3: { cellWidth: 58 } },
-				headStyles: {
-					fillColor: ROYAL_BLUE,
-					textColor: [
-						255,
-						255,
-						255
-					]
-				},
-				margin: {
-					left: 14,
-					right: 14,
-					bottom: 20
-				}
+			y += docBannerH + 4;
+			const dTitleLines = doc.splitTextToSize(d.title, 180);
+			doc.setFont("helvetica", "bold");
+			doc.setFontSize(10.6);
+			doc.setTextColor(...TEXT_DARK);
+			y = writeWrappedParagraphLines(doc, dTitleLines, 14, y, 4.8);
+			if (d.summary) {
+				doc.setFont("helvetica", "normal");
+				doc.setFontSize(9);
+				doc.setTextColor(...TEXT_DARK);
+				y = writeWrappedParagraphLines(doc, doc.splitTextToSize(formatChronologicalSlicesText(d.summary, d.issueDate), 178), 14, y + 1, 4.4);
+				y += 2;
+			}
+		} else if (entry.kind === "mdoc") {
+			const d = entry.item;
+			const mBanner = `Acontecimento #${uIdx + 1} · ${d.docDate} · Anexo (${d.category}) · ${d.uploadedByName}`;
+			doc.setFont("helvetica", "bold");
+			doc.setFontSize(8.2);
+			const mBannerLines = doc.splitTextToSize(mBanner, 174);
+			const mBannerH = Math.max(8, mBannerLines.length * 4.3 + 3.5);
+			y = ensurePageSpace(doc, y, mBannerH + 16);
+			doc.setFillColor(51, 65, 85);
+			doc.roundedRect(14, y, 182, mBannerH, 1.5, 1.5, "F");
+			doc.setTextColor(255, 255, 255);
+			mBannerLines.forEach((line, lIdx) => {
+				doc.text(line, 17, y + 5.2 + lIdx * 4.3);
 			});
-			y = getLastTableY(doc, y);
-		}
-	}
-	if (approvedPosts.length > 0) {
-		y = ensurePageSpace(doc, y, 26);
-		doc.setFont("helvetica", "bold");
-		doc.setFontSize(11.5);
-		doc.setTextColor(...DEEP_NAVY);
-		doc.text(`4. Publicações Aprovadas para Registo Oficial (Mais Antigo -> Mais Novo · ${approvedPosts.length})`, 14, y);
-		y += 6;
-		for (let idx = 0; idx < approvedPosts.length; idx++) {
-			const p = approvedPosts[idx];
+			y += mBannerH + 4;
+			const mTitleLines = doc.splitTextToSize(d.title, 180);
+			doc.setFont("helvetica", "bold");
+			doc.setFontSize(10.4);
+			doc.setTextColor(...TEXT_DARK);
+			y = writeWrappedParagraphLines(doc, mTitleLines, 14, y, 4.8);
+			const mDesc = d.summary || (d.scope === "family" ? "Arquivo documental da família." : `Associado a ${d.targetMemberName || "membro"}.`);
+			doc.setFont("helvetica", "normal");
+			doc.setFontSize(9);
+			doc.setTextColor(...TEXT_DARK);
+			y = writeWrappedParagraphLines(doc, doc.splitTextToSize(mDesc, 178), 14, y + 1, 4.4);
+			y += 2;
+		} else {
+			const p = entry.item;
 			const edEntry = curatedEntriesMap?.get(`post:${p.id}`);
 			const pComments = edEntry ? edEntry.comments.map((c) => ({
 				authorName: c.authorName,
@@ -92106,7 +92202,7 @@ async function buildUnifiedHistoricalOfficialPDF(events, documents, settings, op
 			}));
 			const sortDate = getPostSortDate(p);
 			const dateLabel = edEntry?.date || (sortDate !== "9999-99-99" ? sortDate : "Sem data");
-			const metaBanner = `Publicação #${idx + 1} · ${dateLabel} · ${p.authorName}${p.authorLocation ? ` · ${p.authorLocation}` : ""}`;
+			const metaBanner = `Acontecimento #${uIdx + 1} · ${dateLabel} · Publicação (${p.authorName})${p.authorLocation ? ` · ${p.authorLocation}` : ""}`;
 			doc.setFont("helvetica", "bold");
 			doc.setFontSize(8.2);
 			const postBannerLines = doc.splitTextToSize(metaBanner, 174);
@@ -92194,13 +92290,13 @@ async function buildUnifiedHistoricalOfficialPDF(events, documents, settings, op
 					y += 4.5;
 				}
 			}
-			doc.setDrawColor(226, 232, 240);
-			doc.line(14, y, 196, y);
-			y += 6;
 		}
+		doc.setDrawColor(226, 232, 240);
+		doc.line(14, y, 196, y);
+		y += 6;
 	}
 	const uniqueMembers = deduplicateFamilyMembers(options.members || []);
-	let nextSectionNumber = 5;
+	let nextSectionNumber = 2;
 	if (uniqueMembers.length > 0) {
 		const memberAvatars = await preloadMemberAvatarMap(uniqueMembers);
 		const generationGroups = organizeMembersByGeneration(uniqueMembers);
@@ -92208,7 +92304,7 @@ async function buildUnifiedHistoricalOfficialPDF(events, documents, settings, op
 		doc.setFont("helvetica", "bold");
 		doc.setFontSize(11.5);
 		doc.setTextColor(...DEEP_NAVY);
-		doc.text(`5. Árvore Genealógica, Membros & Relações Familiares (${uniqueMembers.length} membros · ${generationGroups.length} gerações)`, 14, y);
+		doc.text(`${nextSectionNumber}. Árvore Genealógica, Membros & Relações Familiares (${uniqueMembers.length} membros · ${generationGroups.length} gerações)`, 14, y);
 		y += 5;
 		for (const group of generationGroups) {
 			y = ensurePageSpace(doc, y, 24);
@@ -92270,7 +92366,7 @@ async function buildUnifiedHistoricalOfficialPDF(events, documents, settings, op
 			});
 			y = getLastTableY(doc, y);
 		}
-		nextSectionNumber = 6;
+		nextSectionNumber += 1;
 	}
 	const orderedGallery = claimUniquePhotos([...curatedDraft?.photos ? curatedDraft.photos.map((ph) => ({
 		url: ph.url,
@@ -93768,7 +93864,7 @@ function formatPostDate(ts) {
 		return "Recente";
 	}
 }
-var DashboardHome = ({ settings, members, contributions, expenses, loans = [], enterprises, events, posts = [], directory = [], currentUser, canEditSettings, isCoreFamilyMember = true, pendingApprovalsCount = 0, pendingFileRequestsCount = 0, onNavigate, onOpenPost, onPlanFutureEvent }) => {
+var DashboardHome = ({ settings, members, contributions, expenses, loans = [], enterprises, events, posts = [], stories = [], remedies = [], directory = [], currentUser, canEditSettings, isCoreFamilyMember = true, pendingApprovalsCount = 0, pendingFileRequestsCount = 0, onNavigate, onOpenPost, onPlanFutureEvent }) => {
 	const angolaCount = members.filter((m) => m.residesInAngola).length;
 	const diasporaCount = members.length - angolaCount;
 	const confirmedIn = contributions.filter((c) => c.status === "confirmed").reduce((sum, c) => sum + c.amountAOA, 0);
@@ -93795,9 +93891,25 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 	const [lightboxIdx, setLightboxIdx] = (0, import_react.useState)(0);
 	const privacyViewer = (0, import_react.useMemo)(() => buildPrivacyViewer(currentUser, members), [currentUser, members]);
 	const visiblePosts = (0, import_react.useMemo)(() => posts.filter((p) => isPostVisibleToViewer(p, privacyViewer)), [posts, privacyViewer]);
+	const [feedKindFilter, setFeedKindFilter] = (0, import_react.useState)("all");
 	const sortedPosts = (0, import_react.useMemo)(() => {
 		return [...visiblePosts].sort((a, b) => getSeconds(b.createdAt) - getSeconds(a.createdAt));
 	}, [visiblePosts]);
+	const feedVisibleEvents = (0, import_react.useMemo)(() => events.filter((ev) => ev.eventStatus !== "cancelled" && isEventVisibleToViewer(ev, privacyViewer)), [events, privacyViewer]);
+	const feedVisibleStories = (0, import_react.useMemo)(() => isCoreFamilyMember ? stories : [], [stories, isCoreFamilyMember]);
+	const feedVisibleRemedies = (0, import_react.useMemo)(() => isCoreFamilyMember ? remedies : [], [remedies, isCoreFamilyMember]);
+	const unifiedFeed = (0, import_react.useMemo)(() => buildUnifiedHomeFeed({
+		posts: visiblePosts,
+		events: feedVisibleEvents,
+		stories: feedVisibleStories,
+		remedies: feedVisibleRemedies
+	}), [
+		visiblePosts,
+		feedVisibleEvents,
+		feedVisibleStories,
+		feedVisibleRemedies
+	]);
+	const filteredUnifiedFeed = (0, import_react.useMemo)(() => feedKindFilter === "all" ? unifiedFeed : unifiedFeed.filter((entry) => entry.kind === feedKindFilter), [unifiedFeed, feedKindFilter]);
 	const directoryByUid = (0, import_react.useMemo)(() => {
 		const map = /* @__PURE__ */ new Map();
 		for (const d of directory) map.set(d.uid, {
@@ -94172,66 +94284,74 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 									})
 								})]
 							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-								className: "flex-1 flex flex-col justify-center",
-								children: infoSlide === "info" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("dl", {
-									className: "animate-family-swap space-y-2.5 text-sm",
-									children: [
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center justify-between py-1 border-b border-slate-100 gap-2",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
-												className: "text-slate-500",
-												children: "Nome da Família"
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
-												className: "font-semibold text-slate-900 text-right",
-												children: settings.familyName
-											})]
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center justify-between py-1 border-b border-slate-100 gap-2",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
-												className: "text-slate-500",
-												children: "Aldeia"
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
-												className: "font-semibold text-slate-900 text-right",
-												children: settings.village
-											})]
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center justify-between py-1 border-b border-slate-100 gap-2",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
-												className: "text-slate-500",
-												children: "Região"
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
-												className: "font-semibold text-slate-900 text-right",
-												children: settings.region
-											})]
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center justify-between py-1 gap-2",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
-												className: "text-slate-500",
-												children: "País"
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
-												className: "font-semibold text-slate-900 text-right",
-												children: settings.country
-											})]
-										})
-									]
-								}, "slide_info") : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "animate-family-swap rounded-xl bg-[#F8FAFF] border border-[#DCE6F5] p-4 space-y-2",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-										className: "text-sm text-slate-700 leading-relaxed",
-										children: settings.mission
-									}), settings.motto && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-										className: "text-xs font-semibold text-[#155EEF] italic",
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex-1 grid items-center",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+									"aria-hidden": infoSlide !== "info",
+									className: `col-start-1 row-start-1 transition-all duration-500 ease-out ${infoSlide === "info" ? "opacity-100 translate-y-0" : "opacity-0 translate-y-1.5 pointer-events-none select-none"}`,
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("dl", {
+										className: "space-y-2.5 text-sm",
 										children: [
-											"“",
-											settings.motto,
-											"”"
+											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "flex items-center justify-between py-1 border-b border-slate-100 gap-2",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
+													className: "text-slate-500",
+													children: "Nome da Família"
+												}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
+													className: "font-semibold text-slate-900 text-right",
+													children: settings.familyName
+												})]
+											}),
+											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "flex items-center justify-between py-1 border-b border-slate-100 gap-2",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
+													className: "text-slate-500",
+													children: "Aldeia"
+												}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
+													className: "font-semibold text-slate-900 text-right",
+													children: settings.village
+												})]
+											}),
+											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "flex items-center justify-between py-1 border-b border-slate-100 gap-2",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
+													className: "text-slate-500",
+													children: "Região"
+												}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
+													className: "font-semibold text-slate-900 text-right",
+													children: settings.region
+												})]
+											}),
+											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "flex items-center justify-between py-1 gap-2",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
+													className: "text-slate-500",
+													children: "País"
+												}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
+													className: "font-semibold text-slate-900 text-right",
+													children: settings.country
+												})]
+											})
 										]
-									})]
-								}, "slide_mission")
+									})
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+									"aria-hidden": infoSlide !== "mission",
+									className: `col-start-1 row-start-1 transition-all duration-500 ease-out ${infoSlide === "mission" ? "opacity-100 translate-y-0" : "opacity-0 -translate-y-1.5 pointer-events-none select-none"}`,
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: "rounded-xl bg-[#F8FAFF] border border-[#DCE6F5] p-4 space-y-2",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+											className: "text-sm text-slate-700 leading-relaxed",
+											children: settings.mission
+										}), settings.motto && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+											className: "text-xs font-semibold text-[#155EEF] italic",
+											children: [
+												"“",
+												settings.motto,
+												"”"
+											]
+										})]
+									})
+								})]
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								className: "mt-4 pt-2 flex items-center justify-between gap-2",
@@ -94270,7 +94390,7 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 					className: "lg:col-span-8 relative bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 						"aria-hidden": "true",
-						className: "absolute inset-0 pointer-events-none opacity-45",
+						className: "absolute inset-0 pointer-events-none opacity-90",
 						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
 							series: [
 								{
@@ -94295,7 +94415,7 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 									color: "#7C3AED"
 								}
 							],
-							height: 140,
+							height: 148,
 							fillContainer: true,
 							showLegend: false,
 							ariaLabel: "Fundo comparativo: Membros Registados, Presença Global, Empresas e Eventos"
@@ -94305,10 +94425,10 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							className: "flex flex-wrap items-center justify-between gap-2",
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
-								className: "text-xs font-extrabold uppercase tracking-wide text-[#0A2E6E]",
+								className: "text-xs font-extrabold uppercase tracking-wide text-[#0A2E6E] [text-shadow:0_1px_4px_rgba(255,255,255,0.95)]",
 								children: "Panorama da Família"
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] font-bold bg-white/75 backdrop-blur-[2px] px-2 py-0.5 rounded-md border border-slate-200/70",
+								className: "flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] font-bold bg-transparent px-2 py-0.5 rounded-md border border-slate-300/75 [text-shadow:0_1px_3px_rgba(255,255,255,0.95)]",
 								children: [
 									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
 										className: "inline-flex items-center gap-1 text-[#155EEF]",
@@ -94332,7 +94452,7 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 							className: "grid grid-cols-1 sm:grid-cols-3 gap-2.5",
 							children: [
 								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "rounded-xl border border-blue-200/90 bg-blue-50/75 backdrop-blur-[2px] px-3 py-2 flex flex-col justify-between",
+									className: "rounded-xl border border-blue-400/75 hover:border-blue-500 bg-transparent px-3 py-2 flex flex-col justify-between transition-colors [text-shadow:0_1px_4px_rgba(255,255,255,0.95)]",
 									children: [
 										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 											className: "flex items-center justify-between gap-1 text-[11px] font-bold text-[#155EEF]",
@@ -94343,7 +94463,7 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 											children: members.length
 										}),
 										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-											className: "text-[10.5px] font-medium text-blue-900/80 tabular-nums truncate",
+											className: "text-[10.5px] font-semibold text-blue-950/90 tabular-nums truncate",
 											children: [
 												angolaCount,
 												" Angola · ",
@@ -94354,14 +94474,14 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 									]
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "rounded-xl border border-emerald-200/90 bg-emerald-50/75 backdrop-blur-[2px] px-3 py-2 flex flex-col justify-between",
+									className: "rounded-xl border border-emerald-400/75 hover:border-emerald-500 bg-transparent px-3 py-2 flex flex-col justify-between transition-colors [text-shadow:0_1px_4px_rgba(255,255,255,0.95)]",
 									children: [
 										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 											className: "flex items-center justify-between gap-1 text-[11px] font-bold text-emerald-700",
 											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Presença Global" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Globe, { className: "w-3.5 h-3.5 text-[#059669] shrink-0" })]
 										}),
 										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-											className: "mt-0.5 text-xl font-extrabold text-emerald-900 tabular-nums",
+											className: "mt-0.5 text-xl font-extrabold text-emerald-950 tabular-nums",
 											children: [
 												uniqueCountries,
 												" ",
@@ -94369,13 +94489,13 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 											]
 										}),
 										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-											className: "text-[10.5px] font-medium text-emerald-900/80 truncate",
+											className: "text-[10.5px] font-semibold text-emerald-950/90 truncate",
 											children: "Angola & Comunidade Exterior"
 										})
 									]
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "rounded-xl border border-purple-200/90 bg-purple-50/75 backdrop-blur-[2px] px-3 py-2 flex flex-col justify-between",
+									className: "rounded-xl border border-purple-400/75 hover:border-purple-500 bg-transparent px-3 py-2 flex flex-col justify-between transition-colors [text-shadow:0_1px_4px_rgba(255,255,255,0.95)]",
 									children: [
 										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 											className: "flex items-center justify-between gap-1 text-[11px] font-bold text-purple-700",
@@ -94393,11 +94513,11 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 													children: activeEnterprises === 1 ? "emp." : "emps."
 												}),
 												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-													className: "text-slate-400",
+													className: "text-slate-500",
 													children: "·"
 												}),
 												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-													className: "text-xl font-extrabold text-purple-900 tabular-nums",
+													className: "text-xl font-extrabold text-purple-950 tabular-nums",
 													children: events.length
 												}),
 												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
@@ -94407,7 +94527,7 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 											]
 										}),
 										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-											className: "text-[10.5px] font-medium text-purple-900/80 truncate",
+											className: "text-[10.5px] font-semibold text-purple-950/90 truncate",
 											children: "Iniciativas & registos históricos"
 										})
 									]
@@ -94419,7 +94539,7 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 					className: "lg:col-span-4 relative bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow",
 					children: [!(currentUser?.treasuryAccessRevoked && currentUser.role !== "super_admin") && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 						"aria-hidden": "true",
-						className: "absolute inset-0 pointer-events-none opacity-45",
+						className: "absolute inset-0 pointer-events-none opacity-90",
 						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
 							series: [
 								{
@@ -94438,13 +94558,13 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 									color: "#E11D48"
 								}
 							],
-							height: 140,
+							height: 148,
 							fillContainer: true,
 							showLegend: false,
 							ariaLabel: "Fundo comparativo financeiro: Saldo, Entradas e Despesas"
 						})
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "relative z-10 p-3.5 h-full flex flex-col justify-between gap-2",
+						className: "relative z-10 p-3.5 h-full flex flex-col justify-between gap-2 [text-shadow:0_1px_4px_rgba(255,255,255,0.95)]",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							className: "flex items-center justify-between gap-2",
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
@@ -94452,7 +94572,7 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 								children: "Saldo Caixa Familiar"
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Landmark, { className: "w-4 h-4 text-[#0099EE] shrink-0" })]
 						}), currentUser?.treasuryAccessRevoked && currentUser.role !== "super_admin" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "bg-amber-50/85 border border-amber-200 rounded-xl p-2.5",
+							className: "bg-amber-50/90 border border-amber-200 rounded-xl p-2.5 [text-shadow:none]",
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 								className: "text-sm font-bold text-amber-800",
 								children: "Visualização Revogada"
@@ -94466,14 +94586,14 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 								className: "text-2xl font-extrabold text-[#0A2E6E] tabular-nums break-words",
 								children: formatAOA(treasuryBalance)
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-semibold bg-white/75 backdrop-blur-[2px] px-2 py-0.5 rounded-md border border-slate-200/70 w-fit tabular-nums",
+								className: "flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-bold bg-transparent px-2 py-0.5 rounded-md border border-slate-300/75 w-fit tabular-nums",
 								children: [
 									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
 										className: "text-emerald-700",
 										children: ["Entr.: ", formatAOA(confirmedIn)]
 									}),
 									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-										className: "text-slate-300",
+										className: "text-slate-400",
 										children: "·"
 									}),
 									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
@@ -94649,7 +94769,7 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 							const isFuture = activeEventShowcase.kind === "future";
 							const thumb = ev.imageUrls && ev.imageUrls.length > 0 ? ev.imageUrls[0] : "";
 							return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: `animate-family-swap p-3.5 rounded-xl border flex items-center gap-3.5 ${isFuture ? "bg-emerald-50/65 border-emerald-200/90" : "bg-[#F2F6FC] border-[#DCE6F5]"}`,
+								className: `animate-family-swap p-3.5 rounded-xl border flex items-start gap-3.5 ${isFuture ? "bg-emerald-50/65 border-emerald-200/90" : "bg-[#F2F6FC] border-[#DCE6F5]"}`,
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 									className: `w-14 h-14 rounded-xl overflow-hidden flex items-center justify-center shrink-0 border-2 ${isFuture ? "bg-emerald-100/80 border-emerald-400 text-emerald-700" : "bg-white border-[#155EEF]/35 text-[#0A2E6E]"}`,
 									children: thumb ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FamilyImage, {
@@ -94661,7 +94781,7 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 									className: "min-w-0 flex-1 space-y-1",
 									children: [
 										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center justify-between gap-2",
+											className: "flex flex-wrap items-center justify-between gap-2",
 											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 												className: `inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wide ${isFuture ? "bg-emerald-600 text-white" : "bg-[#0A2E6E] text-white"}`,
 												children: isFuture ? "Evento Futuro" : "Evento Passado"
@@ -94671,11 +94791,11 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 											})]
 										}),
 										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-											className: "text-sm font-bold text-[#0A2E6E] truncate",
+											className: "text-sm font-bold text-[#0A2E6E] leading-snug break-words",
 											children: ev.title
 										}),
 										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-											className: "text-[11px] text-slate-600 flex items-center gap-1 truncate",
+											className: "text-[11px] text-slate-600 flex items-center gap-1 min-w-0",
 											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(MapPin, { className: `w-3 h-3 shrink-0 ${isFuture ? "text-emerald-700" : "text-[#155EEF]"}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 												className: "truncate",
 												children: ev.location || settings.village
@@ -94717,236 +94837,527 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
 				className: "space-y-4",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "flex flex-col sm:flex-row sm:items-center justify-between gap-3",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
-						className: "text-lg font-bold text-[#0A2E6E]",
-						children: "Feed de Publicações da Família"
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-						className: "text-xs text-slate-500 mt-0.5 tabular-nums",
-						children: sortedPosts.length === 0 ? "Sem publicações ainda — partilhe o primeiro momento na Rede Social." : `${sortedPosts.length} ${sortedPosts.length === 1 ? "publicação partilhada" : "publicações partilhadas"} pelos membros`
-					})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-						type: "button",
-						onClick: () => onNavigate("redesocial"),
-						className: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] transition-colors self-start sm:self-auto whitespace-nowrap",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Plus, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Nova Publicação" })]
-					})]
-				}), sortedPosts.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center",
-					children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(MessageSquare, { className: "w-10 h-10 text-slate-300 mx-auto mb-3" }),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-							className: "text-sm font-semibold text-[#0A2E6E]",
-							children: "O feed da família está pronto para receber memórias e notícias."
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-							className: "text-xs text-slate-500 mt-1 mb-4",
-							children: "Crie uma publicação com fotografias (até 15 MB) na Rede Social e ela aparecerá aqui automaticamente."
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex flex-col sm:flex-row sm:items-center justify-between gap-3",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+							className: "text-lg font-bold text-[#0A2E6E]",
+							children: "Feed Cronológico da Família"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-xs text-slate-500 mt-0.5 tabular-nums",
+							children: unifiedFeed.length === 0 ? "Sem registos publicados ainda — partilhe publicações, eventos, histórias ou receitas." : `${unifiedFeed.length} ${unifiedFeed.length === 1 ? "registo publicado" : "registos publicados"} · Mais novos em cima, mais antigos em baixo`
+						})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 							type: "button",
 							onClick: () => onNavigate("redesocial"),
-							className: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs font-bold hover:bg-[#E0A300]",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Publicar Agora" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowRight, { className: "w-3.5 h-3.5" })]
+							className: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] transition-colors self-start sm:self-auto whitespace-nowrap",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Plus, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Nova Publicação" })]
+						})]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "flex flex-wrap items-center gap-1.5",
+						children: [
+							{
+								id: "all",
+								label: "Todos",
+								count: unifiedFeed.length
+							},
+							{
+								id: "post",
+								label: "Publicações",
+								count: visiblePosts.length
+							},
+							{
+								id: "event",
+								label: "Eventos",
+								count: feedVisibleEvents.length
+							},
+							...isCoreFamilyMember ? [{
+								id: "story",
+								label: "Histórias",
+								count: feedVisibleStories.length
+							}, {
+								id: "remedy",
+								label: "Receitas",
+								count: feedVisibleRemedies.length
+							}] : []
+						].map((tab) => {
+							const active = feedKindFilter === tab.id;
+							return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: () => setFeedKindFilter(tab.id),
+								className: `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${active ? "bg-[#0A2E6E] text-white border-[#0A2E6E]" : "bg-white text-slate-700 border-[#DCE6F5] hover:bg-[#F2F6FC] hover:text-[#0A2E6E]"}`,
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: tab.label }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: `font-mono text-[10.5px] tabular-nums ${active ? "text-[#F4B400]" : "text-slate-400"}`,
+									children: tab.count
+								})]
+							}, tab.id);
 						})
-					]
-				}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-					className: "space-y-4",
-					children: sortedPosts.map((post) => {
-						const photos = post.imageUrls && post.imageUrls.length > 0 ? post.imageUrls : post.imageUrl ? [post.imageUrl] : [];
-						const dirAuthor = directoryByUid.get(post.authorUid);
-						const avatarUrl = dirAuthor?.photoUrl;
-						const username = dirAuthor?.username;
-						const reacted = Boolean(userReactions[post.id]);
-						const isExpanded = expandedPostId === post.id;
-						return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("article", {
-							className: "bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden",
-							children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "p-4 sm:p-5 space-y-3",
-								children: [
-									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-										className: "flex items-start justify-between gap-3",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center gap-3 min-w-0",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-												className: "w-10 h-10 rounded-full bg-[#DCEEFF] border border-[#DCE6F5] text-[#0A2E6E] font-bold text-xs flex items-center justify-center overflow-hidden shrink-0",
-												children: avatarUrl ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FamilyImage, {
-													src: avatarUrl,
-													alt: post.authorName,
-													className: "w-full h-full object-cover"
-												}) : post.authorName.slice(0, 2).toUpperCase()
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-												className: "min-w-0",
+					}),
+					filteredUnifiedFeed.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(MessageSquare, { className: "w-10 h-10 text-slate-300 mx-auto mb-3" }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-sm font-semibold text-[#0A2E6E]",
+								children: "Ainda não há registos nesta vista do feed."
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-xs text-slate-500 mt-1 mb-4",
+								children: "Publicações, eventos, histórias e receitas tradicionais publicadas aparecem aqui ordenados cronologicamente."
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: () => onNavigate(feedKindFilter === "event" ? "eventos" : feedKindFilter === "story" ? "historias" : feedKindFilter === "remedy" ? "receitas" : "redesocial"),
+								className: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs font-bold hover:bg-[#E0A300]",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Publicar Agora" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowRight, { className: "w-3.5 h-3.5" })]
+							})
+						]
+					}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "space-y-4",
+						children: filteredUnifiedFeed.map((entry) => {
+							if (entry.kind === "event") {
+								const ev = entry.item;
+								const todayIso = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+								const isFuture = ev.eventStatus === "planned" || !ev.isHistorical && ev.date >= todayIso;
+								const evPhotos = ev.imageUrls || [];
+								return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("article", {
+									className: "bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: "p-4 sm:p-5 space-y-3",
+										children: [
+											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "flex items-start justify-between gap-3",
 												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-													className: "flex flex-wrap items-center gap-x-2 gap-y-0.5",
-													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-														className: "text-sm font-bold text-[#0A2E6E] truncate",
-														children: post.authorName
-													}), username && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-														className: "text-xs font-mono text-[#155EEF]",
-														children: ["@", username]
+													className: "flex items-center gap-3 min-w-0",
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+														className: `w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${isFuture ? "bg-emerald-50 border-emerald-200 text-emerald-700" : "bg-[#DCEEFF] border-[#DCE6F5] text-[#0A2E6E]"}`,
+														children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Calendar, { className: "w-5 h-5" })
+													}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+														className: "min-w-0",
+														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+															className: "flex flex-wrap items-center gap-1.5",
+															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																className: `inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wide ${isFuture ? "bg-emerald-600 text-white" : ev.isHistorical ? "bg-[#0A2E6E] text-white" : "bg-[#155EEF] text-white"}`,
+																children: ev.isHistorical ? "Marco Histórico" : isFuture ? "Evento Futuro" : "Evento Publicado"
+															}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																className: "text-xs font-semibold text-slate-600",
+																children: ev.eventType
+															})]
+														}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+															className: "flex flex-wrap items-center gap-1.5 text-xs text-slate-500 mt-0.5",
+															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+																className: "font-mono font-semibold text-[#0A2E6E] tabular-nums",
+																children: [ev.date, ev.plannedTime ? ` · ${ev.plannedTime}` : ""]
+															}), ev.location && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																"aria-hidden": "true",
+																children: "·"
+															}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+																className: "inline-flex items-center gap-1",
+																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(MapPin, { className: "w-3 h-3 text-slate-400" }), ev.location]
+															})] })]
+														})]
+													})]
+												}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+													type: "button",
+													onClick: () => onNavigate("eventos"),
+													className: "text-xs font-semibold text-[#155EEF] hover:underline whitespace-nowrap shrink-0",
+													children: "Ver em Eventos"
+												})]
+											}),
+											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+												className: "text-base font-bold text-[#0A2E6E] leading-snug break-words",
+												children: ev.title
+											}),
+											ev.summary && (parseChronologicalSlices(ev.summary, ev.date).some((s) => s.hasExplicitDate) ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChronologicalTextView, {
+												text: ev.summary,
+												fallbackDateLabel: ev.date,
+												compact: true
+											}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+												className: "text-sm text-slate-700 leading-relaxed whitespace-pre-line break-words",
+												children: ev.summary
+											})),
+											evPhotos.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhotoGalleryGrid, {
+												photos: evPhotos,
+												captions: ev.photoCaptions,
+												altPrefix: ev.title,
+												onPhotoClick: (idx) => {
+													setLightboxImages(evPhotos);
+													setLightboxIdx(idx);
+												},
+												className: "pt-1"
+											})
+										]
+									})
+								}, entry.key);
+							}
+							if (entry.kind === "story") {
+								const st = entry.item;
+								const stPhotos = (st.photos || []).map((ph) => ph.url).filter(Boolean);
+								const stCaptions = (st.photos || []).map((ph) => ph.caption || "");
+								return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("article", {
+									className: "bg-white border border-purple-200/80 rounded-2xl overflow-hidden",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: "p-4 sm:p-5 space-y-3",
+										children: [
+											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "flex items-start justify-between gap-3",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+													className: "flex items-center gap-3 min-w-0",
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+														className: "w-10 h-10 rounded-xl bg-purple-50 border border-purple-200 text-purple-700 flex items-center justify-center shrink-0",
+														children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(BookOpen, { className: "w-5 h-5" })
+													}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+														className: "min-w-0",
+														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+															className: "flex flex-wrap items-center gap-1.5",
+															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																className: "inline-flex items-center px-1.5 py-0.5 rounded bg-purple-700 text-white text-[10px] font-extrabold uppercase tracking-wide",
+																children: "História Familiar"
+															}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																className: "text-xs font-semibold text-purple-800",
+																children: st.category
+															})]
+														}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+															className: "flex flex-wrap items-center gap-1.5 text-xs text-slate-500 mt-0.5",
+															children: [
+																/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																	className: "font-mono font-semibold text-purple-900 tabular-nums",
+																	children: st.eraOrDate
+																}),
+																(st.village || st.location) && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																	"aria-hidden": "true",
+																	children: "·"
+																}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+																	className: "inline-flex items-center gap-1",
+																	children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(MapPin, { className: "w-3 h-3 text-slate-400" }), st.village || st.location]
+																})] }),
+																st.narrator && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																	"aria-hidden": "true",
+																	children: "·"
+																}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: ["Narr.: ", st.narrator] })] })
+															]
+														})]
+													})]
+												}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+													type: "button",
+													onClick: () => onNavigate("historias"),
+													className: "text-xs font-semibold text-purple-700 hover:underline whitespace-nowrap shrink-0",
+													children: "Abrir Histórias"
+												})]
+											}),
+											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+												className: "text-base font-bold text-slate-900 leading-snug break-words",
+												children: st.title
+											}),
+											parseChronologicalSlices(st.body, st.eraOrDate).some((s) => s.hasExplicitDate) ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChronologicalTextView, {
+												text: st.body,
+												fallbackDateLabel: st.eraOrDate,
+												compact: true
+											}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+												className: "text-sm text-slate-700 leading-relaxed whitespace-pre-line break-words",
+												children: st.body
+											}),
+											stPhotos.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhotoGalleryGrid, {
+												photos: stPhotos,
+												captions: stCaptions,
+												altPrefix: st.title,
+												onPhotoClick: (idx) => {
+													setLightboxImages(stPhotos);
+													setLightboxIdx(idx);
+												},
+												className: "pt-1"
+											})
+										]
+									})
+								}, entry.key);
+							}
+							if (entry.kind === "remedy") {
+								const rem = entry.item;
+								const remPhotos = rem.photoUrl ? [rem.photoUrl] : [];
+								return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("article", {
+									className: "bg-white border border-emerald-200/80 rounded-2xl overflow-hidden",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: "p-4 sm:p-5 space-y-3",
+										children: [
+											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "flex items-start justify-between gap-3",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+													className: "flex items-center gap-3 min-w-0",
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+														className: "w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0",
+														children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Leaf, { className: "w-5 h-5" })
+													}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+														className: "min-w-0",
+														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+															className: "flex flex-wrap items-center gap-1.5",
+															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																className: "inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-700 text-white text-[10px] font-extrabold uppercase tracking-wide",
+																children: "Receita Tradicional"
+															}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																className: "text-xs font-semibold text-emerald-800",
+																children: rem.diseaseName
+															})]
+														}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+															className: "flex flex-wrap items-center gap-1.5 text-xs text-slate-500 mt-0.5",
+															children: [
+																/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: ["Por ", rem.authorName] }),
+																/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																	"aria-hidden": "true",
+																	children: "·"
+																}),
+																/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																	className: "tabular-nums",
+																	children: formatPostDate(rem.createdAt)
+																}),
+																rem.originOrSource && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																	"aria-hidden": "true",
+																	children: "·"
+																}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: rem.originOrSource })] })
+															]
+														})]
+													})]
+												}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+													type: "button",
+													onClick: () => onNavigate("receitas"),
+													className: "text-xs font-semibold text-emerald-700 hover:underline whitespace-nowrap shrink-0",
+													children: "Ver Receitas"
+												})]
+											}),
+											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+												className: "text-base font-bold text-slate-900 leading-snug break-words",
+												children: rem.title
+											}),
+											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+													className: "p-2.5 rounded-xl bg-emerald-50/50 border border-emerald-100",
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+														className: "font-bold text-emerald-900 uppercase text-[10px] tracking-wide mb-0.5",
+														children: "Ingredientes / Ervas"
+													}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+														className: "text-slate-700 whitespace-pre-line break-words line-clamp-4",
+														children: rem.ingredients
 													})]
 												}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-													className: "flex flex-wrap items-center gap-1.5 text-xs text-slate-500 mt-0.5",
-													children: [
-														/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: ROLE_DISPLAY$2[post.authorRole] || "Membro" }),
-														post.authorLocation && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-															"aria-hidden": "true",
-															children: "·"
-														}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-															className: "inline-flex items-center gap-1",
-															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(MapPin, { className: "w-3 h-3 text-slate-400" }), post.authorLocation]
-														})] }),
-														/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-															"aria-hidden": "true",
-															children: "·"
-														}),
-														/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-															className: "tabular-nums",
-															children: formatPostDate(post.createdAt)
-														}),
-														post.referenceDate && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-															"aria-hidden": "true",
-															children: "·"
-														}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-															className: "font-mono text-[11px] font-semibold text-[#155EEF] bg-[#DCEEFF]/60 px-1.5 py-0.5 rounded",
-															children: ["Ref.: ", post.referenceDate]
-														})] })
-													]
-												})]
-											})]
-										}), onOpenPost && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-											type: "button",
-											onClick: () => onOpenPost(post.id),
-											className: "text-xs font-semibold text-[#155EEF] hover:underline whitespace-nowrap shrink-0",
-											children: "Abrir na Rede"
-										})]
-									}),
-									post.visibility === "private_mentions" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-										className: "inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-bold",
-										children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Privado · Apenas Mencionados" })
-									}),
-									post.title && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
-										className: "text-base font-bold text-slate-900",
-										children: post.title
-									}),
-									parseChronologicalSlices(post.content).some((s) => s.hasExplicitDate) ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChronologicalTextView, {
-										text: post.content,
-										compact: true
-									}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-										className: "text-sm text-slate-700 leading-relaxed whitespace-pre-line break-words",
-										children: post.content
-									}),
-									photos.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhotoGalleryGrid, {
-										photos,
-										captions: post.photoCaptions,
-										altPrefix: post.title || `Fotografia de ${post.authorName}`,
-										onPhotoClick: (idx) => {
-											setLightboxImages(photos);
-											setLightboxIdx(idx);
-										},
-										className: "pt-1"
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-										className: "pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center gap-2 sm:gap-3",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-												type: "button",
-												disabled: !currentUser || togglingReactionId === post.id,
-												onClick: () => void handleToggleReaction(post),
-												className: `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition-colors ${reacted ? "bg-rose-50 text-rose-700 border border-rose-200" : "bg-slate-50 text-slate-700 border border-slate-200 hover:bg-blue-50 hover:text-[#155EEF]"}`,
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Heart, { className: `w-3.5 h-3.5 ${reacted ? "fill-rose-600 text-rose-600" : ""}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-													className: "tabular-nums",
-													children: [
-														reacted ? "Gostei" : "Gostar",
-														" (",
-														post.reactionsCount || 0,
-														")"
-													]
-												})]
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-												type: "button",
-												onClick: () => {
-													setExpandedPostId(isExpanded ? null : post.id);
-													setCommentText("");
-												},
-												className: `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition-colors ${isExpanded ? "bg-[#DCEEFF] text-[#0A2E6E] border border-[#155EEF]/30" : "bg-slate-50 text-slate-700 border border-slate-200 hover:bg-blue-50 hover:text-[#155EEF]"}`,
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(MessageCircle, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-													className: "tabular-nums",
-													children: [
-														"Comentários (",
-														post.commentsCount || 0,
-														")"
-													]
-												})]
-											})]
-										}), post.approvedForHome && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-											className: "text-[11px] font-semibold text-emerald-700",
-											children: "Aprovado para Página Principal"
-										})]
-									}),
-									!isExpanded && (previewCommentsByPost[post.id]?.length || 0) > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(AnimatedCommentTicker, {
-										comments: (previewCommentsByPost[post.id] || []).map((c) => ({
-											id: c.id,
-											authorName: c.authorName,
-											authorPhotoUrl: directoryByUid.get(c.authorUid)?.photoUrl,
-											text: c.text
-										})),
-										onOpenComments: () => {
-											setExpandedPostId(post.id);
-											setCommentText("");
-										}
-									}),
-									isExpanded && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-										className: "mt-3 pt-3 border-t border-slate-100 bg-[#F7FAFF] rounded-xl p-3.5 space-y-3",
-										children: [expandedComments.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-											className: "text-xs text-slate-500",
-											children: "Ainda sem comentários nesta publicação. Seja o primeiro a comentar."
-										}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "space-y-2 max-h-60 overflow-y-auto",
-											children: expandedComments.map((c) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-												className: "bg-white border border-slate-200/80 rounded-lg px-3 py-2 text-xs",
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-													className: "flex items-center justify-between gap-2",
-													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-														className: "font-bold text-[#0A2E6E]",
-														children: c.authorName
-													}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-														className: "text-[11px] text-slate-400 tabular-nums",
-														children: formatPostDate(c.createdAt)
+													className: "p-2.5 rounded-xl bg-slate-50 border border-slate-200/70",
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+														className: "font-bold text-[#0A2E6E] uppercase text-[10px] tracking-wide mb-0.5",
+														children: "Preparação & Dosagem"
+													}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+														className: "text-slate-700 whitespace-pre-line break-words line-clamp-4",
+														children: [rem.preparation, rem.dosage ? `\nDosagem: ${rem.dosage}` : ""]
 													})]
-												}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-													className: "text-slate-700 mt-1 break-words",
-													children: c.text
 												})]
-											}, c.id))
-										}), currentUser && isCoreFamilyMember && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
-											onSubmit: (e) => void handleSubmitFeedComment(e, post),
-											className: "flex items-center gap-2",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-												type: "text",
-												value: commentText,
-												onChange: (e) => setCommentText(e.target.value),
-												placeholder: "Escreva um comentário...",
-												maxLength: 800,
-												className: "flex-1 min-w-0 px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#155EEF]/30"
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-												type: "submit",
-												disabled: submittingComment || !commentText.trim(),
-												className: "inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] disabled:opacity-50 shrink-0",
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Send, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-													className: "hidden sm:inline",
-													children: "Enviar"
+											}),
+											remPhotos.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhotoGalleryGrid, {
+												photos: remPhotos,
+												altPrefix: rem.title,
+												onPhotoClick: (idx) => {
+													setLightboxImages(remPhotos);
+													setLightboxIdx(idx);
+												},
+												className: "pt-1"
+											})
+										]
+									})
+								}, entry.key);
+							}
+							const post = entry.item;
+							const photos = post.imageUrls && post.imageUrls.length > 0 ? post.imageUrls : post.imageUrl ? [post.imageUrl] : [];
+							const dirAuthor = directoryByUid.get(post.authorUid);
+							const avatarUrl = dirAuthor?.photoUrl;
+							const username = dirAuthor?.username;
+							const reacted = Boolean(userReactions[post.id]);
+							const isExpanded = expandedPostId === post.id;
+							return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("article", {
+								className: "bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden",
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "p-4 sm:p-5 space-y-3",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-start justify-between gap-3",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "flex items-center gap-3 min-w-0",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+													className: "w-10 h-10 rounded-full bg-[#DCEEFF] border border-[#DCE6F5] text-[#0A2E6E] font-bold text-xs flex items-center justify-center overflow-hidden shrink-0",
+													children: avatarUrl ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FamilyImage, {
+														src: avatarUrl,
+														alt: post.authorName,
+														className: "w-full h-full object-cover"
+													}) : post.authorName.slice(0, 2).toUpperCase()
+												}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+													className: "min-w-0",
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+														className: "flex flex-wrap items-center gap-x-2 gap-y-0.5",
+														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+															className: "text-sm font-bold text-[#0A2E6E] truncate",
+															children: post.authorName
+														}), username && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+															className: "text-xs font-mono text-[#155EEF]",
+															children: ["@", username]
+														})]
+													}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+														className: "flex flex-wrap items-center gap-1.5 text-xs text-slate-500 mt-0.5",
+														children: [
+															/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: ROLE_DISPLAY$2[post.authorRole] || "Membro" }),
+															post.authorLocation && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																"aria-hidden": "true",
+																children: "·"
+															}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+																className: "inline-flex items-center gap-1",
+																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(MapPin, { className: "w-3 h-3 text-slate-400" }), post.authorLocation]
+															})] }),
+															/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																"aria-hidden": "true",
+																children: "·"
+															}),
+															/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																className: "tabular-nums",
+																children: formatPostDate(post.createdAt)
+															}),
+															post.referenceDate && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																"aria-hidden": "true",
+																children: "·"
+															}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+																className: "font-mono text-[11px] font-semibold text-[#155EEF] bg-[#DCEEFF]/60 px-1.5 py-0.5 rounded",
+																children: ["Ref.: ", post.referenceDate]
+															})] })
+														]
+													})]
+												})]
+											}), onOpenPost && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+												type: "button",
+												onClick: () => onOpenPost(post.id),
+												className: "text-xs font-semibold text-[#155EEF] hover:underline whitespace-nowrap shrink-0",
+												children: "Abrir na Rede"
+											})]
+										}),
+										post.visibility === "private_mentions" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+											className: "inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-bold",
+											children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Privado · Apenas Mencionados" })
+										}),
+										post.title && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+											className: "text-base font-bold text-slate-900",
+											children: post.title
+										}),
+										parseChronologicalSlices(post.content).some((s) => s.hasExplicitDate) ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChronologicalTextView, {
+											text: post.content,
+											compact: true
+										}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+											className: "text-sm text-slate-700 leading-relaxed whitespace-pre-line break-words",
+											children: post.content
+										}),
+										photos.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhotoGalleryGrid, {
+											photos,
+											captions: post.photoCaptions,
+											altPrefix: post.title || `Fotografia de ${post.authorName}`,
+											onPhotoClick: (idx) => {
+												setLightboxImages(photos);
+												setLightboxIdx(idx);
+											},
+											className: "pt-1"
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "flex items-center gap-2 sm:gap-3",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+													type: "button",
+													disabled: !currentUser || togglingReactionId === post.id,
+													onClick: () => void handleToggleReaction(post),
+													className: `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition-colors ${reacted ? "bg-rose-50 text-rose-700 border border-rose-200" : "bg-slate-50 text-slate-700 border border-slate-200 hover:bg-blue-50 hover:text-[#155EEF]"}`,
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Heart, { className: `w-3.5 h-3.5 ${reacted ? "fill-rose-600 text-rose-600" : ""}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+														className: "tabular-nums",
+														children: [
+															reacted ? "Gostei" : "Gostar",
+															" (",
+															post.reactionsCount || 0,
+															")"
+														]
+													})]
+												}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+													type: "button",
+													onClick: () => {
+														setExpandedPostId(isExpanded ? null : post.id);
+														setCommentText("");
+													},
+													className: `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition-colors ${isExpanded ? "bg-[#DCEEFF] text-[#0A2E6E] border border-[#155EEF]/30" : "bg-slate-50 text-slate-700 border border-slate-200 hover:bg-blue-50 hover:text-[#155EEF]"}`,
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(MessageCircle, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+														className: "tabular-nums",
+														children: [
+															"Comentários (",
+															post.commentsCount || 0,
+															")"
+														]
+													})]
+												})]
+											}), post.approvedForHome && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+												className: "text-[11px] font-semibold text-emerald-700",
+												children: "Aprovado para Página Principal"
+											})]
+										}),
+										!isExpanded && (previewCommentsByPost[post.id]?.length || 0) > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(AnimatedCommentTicker, {
+											comments: (previewCommentsByPost[post.id] || []).map((c) => ({
+												id: c.id,
+												authorName: c.authorName,
+												authorPhotoUrl: directoryByUid.get(c.authorUid)?.photoUrl,
+												text: c.text
+											})),
+											onOpenComments: () => {
+												setExpandedPostId(post.id);
+												setCommentText("");
+											}
+										}),
+										isExpanded && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "mt-3 pt-3 border-t border-slate-100 bg-[#F7FAFF] rounded-xl p-3.5 space-y-3",
+											children: [expandedComments.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+												className: "text-xs text-slate-500",
+												children: "Ainda sem comentários nesta publicação. Seja o primeiro a comentar."
+											}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+												className: "space-y-2 max-h-60 overflow-y-auto",
+												children: expandedComments.map((c) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+													className: "bg-white border border-slate-200/80 rounded-lg px-3 py-2 text-xs",
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+														className: "flex items-center justify-between gap-2",
+														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+															className: "font-bold text-[#0A2E6E]",
+															children: c.authorName
+														}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+															className: "text-[11px] text-slate-400 tabular-nums",
+															children: formatPostDate(c.createdAt)
+														})]
+													}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+														className: "text-slate-700 mt-1 break-words",
+														children: c.text
+													})]
+												}, c.id))
+											}), currentUser && isCoreFamilyMember && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
+												onSubmit: (e) => void handleSubmitFeedComment(e, post),
+												className: "flex items-center gap-2",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+													type: "text",
+													value: commentText,
+													onChange: (e) => setCommentText(e.target.value),
+													placeholder: "Escreva um comentário...",
+													maxLength: 800,
+													className: "flex-1 min-w-0 px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#155EEF]/30"
+												}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+													type: "submit",
+													disabled: submittingComment || !commentText.trim(),
+													className: "inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-bold hover:bg-[#0A2E6E] disabled:opacity-50 shrink-0",
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Send, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+														className: "hidden sm:inline",
+														children: "Enviar"
+													})]
 												})]
 											})]
-										})]
-									})
-								]
-							})
-						}, post.id);
+										})
+									]
+								})
+							}, post.id);
+						})
 					})
-				})]
+				]
 			}),
 			lightboxImages && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				className: "fixed inset-0 z-50 bg-slate-950/90 flex items-center justify-center p-4",
@@ -95115,12 +95526,18 @@ async function recordAuditLog(actor, action, details, targetId, options) {
 		return;
 	}
 	try {
-		await setDoc(doc(db, "securityAuditLogs", auditId), {
+		let timer = null;
+		await Promise.race([setDoc(doc(db, "securityAuditLogs", auditId), {
 			...payload,
 			createdAt: serverTimestamp()
+		}), new Promise((_, reject) => {
+			timer = setTimeout(() => reject(/* @__PURE__ */ new Error("audit_write_timeout")), 8e3);
+		})]).finally(() => {
+			if (timer) clearTimeout(timer);
 		});
-	} catch {
-		if (typeof navigator !== "undefined" && !navigator.onLine) enqueueOfflineReplay({
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		if (!(/permission[-_ ]denied|insufficient permissions/i.test(msg) || typeof err === "object" && err !== null && "code" in err && String(err.code || "") === "permission-denied")) enqueueOfflineReplay({
 			label: `Auditoria: ${cleanAction}`,
 			collectionName: "securityAuditLogs",
 			docId: auditId,
@@ -95129,6 +95546,22 @@ async function recordAuditLog(actor, action, details, targetId, options) {
 			timestampFields: ["createdAt"]
 		}, { silentToast: true });
 	}
+}
+/**
+* Emits a durable audit entry when an offline sync batch finishes or hits permanent failures.
+*/
+function recordSyncBatchAudit(actor, syncedCount, errorCount, remainingCount, lastError) {
+	if (!actor?.uid || syncedCount <= 0 && errorCount <= 0) return;
+	recordAuditLog(actor, errorCount > 0 ? "OFFLINE_SYNC_ERRO" : "OFFLINE_SYNC_CONCLUIDA", errorCount > 0 ? `Sincronização offline: ${syncedCount} guardado(s), ${errorCount} falha(s), ${remainingCount} pendente(s).${lastError ? ` Erro: ${lastError.slice(0, 140)}` : ""}` : `Sincronização offline concluída: ${syncedCount} registo(s) confirmado(s) no Firebase.${remainingCount > 0 ? ` (${remainingCount} ainda na fila)` : ""}`, void 0, {
+		category: "sincronizacao",
+		severity: errorCount > 0 ? "critical" : "info",
+		targetType: "sync_queue",
+		metadata: {
+			syncedCount,
+			errorCount,
+			remainingCount
+		}
+	});
 }
 // src/components/DocumentPreviewModal.tsx
 var VARIANT_LABELS = {
@@ -97072,6 +97505,13 @@ var DocumentsModule = ({ members, contributions, expenses, loans = [], enterpris
 				...reqDetails.trim() ? { purposeDetails: sanitizeField(reqDetails, 400) } : {},
 				status: "pending"
 			};
+			const nowSec = Math.floor(Date.now() / 1e3);
+			applyOptimisticCollectionCache("fileDownloadRequests", (prev) => [{
+				id: reqId,
+				...basePayload,
+				createdAt: { seconds: nowSec },
+				updatedAt: { seconds: nowSec }
+			}, ...prev.filter((r) => r.id !== reqId)]);
 			if (!isOnlineSession()) enqueueOfflineReplay({
 				label: "Pedido de liberação de ficheiro PDF",
 				collectionName: "fileDownloadRequests",
@@ -97086,20 +97526,22 @@ var DocumentsModule = ({ members, contributions, expenses, loans = [], enterpris
 					...basePayload,
 					createdAt: now,
 					updatedAt: now
-				}));
+				}), { fallbackReplay: {
+					label: "Pedido de liberação de ficheiro PDF",
+					collectionName: "fileDownloadRequests",
+					docId: reqId,
+					opType: "set",
+					payload: basePayload,
+					timestampFields: ["createdAt", "updatedAt"]
+				} });
 			}
-			const nowSec = Math.floor(Date.now() / 1e3);
-			applyOptimisticCollectionCache("fileDownloadRequests", (prev) => [{
-				id: reqId,
-				...basePayload,
-				createdAt: { seconds: nowSec },
-				updatedAt: { seconds: nowSec }
-			}, ...prev.filter((r) => r.id !== reqId)]);
 			setShowRequestForm(false);
 			setReqDetails("");
 			setReqFeedback(!isOnlineSession() ? "Pedido guardado offline no dispositivo. Será sincronizado assim que voltar a ficar online." : "Pedido enviado aos Mais Velhos e ao Administrador. Assim que for liberado, poderá descarregar os ficheiros PDF.");
 		} catch (error) {
-			handleFirestoreError(error, OperationType.CREATE, "fileDownloadRequests");
+			console.error("Erro ao submeter pedido de ficheiro:", error);
+			const errMsg = error instanceof Error ? error.message : String(error);
+			setReqFeedback(/permission|insufficient/i.test(errMsg) ? "Permissão recusada ao enviar pedido. Contacte o Administrador." : "Não foi possível enviar o pedido neste momento.");
 		} finally {
 			setSubmittingReq(false);
 		}
@@ -97138,23 +97580,31 @@ var DocumentsModule = ({ members, contributions, expenses, loans = [], enterpris
 				},
 				details: sanitizeField(`${req.requesterName} — ${req.reason} (${decision === "approved" ? `${durationHours}h` : decision})`, 600)
 			};
+			const nowSec = Math.floor(Date.now() / 1e3);
+			applyOptimisticCollectionCache("fileDownloadRequests", (prev) => prev.map((item) => item.id === req.id ? {
+				...item,
+				...updatePayload,
+				updatedAt: { seconds: nowSec }
+			} : item));
+			const reqReplay = {
+				label: `Decisão de ficheiro (${req.requesterName})`,
+				collectionName: "fileDownloadRequests",
+				docId: req.id,
+				opType: "update",
+				payload: updatePayload,
+				timestampFields: ["updatedAt"]
+			};
+			const logReplay = {
+				label: "Registo de auditoria",
+				collectionName: "securityAuditLogs",
+				docId: logId,
+				opType: "set",
+				payload: logPayload,
+				timestampFields: ["createdAt"]
+			};
 			if (!isOnlineSession()) {
-				enqueueOfflineReplay({
-					label: `Decisão de ficheiro (${req.requesterName})`,
-					collectionName: "fileDownloadRequests",
-					docId: req.id,
-					opType: "update",
-					payload: updatePayload,
-					timestampFields: ["updatedAt"]
-				});
-				enqueueOfflineReplay({
-					label: "Registo de auditoria",
-					collectionName: "securityAuditLogs",
-					docId: logId,
-					opType: "set",
-					payload: logPayload,
-					timestampFields: ["createdAt"]
-				}, { silentToast: true });
+				enqueueOfflineReplay(reqReplay);
+				enqueueOfflineReplay(logReplay, { silentToast: true });
 			} else {
 				const now = serverTimestamp();
 				const batch = writeBatch(db);
@@ -97166,16 +97616,12 @@ var DocumentsModule = ({ members, contributions, expenses, loans = [], enterpris
 					...logPayload,
 					createdAt: now
 				});
-				await fastCommit(`Decisão de ficheiro (${req.requesterName})`, `fileDownloadRequests/${req.id}`, batch.commit());
+				await fastCommit(`Decisão de ficheiro (${req.requesterName})`, `fileDownloadRequests/${req.id}`, batch.commit(), { fallbackReplays: [reqReplay, logReplay] });
 			}
-			const nowSec = Math.floor(Date.now() / 1e3);
-			applyOptimisticCollectionCache("fileDownloadRequests", (prev) => prev.map((item) => item.id === req.id ? {
-				...item,
-				...updatePayload,
-				updatedAt: { seconds: nowSec }
-			} : item));
 		} catch (error) {
-			handleFirestoreError(error, OperationType.UPDATE, `fileDownloadRequests/${req.id}`);
+			console.error("Erro ao decidir pedido de ficheiro:", error);
+			const errMsg = error instanceof Error ? error.message : String(error);
+			setReqFeedback(/permission|insufficient/i.test(errMsg) ? "Permissão recusada ao atualizar o pedido." : "Não foi possível atualizar a decisão do pedido.");
 		}
 	};
 	const guardedDownload = (fn) => {
@@ -97210,23 +97656,24 @@ var DocumentsModule = ({ members, contributions, expenses, loans = [], enterpris
 				authorName: safeAuthor,
 				createdBy: currentUser.uid
 			};
-			if (!isOnlineSession()) enqueueOfflineReplay({
+			applyOptimisticCollectionCache("documents", (prev) => [{
+				id: docId,
+				...basePayload,
+				createdAt: { seconds: Math.floor(Date.now() / 1e3) }
+			}, ...prev.filter((d) => d.id !== docId)]);
+			const docReplay = {
 				label: `Documento oficial: ${cleanTitle}`,
 				collectionName: "documents",
 				docId,
 				opType: "set",
 				payload: basePayload,
 				timestampFields: ["createdAt"]
-			});
+			};
+			if (!isOnlineSession()) enqueueOfflineReplay(docReplay);
 			else await fastCommit(`Documento oficial: ${cleanTitle}`, `documents/${docId}`, setDoc(doc(db, "documents", docId), {
 				...basePayload,
 				createdAt: serverTimestamp()
-			}));
-			applyOptimisticCollectionCache("documents", (prev) => [{
-				id: docId,
-				...basePayload,
-				createdAt: { seconds: Math.floor(Date.now() / 1e3) }
-			}, ...prev.filter((d) => d.id !== docId)]);
+			}), { fallbackReplay: docReplay });
 			recordAuditLog({
 				uid: currentUser.uid,
 				displayName: safeAuthor,
@@ -97237,7 +97684,9 @@ var DocumentsModule = ({ members, contributions, expenses, loans = [], enterpris
 			setReferenceCode("");
 			setSummary("");
 		} catch (error) {
-			handleFirestoreError(error, OperationType.CREATE, "documents");
+			console.error("Erro ao criar documento oficial:", error);
+			const errMsg = error instanceof Error ? error.message : String(error);
+			setMDocError(/permission|insufficient/i.test(errMsg) ? "Permissão recusada ao registar documento oficial." : "Não foi possível registar o documento oficial.");
 		} finally {
 			setSaving(false);
 		}
@@ -97246,46 +97695,50 @@ var DocumentsModule = ({ members, contributions, expenses, loans = [], enterpris
 		if (!isElderOrAdmin) return;
 		try {
 			const next = !d.approvedByElders;
-			if (!isOnlineSession()) enqueueOfflineReplay({
+			applyOptimisticCollectionCache("documents", (prev) => prev.map((item) => item.id === d.id ? {
+				...item,
+				approvedByElders: next
+			} : item));
+			const approvalReplay = {
 				label: `${next ? "Aprovar" : "Desaprovar"} documento (${d.title})`,
 				collectionName: "documents",
 				docId: d.id,
 				opType: "update",
 				payload: { approvedByElders: next },
 				timestampFields: []
-			});
-			else await fastCommit(`${next ? "Aprovar" : "Desaprovar"} documento (${d.title})`, `documents/${d.id}`, updateDoc(doc(db, "documents", d.id), { approvedByElders: next }));
-			applyOptimisticCollectionCache("documents", (prev) => prev.map((item) => item.id === d.id ? {
-				...item,
-				approvedByElders: next
-			} : item));
+			};
+			if (!isOnlineSession()) enqueueOfflineReplay(approvalReplay);
+			else await fastCommit(approvalReplay.label, `documents/${d.id}`, updateDoc(doc(db, "documents", d.id), { approvedByElders: next }), { fallbackReplay: approvalReplay });
 			recordAuditLog({
 				uid: currentUser.uid,
 				displayName: currentUser.displayName,
 				role: currentUser.role
 			}, next ? "APROVAR_DOCUMENTO" : "DESAPROVAR_DOCUMENTO", `Documento "${d.title}" ${next ? "aprovado pelos Mais Velhos" : "retirado de aprovação"}.`, d.id);
 		} catch (error) {
-			handleFirestoreError(error, OperationType.UPDATE, `documents/${d.id}`);
+			console.error("Erro ao atualizar aprovação do documento:", error);
+			setMDocError("Não foi possível atualizar a aprovação do documento.");
 		}
 	};
 	const handleDeleteDoc = async (id) => {
 		if (!canManageDocs) return;
 		try {
-			if (!isOnlineSession()) enqueueOfflineReplay({
+			applyOptimisticCollectionCache("documents", (prev) => prev.filter((item) => item.id !== id));
+			const delReplay = {
 				label: "Eliminar documento oficial",
 				collectionName: "documents",
 				docId: id,
 				opType: "delete"
-			});
-			else await fastCommit("Eliminar documento oficial", `documents/${id}`, deleteDoc(doc(db, "documents", id)));
-			applyOptimisticCollectionCache("documents", (prev) => prev.filter((item) => item.id !== id));
+			};
+			if (!isOnlineSession()) enqueueOfflineReplay(delReplay);
+			else await fastCommit("Eliminar documento oficial", `documents/${id}`, deleteDoc(doc(db, "documents", id)), { fallbackReplay: delReplay });
 			recordAuditLog({
 				uid: currentUser.uid,
 				displayName: currentUser.displayName,
 				role: currentUser.role
 			}, "ELIMINAR_DOCUMENTO_OFICIAL", `Documento oficial eliminado.`, id);
 		} catch (error) {
-			handleFirestoreError(error, OperationType.DELETE, `documents/${id}`);
+			console.error("Erro ao eliminar documento oficial:", error);
+			setMDocError("Não foi possível eliminar o documento oficial.");
 		}
 	};
 	const handleUploadMemberDoc = async (e) => {
@@ -97338,22 +97791,6 @@ var DocumentsModule = ({ members, contributions, expenses, loans = [], enterpris
 				uploadedByUid: currentUser.uid,
 				uploadedByName: safeUploaderName
 			};
-			if (!isOnlineSession()) enqueueOfflineReplay({
-				label: `Anexo carregado: ${cleanTitle}`,
-				collectionName: "memberDocuments",
-				docId,
-				opType: "set",
-				payload: basePayload,
-				timestampFields: ["createdAt", "updatedAt"]
-			});
-			else {
-				const now = serverTimestamp();
-				await fastCommit(`Anexo carregado: ${cleanTitle}`, `memberDocuments/${docId}`, setDoc(doc(db, "memberDocuments", docId), {
-					...basePayload,
-					createdAt: now,
-					updatedAt: now
-				}));
-			}
 			const nowSec = Math.floor(Date.now() / 1e3);
 			applyOptimisticCollectionCache("memberDocuments", (prev) => [{
 				id: docId,
@@ -97361,6 +97798,23 @@ var DocumentsModule = ({ members, contributions, expenses, loans = [], enterpris
 				createdAt: { seconds: nowSec },
 				updatedAt: { seconds: nowSec }
 			}, ...prev.filter((d) => d.id !== docId)]);
+			const mDocReplay = {
+				label: `Anexo carregado: ${cleanTitle}`,
+				collectionName: "memberDocuments",
+				docId,
+				opType: "set",
+				payload: basePayload,
+				timestampFields: ["createdAt", "updatedAt"]
+			};
+			if (!isOnlineSession()) enqueueOfflineReplay(mDocReplay);
+			else {
+				const now = serverTimestamp();
+				await fastCommit(`Anexo carregado: ${cleanTitle}`, `memberDocuments/${docId}`, setDoc(doc(db, "memberDocuments", docId), {
+					...basePayload,
+					createdAt: now,
+					updatedAt: now
+				}), { fallbackReplay: mDocReplay });
+			}
 			recordAuditLog({
 				uid: currentUser.uid,
 				displayName: safeUploaderName,
@@ -97381,50 +97835,54 @@ var DocumentsModule = ({ members, contributions, expenses, loans = [], enterpris
 		if (!isElderOrAdmin) return;
 		try {
 			const next = !d.approvedForOfficialDoc;
-			if (!isOnlineSession()) enqueueOfflineReplay({
+			applyOptimisticCollectionCache("memberDocuments", (prev) => prev.map((item) => item.id === d.id ? {
+				...item,
+				approvedForOfficialDoc: next,
+				updatedAt: { seconds: Math.floor(Date.now() / 1e3) }
+			} : item));
+			const toggleReplay = {
 				label: `${next ? "Aprovar" : "Remover"} anexo oficial (${d.title})`,
 				collectionName: "memberDocuments",
 				docId: d.id,
 				opType: "update",
 				payload: { approvedForOfficialDoc: next },
 				timestampFields: ["updatedAt"]
-			});
-			else await fastCommit(`${next ? "Aprovar" : "Remover"} anexo oficial (${d.title})`, `memberDocuments/${d.id}`, updateDoc(doc(db, "memberDocuments", d.id), {
+			};
+			if (!isOnlineSession()) enqueueOfflineReplay(toggleReplay);
+			else await fastCommit(toggleReplay.label, `memberDocuments/${d.id}`, updateDoc(doc(db, "memberDocuments", d.id), {
 				approvedForOfficialDoc: next,
 				updatedAt: serverTimestamp()
-			}));
-			applyOptimisticCollectionCache("memberDocuments", (prev) => prev.map((item) => item.id === d.id ? {
-				...item,
-				approvedForOfficialDoc: next,
-				updatedAt: { seconds: Math.floor(Date.now() / 1e3) }
-			} : item));
+			}), { fallbackReplay: toggleReplay });
 			recordAuditLog({
 				uid: currentUser.uid,
 				displayName: currentUser.displayName,
 				role: currentUser.role
 			}, next ? "APROVAR_ANEXO_OFICIAL" : "REMOVER_ANEXO_OFICIAL", `Anexo "${d.title}" ${next ? "aprovado para o Dossiê Oficial" : "removido do Dossiê Oficial"}.`, d.id);
 		} catch (error) {
-			handleFirestoreError(error, OperationType.UPDATE, `memberDocuments/${d.id}`);
+			console.error("Erro ao atualizar anexo oficial:", error);
+			setMDocError("Não foi possível atualizar o estado do anexo.");
 		}
 	};
 	const handleDeleteMemberDoc = async (d) => {
 		if (!isElderOrAdmin && d.uploadedByUid !== currentUser.uid) return;
 		try {
-			if (!isOnlineSession()) enqueueOfflineReplay({
+			applyOptimisticCollectionCache("memberDocuments", (prev) => prev.filter((item) => item.id !== d.id));
+			const delReplay = {
 				label: `Eliminar anexo (${d.title})`,
 				collectionName: "memberDocuments",
 				docId: d.id,
 				opType: "delete"
-			});
-			else await fastCommit(`Eliminar anexo (${d.title})`, `memberDocuments/${d.id}`, deleteDoc(doc(db, "memberDocuments", d.id)));
-			applyOptimisticCollectionCache("memberDocuments", (prev) => prev.filter((item) => item.id !== d.id));
+			};
+			if (!isOnlineSession()) enqueueOfflineReplay(delReplay);
+			else await fastCommit(delReplay.label, `memberDocuments/${d.id}`, deleteDoc(doc(db, "memberDocuments", d.id)), { fallbackReplay: delReplay });
 			recordAuditLog({
 				uid: currentUser.uid,
 				displayName: currentUser.displayName,
 				role: currentUser.role
 			}, "ELIMINAR_ANEXO_MEMBRO", `Anexo "${d.title}" eliminado.`, d.id);
 		} catch (error) {
-			handleFirestoreError(error, OperationType.DELETE, `memberDocuments/${d.id}`);
+			console.error("Erro ao eliminar anexo:", error);
+			setMDocError("Não foi possível eliminar o anexo.");
 		}
 	};
 	const handleOpenOrDownloadMemberDoc = async (d, mode) => {
@@ -97998,168 +98456,180 @@ var DocumentsModule = ({ members, contributions, expenses, loans = [], enterpris
 				})]
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "grid grid-cols-1 md:grid-cols-2 gap-4",
-				children: [
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-[#DCE6F5] rounded-2xl p-5 flex flex-col justify-between gap-4",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
-							className: "text-base font-bold text-[#0A2E6E]",
-							children: "1. Registo Geral de Membros (Angola & Diáspora)"
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-							className: "text-xs text-slate-500 mt-1 leading-relaxed",
-							children: "Tabela completa por geração, linhagem, códigos únicos anti-duplicidade e localização."
-						})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "flex flex-wrap gap-2",
-							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-									type: "button",
-									onClick: () => guardedDownload(() => setPdfPreviewPayload({
-										kind: "members",
-										members,
-										filterLabel: "Todos os Membros",
-										settings
-									})),
-									className: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E]",
-									children: [canDownloadProtectedFiles ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-3.5 h-3.5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
-										"PDF Completo (",
-										members.length,
-										")"
-									] })]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-									type: "button",
-									onClick: () => guardedDownload(() => setPdfPreviewPayload({
-										kind: "members",
-										members: members.filter((m) => m.residesInAngola),
-										filterLabel: "Membros Residentes em Angola",
-										settings
-									})),
-									className: "inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50",
-									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Só Angola" })
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-									type: "button",
-									onClick: () => guardedDownload(() => setPdfPreviewPayload({
-										kind: "members",
-										members: members.filter((m) => !m.residesInAngola),
-										filterLabel: "Membros na Diáspora",
-										settings
-									})),
-									className: "inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50",
-									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Só Diáspora" })
-								})
-							]
-						})]
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-[#DCE6F5] rounded-2xl p-5 flex flex-col justify-between gap-4",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
-							className: "text-base font-bold text-[#0A2E6E]",
-							children: "2. Relatório Financeiro da Caixa da Família"
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-							className: "text-xs text-slate-500 mt-1 leading-relaxed",
-							children: "Saldo consolidado em Kwanzas, tabela de contribuições, despesas e empresas familiares."
-						})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-							type: "button",
-							onClick: () => guardedDownload(() => setPdfPreviewPayload({
-								kind: "treasury",
-								contributions,
-								expenses,
-								enterprises,
-								settings,
-								loans
-							})),
-							className: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs font-extrabold hover:bg-[#E0A300]",
-							children: [canDownloadProtectedFiles ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-3.5 h-3.5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Baixar Relatório da Caixa (PDF)" })]
-						}) })]
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-[#DCE6F5] rounded-2xl p-5 flex flex-col justify-between gap-4",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
-							className: "text-base font-bold text-[#0A2E6E]",
-							children: "3. Dossiê Histórico Completo (Tudo + Todas as Fotos)"
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-							className: "text-xs text-slate-500 mt-1 leading-relaxed",
-							children: [
-								"Arquivo integral do mais antigo para o mais novo com ",
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "todas as informações, publicações aprovadas, eventos, histórias, comentários, atas e todas as fotografias" }),
-								" sem limite."
-							]
-						})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-							type: "button",
-							onClick: () => guardedDownload(() => setPdfPreviewPayload({
-								kind: "history",
-								events,
-								documents,
-								settings,
-								members,
-								posts,
-								stories,
-								memberDocuments,
-								kinshipAssertions,
-								contributions,
-								expenses,
-								loans,
-								enterprises
-							})),
-							className: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E]",
-							children: [canDownloadProtectedFiles ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-3.5 h-3.5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Baixar Dossiê Histórico (PDF)" })]
-						}) })]
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-[#DCE6F5] rounded-2xl p-5 flex flex-col justify-between gap-4",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
-							className: "text-base font-bold text-[#0A2E6E]",
-							children: "4. Ficha Individual & Linhagem Genealógica"
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-							className: "text-xs text-slate-500 mt-1 leading-relaxed",
-							children: "Certificado individual em PDF com dados biográficos, pais, cônjuge(s), filhos, histórias, documentos e linha do tempo cronológica. A sua própria história pode ser descarregada livremente sem autorização."
-						})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "flex flex-wrap items-center gap-2",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", {
-								value: chosenMember?.id || "",
-								onChange: (e) => setSelectedMemberId(e.target.value),
-								"aria-label": "Escolher membro para ficha PDF",
-								className: "flex-1 min-w-[180px] px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white",
-								children: [...members].sort((a, b) => a.generation - b.generation || (a.birthDate || "9999-99-99").localeCompare(b.birthDate || "9999-99-99")).map((m) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", {
-									value: m.id,
-									children: [
-										m.memberCode,
-										" — ",
-										m.fullName,
-										isOwnMemberRecord(m) ? " (Minha História — Livre)" : ""
-									]
-								}, m.id))
-							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-								type: "button",
-								disabled: !chosenMember,
-								onClick: () => {
-									if (!chosenMember) return;
-									const run = () => setPdfPreviewPayload({
-										kind: "member",
-										member: chosenMember,
-										allMembers: members,
-										contact: null,
-										settings,
-										events,
-										posts,
-										stories,
-										memberDocuments,
-										kinshipAssertions,
-										contributions,
-										expenses,
-										loans,
-										enterprises
-									});
-									if (isOwnSelectedMember || canDownloadProtectedFiles) run();
-									else guardedDownload(run);
-								},
-								className: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E] disabled:opacity-50 whitespace-nowrap",
-								children: [canDownloadProtectedFiles || isOwnSelectedMember ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-3.5 h-3.5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: isOwnSelectedMember ? "Baixar Minha História (PDF)" : canDownloadProtectedFiles ? "Gerar Ficha PDF" : "Pedir Liberação PDF" })]
+				className: "space-y-3",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "flex flex-col sm:flex-row sm:items-end justify-between gap-1 px-0.5",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+						className: "text-sm font-extrabold uppercase tracking-wide text-[#0A2E6E]",
+						children: "Relatórios Oficiais por Categoria (PDF)"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "text-xs text-slate-500",
+						children: "Escolha um documento específico abaixo para pré-visualizar ou descarregar."
+					})] })
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid grid-cols-1 md:grid-cols-2 gap-4",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "bg-white border border-[#DCE6F5] rounded-2xl p-5 flex flex-col justify-between gap-4",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+								className: "text-base font-bold text-[#0A2E6E]",
+								children: "1. Registo Geral de Membros (Angola & Diáspora)"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-xs text-slate-500 mt-1 leading-relaxed",
+								children: "Tabela completa por geração, linhagem, códigos únicos anti-duplicidade e localização."
+							})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex flex-wrap gap-2",
+								children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+										type: "button",
+										onClick: () => guardedDownload(() => setPdfPreviewPayload({
+											kind: "members",
+											members,
+											filterLabel: "Todos os Membros",
+											settings
+										})),
+										className: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E]",
+										children: [canDownloadProtectedFiles ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-3.5 h-3.5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+											"PDF Completo (",
+											members.length,
+											")"
+										] })]
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										onClick: () => guardedDownload(() => setPdfPreviewPayload({
+											kind: "members",
+											members: members.filter((m) => m.residesInAngola),
+											filterLabel: "Membros Residentes em Angola",
+											settings
+										})),
+										className: "inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50",
+										children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Só Angola" })
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										onClick: () => guardedDownload(() => setPdfPreviewPayload({
+											kind: "members",
+											members: members.filter((m) => !m.residesInAngola),
+											filterLabel: "Membros na Diáspora",
+											settings
+										})),
+										className: "inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50",
+										children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Só Diáspora" })
+									})
+								]
 							})]
-						})]
-					})
-				]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "bg-white border border-[#DCE6F5] rounded-2xl p-5 flex flex-col justify-between gap-4",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+								className: "text-base font-bold text-[#0A2E6E]",
+								children: "2. Relatório Financeiro da Caixa da Família"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-xs text-slate-500 mt-1 leading-relaxed",
+								children: "Saldo consolidado em Kwanzas, tabela de contribuições, despesas e empresas familiares."
+							})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: () => guardedDownload(() => setPdfPreviewPayload({
+									kind: "treasury",
+									contributions,
+									expenses,
+									enterprises,
+									settings,
+									loans
+								})),
+								className: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs font-extrabold hover:bg-[#E0A300]",
+								children: [canDownloadProtectedFiles ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-3.5 h-3.5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Baixar Relatório da Caixa (PDF)" })]
+							}) })]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "bg-white border border-[#DCE6F5] rounded-2xl p-5 flex flex-col justify-between gap-4",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+								className: "text-base font-bold text-[#0A2E6E]",
+								children: "3. Dossiê Histórico Completo (Tudo + Todas as Fotos)"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+								className: "text-xs text-slate-500 mt-1 leading-relaxed",
+								children: [
+									"Arquivo integral do mais antigo para o mais novo com ",
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "todas as informações, publicações aprovadas, eventos, histórias, comentários, atas e todas as fotografias" }),
+									" sem limite."
+								]
+							})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: () => guardedDownload(() => setPdfPreviewPayload({
+									kind: "history",
+									events,
+									documents,
+									settings,
+									members,
+									posts,
+									stories,
+									memberDocuments,
+									kinshipAssertions,
+									contributions,
+									expenses,
+									loans,
+									enterprises
+								})),
+								className: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E]",
+								children: [canDownloadProtectedFiles ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-3.5 h-3.5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Baixar Dossiê Histórico (PDF)" })]
+							}) })]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "bg-white border border-[#DCE6F5] rounded-2xl p-5 flex flex-col justify-between gap-4",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+								className: "text-base font-bold text-[#0A2E6E]",
+								children: "4. Ficha Individual & Linhagem Genealógica"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-xs text-slate-500 mt-1 leading-relaxed",
+								children: "Certificado individual em PDF com dados biográficos, pais, cônjuge(s), filhos, histórias, documentos e linha do tempo cronológica. A sua própria história pode ser descarregada livremente sem autorização."
+							})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex flex-wrap items-center gap-2",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", {
+									value: chosenMember?.id || "",
+									onChange: (e) => setSelectedMemberId(e.target.value),
+									"aria-label": "Escolher membro para ficha PDF",
+									className: "flex-1 min-w-[180px] px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white",
+									children: [...members].sort((a, b) => a.generation - b.generation || (a.birthDate || "9999-99-99").localeCompare(b.birthDate || "9999-99-99")).map((m) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", {
+										value: m.id,
+										children: [
+											m.memberCode,
+											" — ",
+											m.fullName,
+											isOwnMemberRecord(m) ? " (Minha História — Livre)" : ""
+										]
+									}, m.id))
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+									type: "button",
+									disabled: !chosenMember,
+									onClick: () => {
+										if (!chosenMember) return;
+										const run = () => setPdfPreviewPayload({
+											kind: "member",
+											member: chosenMember,
+											allMembers: members,
+											contact: null,
+											settings,
+											events,
+											posts,
+											stories,
+											memberDocuments,
+											kinshipAssertions,
+											contributions,
+											expenses,
+											loans,
+											enterprises
+										});
+										if (isOwnSelectedMember || canDownloadProtectedFiles) run();
+										else guardedDownload(run);
+									},
+									className: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#155EEF] text-white text-xs font-semibold hover:bg-[#0A2E6E] disabled:opacity-50 whitespace-nowrap",
+									children: [canDownloadProtectedFiles || isOwnSelectedMember ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-3.5 h-3.5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: isOwnSelectedMember ? "Baixar Minha História (PDF)" : canDownloadProtectedFiles ? "Gerar Ficha PDF" : "Pedir Liberação PDF" })]
+								})]
+							})]
+						})
+					]
+				})]
 			}),
 			showForm && canManageDocs && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
 				onSubmit: handleCreateDocument,
@@ -102741,24 +103211,29 @@ var MembersModule = ({ members, directory = [], posts = [], events = [], stories
 				photoUrl: nextPhotoUrl
 			};
 			applyOptimisticCollectionCache("members", (prev) => prev.map((m) => m.id === selectedMember.id ? optimisticUpdatedMember : m));
-			if (!navigator.onLine || !auth.currentUser) enqueueOfflineReplay({
+			const memberEditReplay = {
 				label: `Edição de ${selectedMember.fullName}`,
 				collectionName: "members",
 				docId: selectedMember.id,
 				opType: "update",
 				payload: patchData,
 				timestampFields: ["updatedAt"]
-			});
-			else await fastCommit(`Edição de ${selectedMember.fullName}`, `members/${selectedMember.id}`, updateDoc(doc(db, "members", selectedMember.id), {
+			};
+			if (!navigator.onLine || !auth.currentUser) enqueueOfflineReplay(memberEditReplay);
+			else await fastCommit(memberEditReplay.label, `members/${selectedMember.id}`, updateDoc(doc(db, "members", selectedMember.id), {
 				...patchData,
 				updatedAt: serverTimestamp()
-			}), { toastOnSuccess: true });
+			}), {
+				toastOnSuccess: true,
+				fallbackReplay: memberEditReplay
+			});
 			recordAuditLog(auditActor, "UPDATE_MEMBER", `Ficha do membro ${selectedMember.fullName} (${selectedMember.memberCode}) atualizada.`, selectedMember.id);
 			setSelectedMember(optimisticUpdatedMember);
 			setEditingMember(false);
 		} catch (error) {
-			if (error instanceof Error && !error.message.includes("Firestore")) setEditError(error.message);
-			else handleFirestoreError(error, OperationType.UPDATE, `members/${selectedMember.id}`);
+			const msg = error instanceof Error ? error.message : String(error);
+			setEditError(/permission|insufficient/i.test(msg) ? "Sem permissão no Firebase (PERMISSION_DENIED) para guardar esta edição." : !msg.includes("Firestore") ? msg : "Não foi possível confirmar a edição no Firebase. Ficou guardada no dispositivo.");
+			console.error("Erro ao editar membro:", error);
 		} finally {
 			setSavingEdit(false);
 		}
@@ -102794,23 +103269,6 @@ var MembersModule = ({ members, directory = [], posts = [], events = [], stories
 				reportedByName: safeReporterName,
 				status: "pending"
 			};
-			const isOnline = (typeof navigator === "undefined" || navigator.onLine) && Boolean(auth.currentUser);
-			if (!isOnline) enqueueOfflineReplay({
-				label: `Comunicação de falecimento (${safeDeceasedName})`,
-				collectionName: "deathReports",
-				docId: reportId,
-				opType: "set",
-				payload: reportPayload,
-				timestampFields: ["createdAt", "updatedAt"]
-			});
-			else {
-				const now = serverTimestamp();
-				await fastCommit(`Comunicação de falecimento (${safeDeceasedName})`, `deathReports/${reportId}`, setDoc(doc(db, "deathReports", reportId), {
-					...reportPayload,
-					createdAt: now,
-					updatedAt: now
-				}));
-			}
 			const nowSec = Math.floor(Date.now() / 1e3);
 			applyOptimisticCollectionCache("deathReports", (prev) => [{
 				id: reportId,
@@ -102818,6 +103276,24 @@ var MembersModule = ({ members, directory = [], posts = [], events = [], stories
 				createdAt: { seconds: nowSec },
 				updatedAt: { seconds: nowSec }
 			}, ...prev.filter((r) => r.id !== reportId)]);
+			const deathReplay = {
+				label: `Comunicação de falecimento (${safeDeceasedName})`,
+				collectionName: "deathReports",
+				docId: reportId,
+				opType: "set",
+				payload: reportPayload,
+				timestampFields: ["createdAt", "updatedAt"]
+			};
+			const isOnline = (typeof navigator === "undefined" || navigator.onLine) && Boolean(auth.currentUser);
+			if (!isOnline) enqueueOfflineReplay(deathReplay);
+			else {
+				const now = serverTimestamp();
+				await fastCommit(deathReplay.label, `deathReports/${reportId}`, setDoc(doc(db, "deathReports", reportId), {
+					...reportPayload,
+					createdAt: now,
+					updatedAt: now
+				}), { fallbackReplay: deathReplay });
+			}
 			setDeathActionNotice(!isOnline ? `Comunicação de falecimento de "${reportingDeathMember.fullName}" guardada offline no dispositivo. Será sincronizada automaticamente quando ficar online.` : `Comunicação de falecimento de "${reportingDeathMember.fullName}" enviada ao Administrador e aos Mais Velhos para confirmação.`);
 			setReportingDeathMember(null);
 			setReportDeathPlace("");
@@ -103553,7 +104029,12 @@ var MembersModule = ({ members, directory = [], posts = [], events = [], stories
 					opType: "delete"
 				}, { silentToast: true });
 			} else {
-				await fastCommit(`Remover membro (${member.fullName})`, `members/${member.id}`, deleteDoc(doc(db, "members", member.id)));
+				await fastCommit(`Remover membro (${member.fullName})`, `members/${member.id}`, deleteDoc(doc(db, "members", member.id)), { fallbackReplay: {
+					label: `Remover membro (${member.fullName})`,
+					collectionName: "members",
+					docId: member.id,
+					opType: "delete"
+				} });
 				await deleteDoc(doc(db, "memberIdentityIndex", member.identitySignature)).catch(() => void 0);
 				await deleteDoc(doc(db, "memberContacts", member.id)).catch(() => void 0);
 				if (member.documentHash) await deleteDoc(doc(db, "memberIdentityIndex", member.documentHash)).catch(() => void 0);
@@ -107904,7 +108385,7 @@ function registerSW(options = {}) {
 	return updateServiceWorker;
 }
 // src/hooks/usePWAUpdate.ts
-var LOCAL_VERSION = "1.11.0-2026-12-24T11-29-27-715Z";
+var LOCAL_VERSION = "1.14.0-2026-12-24T18-29-26-952Z";
 var initialized = false;
 var currentState = {
 	needRefresh: false,
@@ -138893,6 +139374,7 @@ var SettingsAdminModule = ({ settings, currentUserAccount, fileRequests = [], me
 	const isElderOrAdmin = currentUserAccount.role === "super_admin" || currentUserAccount.role === "elder";
 	const canEditFamily = isElderOrAdmin || currentUserAccount.role === "secretary";
 	const totalMembersFallback = members.length || membersCount;
+	const syncQueue = useSyncQueue();
 	const [familyName, setFamilyName] = (0, import_react.useState)(settings.familyName);
 	const [village, setVillage] = (0, import_react.useState)(settings.village);
 	const [region, setRegion] = (0, import_react.useState)(settings.region);
@@ -138959,7 +139441,7 @@ var SettingsAdminModule = ({ settings, currentUserAccount, fileRequests = [], me
 		const byId = /* @__PURE__ */ new Map();
 		for (const item of localCached) byId.set(item.id, item);
 		for (const item of remoteLogs) byId.set(item.id, item);
-		const merged = Array.from(byId.values()).sort((a, b) => getAuditTimestampMs(b) - getAuditTimestampMs(a)).slice(0, 500);
+		const merged = overlayPendingReplayOps("securityAuditLogs", Array.from(byId.values())).sort((a, b) => getAuditTimestampMs(b) - getAuditTimestampMs(a)).slice(0, 500);
 		setAuditLogs(merged);
 		writeOfflineSnapshot("securityAuditLogs", merged);
 	};
@@ -138968,7 +139450,10 @@ var SettingsAdminModule = ({ settings, currentUserAccount, fileRequests = [], me
 		const onCacheUpdate = (ev) => {
 			if (ev.detail?.key === "securityAuditLogs") {
 				const next = readOfflineSnapshot("securityAuditLogs");
-				if (next) setAuditLogs([...next].sort((a, b) => getAuditTimestampMs(b) - getAuditTimestampMs(a)));
+				if (next) {
+					const overlaid = overlayPendingReplayOps("securityAuditLogs", next);
+					setAuditLogs([...overlaid].sort((a, b) => getAuditTimestampMs(b) - getAuditTimestampMs(a)));
+				}
 			}
 		};
 		window.addEventListener("nkanga-offline-cache-updated", onCacheUpdate);
@@ -140866,6 +141351,15 @@ var SettingsAdminModule = ({ settings, currentUserAccount, fileRequests = [], me
 						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							className: "flex flex-wrap items-center gap-2 shrink-0",
 							children: [
+								(syncQueue.pendingCount > 0 || syncQueue.errorCount > 0) && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+									type: "button",
+									onClick: () => void (syncQueue.errorCount > 0 ? syncQueue.retryFailed() : syncQueue.syncNow()),
+									className: `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border ${syncQueue.errorCount > 0 ? "bg-red-50 text-red-700 border-red-200 hover:bg-red-100" : "bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100"}`,
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(WifiOff, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: "tabular-nums",
+										children: syncQueue.errorCount > 0 ? `${syncQueue.errorCount} erro(s) · Reenviar` : `${syncQueue.pendingCount} pendente(s) · Sincronizar`
+									})]
+								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 									type: "button",
 									disabled: refreshingAudit,
@@ -141738,79 +142232,104 @@ var SettingsAdminModule = ({ settings, currentUserAccount, fileRequests = [], me
 	});
 };
 // src/components/Sidebar.tsx
-var NAV_ITEMS = [
+var NAV_GROUPS = [
 	{
-		id: "inicio",
-		label: "Início",
-		icon: House
+		title: "Principal",
+		items: [
+			{
+				id: "inicio",
+				label: "Início",
+				icon: House
+			},
+			{
+				id: "perfil",
+				label: "Meu Perfil",
+				icon: CircleUserRound
+			},
+			{
+				id: "redesocial",
+				label: "Rede Social",
+				icon: Sparkles
+			}
+		]
 	},
 	{
-		id: "perfil",
-		label: "Meu Perfil",
-		icon: CircleUserRound
+		title: "Família & Memória",
+		items: [
+			{
+				id: "familia",
+				label: "Nossa Família",
+				icon: GitBranch
+			},
+			{
+				id: "membros",
+				label: "Membros",
+				icon: Users
+			},
+			{
+				id: "eventos",
+				label: "Eventos",
+				icon: Calendar
+			},
+			{
+				id: "historias",
+				label: "Histórias",
+				icon: BookOpen
+			},
+			{
+				id: "receitas",
+				label: "Receitas Tradicionais",
+				icon: Leaf
+			}
+		]
 	},
 	{
-		id: "redesocial",
-		label: "Rede Social",
-		icon: Sparkles
-	},
-	{
-		id: "familia",
-		label: "Nossa Família",
-		icon: GitBranch
-	},
-	{
-		id: "membros",
-		label: "Membros",
-		icon: Users
-	},
-	{
-		id: "caixa",
-		label: "Caixa & Empresas",
-		icon: Landmark
-	},
-	{
-		id: "eventos",
-		label: "Eventos",
-		icon: Calendar
-	},
-	{
-		id: "historias",
-		label: "Histórias",
-		icon: BookOpen
-	},
-	{
-		id: "receitas",
-		label: "Receitas Tradicionais",
-		icon: Leaf
-	},
-	{
-		id: "documentos",
-		label: "Documentos",
-		icon: FileText
-	},
-	{
-		id: "comunicacoes",
-		label: "Comunicações",
-		icon: MessageSquare
-	},
-	{
-		id: "definicoes",
-		label: "Definições",
-		icon: Settings
+		title: "Gestão & Apoio",
+		items: [
+			{
+				id: "caixa",
+				label: "Caixa & Empresas",
+				icon: Landmark
+			},
+			{
+				id: "documentos",
+				label: "Documentos",
+				icon: FileText
+			},
+			{
+				id: "comunicacoes",
+				label: "Comunicações",
+				icon: MessageSquare
+			},
+			{
+				id: "definicoes",
+				label: "Definições",
+				icon: Settings
+			}
+		]
 	}
 ];
+var CORE_ONLY_SECTIONS = /* @__PURE__ */ new Set([
+	"membros",
+	"caixa",
+	"historias",
+	"receitas",
+	"documentos"
+]);
 var Sidebar = ({ activeSection, onSelectSection, onSignOut, mobileOpen, onCloseMobile, familyName, village, logoImageUrl, isCoreFamilyMember = true, hasPersonalDebts = false }) => {
-	const visibleItems = isCoreFamilyMember ? NAV_ITEMS : NAV_ITEMS.filter((item) => item.id !== "membros" && item.id !== "caixa" && item.id !== "historias" && item.id !== "receitas" && item.id !== "documentos");
+	const visibleGroups = NAV_GROUPS.map((group) => ({
+		...group,
+		items: isCoreFamilyMember ? group.items : group.items.filter((item) => !CORE_ONLY_SECTIONS.has(item.id))
+	})).filter((group) => group.items.length > 0);
 	const navContent = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 		className: "flex flex-col h-full bg-gradient-to-b from-[#0A2E6E] to-[#082252] text-white w-64 shrink-0 select-none border-r border-[#155EEF]/25",
 		children: [
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "px-5 py-5 flex items-center justify-between border-b border-white/10",
+				className: "px-5 py-4 flex items-center justify-between border-b border-white/10",
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "flex items-center gap-3 min-w-0",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: "w-11 h-11 rounded-full bg-white border-2 border-[#F4B400] p-0.5 shrink-0 overflow-hidden",
+						className: "w-10 h-10 rounded-full bg-white border-2 border-[#F4B400] p-0.5 shrink-0 overflow-hidden",
 						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FamilyImage, {
 							src: logoImageUrl || defaultEmblemImg,
 							fallbackSrc: defaultEmblemImg,
@@ -141823,7 +142342,7 @@ var Sidebar = ({ activeSection, onSelectSection, onSignOut, mobileOpen, onCloseM
 							className: "font-display font-bold text-sm leading-tight truncate",
 							children: ["Família ", familyName]
 						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-							className: "text-xs text-[#F4B400] font-semibold truncate",
+							className: "text-[11px] text-[#F4B400] font-semibold truncate",
 							children: village
 						})]
 					})]
@@ -141836,30 +142355,52 @@ var Sidebar = ({ activeSection, onSelectSection, onSignOut, mobileOpen, onCloseM
 				})]
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("nav", {
-				className: "flex-1 px-3 py-4 space-y-1 overflow-y-auto",
-				children: visibleItems.map((item) => {
-					const Icon = item.icon;
-					const active = activeSection === item.id;
-					return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-						type: "button",
-						onClick: () => {
-							onSelectSection(item.id);
-							onCloseMobile();
-						},
-						className: `w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${active ? "bg-[#1B6CE8] text-white shadow-sm" : "text-blue-100 hover:bg-white/10 hover:text-white"}`,
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Icon, { className: `w-4 h-4 shrink-0 ${active ? "text-[#F4B400]" : "text-blue-200"}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-							className: "truncate",
-							children: item.label
-						})]
-					}, item.id);
-				})
+				"aria-label": "Menu principal",
+				className: "flex-1 px-3 py-3 space-y-4 overflow-y-auto",
+				children: visibleGroups.map((group) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "space-y-0.5",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "px-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-blue-300/75",
+						children: group.title
+					}), group.items.map((item) => {
+						const Icon = item.icon;
+						const active = activeSection === item.id;
+						const showDebtDot = item.id === "caixa" && hasPersonalDebts;
+						return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							"aria-current": active ? "page" : void 0,
+							onClick: () => {
+								onSelectSection(item.id);
+								onCloseMobile();
+							},
+							className: `relative w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-[13.5px] font-medium transition-colors whitespace-nowrap ${active ? "bg-[#1B6CE8] text-white shadow-sm" : "text-blue-100/95 hover:bg-white/10 hover:text-white"}`,
+							children: [
+								active && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									"aria-hidden": "true",
+									className: "absolute left-0 top-1.5 bottom-1.5 w-1 rounded-r-full bg-[#F4B400]"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "flex items-center gap-2.5 min-w-0",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Icon, { className: `w-4 h-4 shrink-0 ${active ? "text-[#F4B400]" : "text-blue-200"}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: "truncate",
+										children: item.label
+									})]
+								}),
+								showDebtDot && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									title: "Tem valores ou empréstimos pendentes na Caixa",
+									className: "w-2 h-2 rounded-full bg-[#F4B400] ring-2 ring-[#F4B400]/30 shrink-0"
+								})
+							]
+						}, item.id);
+					})]
+				}, group.title))
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 				className: "p-3 border-t border-white/10",
 				children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 					type: "button",
 					onClick: onSignOut,
-					className: "w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium text-blue-100 hover:bg-white/10 hover:text-white transition-colors whitespace-nowrap",
+					className: "w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium text-blue-100 hover:bg-white/10 hover:text-white transition-colors whitespace-nowrap",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(LogOut, { className: "w-4 h-4 shrink-0 text-[#F4B400]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Sair" })]
 				})
 			})
@@ -144773,22 +145314,26 @@ var StoriesModule = ({ stories, members, settings, currentUid, authorName, userR
 					relatedMemberNames: relatedNames,
 					...isElderOrAdmin ? { approvedForOfficialDoc } : {}
 				};
-				if (!isLiveOnline) enqueueOfflineReplay({
+				applyOptimisticCollectionCache("stories", (prev) => prev.map((s) => s.id === editingStory.id ? {
+					...s,
+					...updatePlain
+				} : s));
+				const storyUpdateReplay = {
 					label: `Edição da história "${cleanTitle}"`,
 					collectionName: "stories",
 					docId: editingStory.id,
 					opType: "update",
 					payload: updatePlain,
 					timestampFields: ["updatedAt"]
-				});
+				};
+				if (!isLiveOnline) enqueueOfflineReplay(storyUpdateReplay);
 				else await fastCommit(`Atualização da história "${cleanTitle}"`, `stories/${editingStory.id}`, updateDoc(doc(db, "stories", editingStory.id), {
 					...updatePlain,
 					updatedAt: serverTimestamp()
-				}), { toastOnSuccess: true });
-				applyOptimisticCollectionCache("stories", (prev) => prev.map((s) => s.id === editingStory.id ? {
-					...s,
-					...updatePlain
-				} : s));
+				}), {
+					toastOnSuccess: true,
+					fallbackReplay: storyUpdateReplay
+				});
 				recordAuditLog({
 					uid: effectiveActorUid,
 					displayName: safeAuthor,
@@ -144813,27 +145358,31 @@ var StoriesModule = ({ stories, members, settings, currentUid, authorName, userR
 					authorName: safeAuthor,
 					createdBy: effectiveActorUid
 				};
-				if (!isLiveOnline) enqueueOfflineReplay({
+				applyOptimisticCollectionCache("stories", (prev) => [{
+					id: storyId,
+					...newPlain,
+					createdAt: { seconds: Math.floor(Date.now() / 1e3) }
+				}, ...prev.filter((s) => s.id !== storyId)]);
+				const storyCreateReplay = {
 					label: `Nova história "${cleanTitle}"`,
 					collectionName: "stories",
 					docId: storyId,
 					opType: "set",
 					payload: newPlain,
 					timestampFields: ["createdAt", "updatedAt"]
-				});
+				};
+				if (!isLiveOnline) enqueueOfflineReplay(storyCreateReplay);
 				else {
 					const now = serverTimestamp();
 					await fastCommit(`Nova história "${cleanTitle}"`, `stories/${storyId}`, setDoc(doc(db, "stories", storyId), {
 						...newPlain,
 						createdAt: now,
 						updatedAt: now
-					}), { toastOnSuccess: true });
+					}), {
+						toastOnSuccess: true,
+						fallbackReplay: storyCreateReplay
+					});
 				}
-				applyOptimisticCollectionCache("stories", (prev) => [{
-					id: storyId,
-					...newPlain,
-					createdAt: { seconds: Math.floor(Date.now() / 1e3) }
-				}, ...prev.filter((s) => s.id !== storyId)]);
 				recordAuditLog({
 					uid: effectiveActorUid,
 					displayName: safeAuthor,
@@ -144861,43 +145410,46 @@ var StoriesModule = ({ stories, members, settings, currentUid, authorName, userR
 		const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
 		try {
 			const next = !story.approvedForOfficialDoc;
-			if (!isLiveOnline) enqueueOfflineReplay({
+			applyOptimisticCollectionCache("stories", (prev) => prev.map((s) => s.id === story.id ? {
+				...s,
+				approvedForOfficialDoc: next
+			} : s));
+			const toggleReplay = {
 				label: "Aprovação de história no Dossiê Oficial",
 				collectionName: "stories",
 				docId: story.id,
 				opType: "update",
 				payload: { approvedForOfficialDoc: next },
 				timestampFields: ["updatedAt"]
-			});
+			};
+			if (!isLiveOnline) enqueueOfflineReplay(toggleReplay);
 			else await fastCommit("Aprovação de história no Dossiê Oficial", `stories/${story.id}`, updateDoc(doc(db, "stories", story.id), {
 				approvedForOfficialDoc: next,
 				updatedAt: serverTimestamp()
-			}));
-			applyOptimisticCollectionCache("stories", (prev) => prev.map((s) => s.id === story.id ? {
-				...s,
-				approvedForOfficialDoc: next
-			} : s));
+			}), { fallbackReplay: toggleReplay });
 			recordAuditLog({
 				uid: currentUid,
 				displayName: authorName,
 				role: userRole
 			}, next ? "APROVAR_HISTORIA_OFICIAL" : "REMOVER_HISTORIA_OFICIAL", `História "${story.title}" ${next ? "incluída no" : "removida do"} Dossiê Oficial.`, story.id);
 		} catch (error) {
-			handleFirestoreError(error, OperationType.UPDATE, `stories/${story.id}`);
+			console.error("Erro ao aprovar história:", error);
+			setFormError("Não foi possível atualizar a aprovação da história.");
 		}
 	};
 	const handleDeleteStory = async (story) => {
 		if (!isElderOrAdmin && story.createdBy !== currentUid) return;
 		const isLiveOnline = Boolean(navigator.onLine && auth.currentUser);
 		try {
-			if (!isLiveOnline) enqueueOfflineReplay({
+			applyOptimisticCollectionCache("stories", (prev) => prev.filter((s) => s.id !== story.id));
+			const delReplay = {
 				label: `Remoção da história "${story.title}"`,
 				collectionName: "stories",
 				docId: story.id,
 				opType: "delete"
-			});
-			else await fastCommit("Remoção de história", `stories/${story.id}`, deleteDoc(doc(db, "stories", story.id)));
-			applyOptimisticCollectionCache("stories", (prev) => prev.filter((s) => s.id !== story.id));
+			};
+			if (!isLiveOnline) enqueueOfflineReplay(delReplay);
+			else await fastCommit("Remoção de história", `stories/${story.id}`, deleteDoc(doc(db, "stories", story.id)), { fallbackReplay: delReplay });
 			recordAuditLog({
 				uid: currentUid,
 				displayName: authorName,
@@ -144905,7 +145457,8 @@ var StoriesModule = ({ stories, members, settings, currentUid, authorName, userR
 			}, "ELIMINAR_HISTORIA", `História "${story.title}" removida do arquivo.`, story.id);
 			setFeedback("História removida do arquivo.");
 		} catch (error) {
-			handleFirestoreError(error, OperationType.DELETE, `stories/${story.id}`);
+			console.error("Erro ao remover história:", error);
+			setFormError("Não foi possível remover a história do arquivo.");
 		}
 	};
 	if (!isCoreFamilyMember) return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -145931,22 +146484,6 @@ var TraditionalRemediesModule = ({ diseases, remedies, settings, currentUid, aut
 				createdBy: currentUid,
 				createdByName: safeAuthor
 			};
-			if (!(typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser))) enqueueOfflineReplay({
-				label: `Nova doença "${cleanName}"`,
-				collectionName: "traditionalDiseases",
-				docId: diseaseId,
-				opType: "set",
-				payload: plainPayload,
-				timestampFields: ["createdAt", "updatedAt"]
-			});
-			else {
-				const now = serverTimestamp();
-				await fastCommit(`Registo da doença "${cleanName}"`, `traditionalDiseases/${diseaseId}`, setDoc(doc(db, "traditionalDiseases", diseaseId), {
-					...plainPayload,
-					createdAt: now,
-					updatedAt: now
-				}));
-			}
 			applyOptimisticCollectionCache("traditionalDiseases", (prev) => [{
 				id: diseaseId,
 				familyId: FAMILY_ID,
@@ -145958,6 +146495,23 @@ var TraditionalRemediesModule = ({ diseases, remedies, settings, currentUid, aut
 				createdAt: { seconds: Math.floor(Date.now() / 1e3) },
 				updatedAt: { seconds: Math.floor(Date.now() / 1e3) }
 			}, ...prev.filter((d) => d.id !== diseaseId)]);
+			const diseaseReplay = {
+				label: `Nova doença "${cleanName}"`,
+				collectionName: "traditionalDiseases",
+				docId: diseaseId,
+				opType: "set",
+				payload: plainPayload,
+				timestampFields: ["createdAt", "updatedAt"]
+			};
+			if (!(typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser))) enqueueOfflineReplay(diseaseReplay);
+			else {
+				const now = serverTimestamp();
+				await fastCommit(`Registo da doença "${cleanName}"`, `traditionalDiseases/${diseaseId}`, setDoc(doc(db, "traditionalDiseases", diseaseId), {
+					...plainPayload,
+					createdAt: now,
+					updatedAt: now
+				}), { fallbackReplay: diseaseReplay });
+			}
 			recordAuditLog({
 				uid: currentUid,
 				displayName: safeAuthor,
@@ -145970,8 +146524,9 @@ var TraditionalRemediesModule = ({ diseases, remedies, settings, currentUid, aut
 			setNewDiseaseDesc("");
 			setSuccessMsg(`Doença "${cleanName}" adicionada e selecionada.`);
 		} catch (err) {
-			setErrorMsg(err instanceof Error ? err.message : "Não foi possível registar a doença.");
-			handleFirestoreError(err, OperationType.CREATE, "traditionalDiseases");
+			console.error("Erro ao registar doença:", err);
+			const errMsg = err instanceof Error ? err.message : String(err);
+			setErrorMsg(/permission|insufficient/i.test(errMsg) ? "Permissão recusada ao registar a doença." : "Não foi possível registar a doença.");
 		} finally {
 			setSavingDisease(false);
 		}
@@ -146025,32 +146580,6 @@ var TraditionalRemediesModule = ({ diseases, remedies, settings, currentUid, aut
 					notes: cleanNotes || "",
 					photoUrl: finalPhotoUrl || ""
 				};
-				if (!isLiveOnline) enqueueOfflineReplay({
-					label: `Edição da receita "${cleanTitle}"`,
-					collectionName: "traditionalRemedies",
-					docId: editingRemedy.id,
-					opType: "update",
-					payload: {
-						...plainUpdate,
-						diseaseId: rDiseaseId ? rDiseaseId : "__deleteField__",
-						originOrSource: cleanOrigin ? cleanOrigin : "__deleteField__",
-						notes: cleanNotes ? cleanNotes : "__deleteField__",
-						photoUrl: finalPhotoUrl ? finalPhotoUrl : "__deleteField__"
-					},
-					timestampFields: ["updatedAt"]
-				});
-				else await fastCommit(`Atualização da receita "${cleanTitle}"`, `traditionalRemedies/${editingRemedy.id}`, updateDoc(doc(db, "traditionalRemedies", editingRemedy.id), {
-					title: cleanTitle,
-					diseaseId: rDiseaseId ? rDiseaseId : deleteField(),
-					diseaseName: resolvedDiseaseName,
-					ingredients: cleanIngredients,
-					preparation: cleanPreparation,
-					dosage: cleanDosage,
-					originOrSource: cleanOrigin ? cleanOrigin : deleteField(),
-					notes: cleanNotes ? cleanNotes : deleteField(),
-					photoUrl: finalPhotoUrl ? finalPhotoUrl : deleteField(),
-					updatedAt: serverTimestamp()
-				}));
 				applyOptimisticCollectionCache("traditionalRemedies", (prev) => prev.map((item) => item.id === editingRemedy.id ? {
 					...item,
 					title: cleanTitle,
@@ -146064,6 +146593,33 @@ var TraditionalRemediesModule = ({ diseases, remedies, settings, currentUid, aut
 					photoUrl: finalPhotoUrl || void 0,
 					updatedAt: { seconds: Math.floor(Date.now() / 1e3) }
 				} : item));
+				const remedyUpdateReplay = {
+					label: `Edição da receita "${cleanTitle}"`,
+					collectionName: "traditionalRemedies",
+					docId: editingRemedy.id,
+					opType: "update",
+					payload: {
+						...plainUpdate,
+						diseaseId: rDiseaseId ? rDiseaseId : "__deleteField__",
+						originOrSource: cleanOrigin ? cleanOrigin : "__deleteField__",
+						notes: cleanNotes ? cleanNotes : "__deleteField__",
+						photoUrl: finalPhotoUrl ? finalPhotoUrl : "__deleteField__"
+					},
+					timestampFields: ["updatedAt"]
+				};
+				if (!isLiveOnline) enqueueOfflineReplay(remedyUpdateReplay);
+				else await fastCommit(`Atualização da receita "${cleanTitle}"`, `traditionalRemedies/${editingRemedy.id}`, updateDoc(doc(db, "traditionalRemedies", editingRemedy.id), {
+					title: cleanTitle,
+					diseaseId: rDiseaseId ? rDiseaseId : deleteField(),
+					diseaseName: resolvedDiseaseName,
+					ingredients: cleanIngredients,
+					preparation: cleanPreparation,
+					dosage: cleanDosage,
+					originOrSource: cleanOrigin ? cleanOrigin : deleteField(),
+					notes: cleanNotes ? cleanNotes : deleteField(),
+					photoUrl: finalPhotoUrl ? finalPhotoUrl : deleteField(),
+					updatedAt: serverTimestamp()
+				}), { fallbackReplay: remedyUpdateReplay });
 				if (viewingRemedy?.id === editingRemedy.id) setViewingRemedy({
 					...editingRemedy,
 					title: cleanTitle,
@@ -146098,22 +146654,6 @@ var TraditionalRemediesModule = ({ diseases, remedies, settings, currentUid, aut
 					createdBy: currentUid,
 					authorName: safeAuthor
 				};
-				if (!isLiveOnline) enqueueOfflineReplay({
-					label: `Nova receita "${cleanTitle}"`,
-					collectionName: "traditionalRemedies",
-					docId: remedyId,
-					opType: "set",
-					payload: createPayload,
-					timestampFields: ["createdAt", "updatedAt"]
-				});
-				else {
-					const now = serverTimestamp();
-					await fastCommit(`Registo da receita "${cleanTitle}"`, `traditionalRemedies/${remedyId}`, setDoc(doc(db, "traditionalRemedies", remedyId), {
-						...createPayload,
-						createdAt: now,
-						updatedAt: now
-					}));
-				}
 				applyOptimisticCollectionCache("traditionalRemedies", (prev) => [{
 					id: remedyId,
 					familyId: FAMILY_ID,
@@ -146131,6 +146671,23 @@ var TraditionalRemediesModule = ({ diseases, remedies, settings, currentUid, aut
 					createdAt: { seconds: Math.floor(Date.now() / 1e3) },
 					updatedAt: { seconds: Math.floor(Date.now() / 1e3) }
 				}, ...prev.filter((item) => item.id !== remedyId)]);
+				const remedyCreateReplay = {
+					label: `Nova receita "${cleanTitle}"`,
+					collectionName: "traditionalRemedies",
+					docId: remedyId,
+					opType: "set",
+					payload: createPayload,
+					timestampFields: ["createdAt", "updatedAt"]
+				};
+				if (!isLiveOnline) enqueueOfflineReplay(remedyCreateReplay);
+				else {
+					const now = serverTimestamp();
+					await fastCommit(`Registo da receita "${cleanTitle}"`, `traditionalRemedies/${remedyId}`, setDoc(doc(db, "traditionalRemedies", remedyId), {
+						...createPayload,
+						createdAt: now,
+						updatedAt: now
+					}), { fallbackReplay: remedyCreateReplay });
+				}
 				recordAuditLog({
 					uid: currentUid,
 					displayName: safeAuthor,
@@ -146140,8 +146697,9 @@ var TraditionalRemediesModule = ({ diseases, remedies, settings, currentUid, aut
 			}
 			setModalOpen(false);
 		} catch (err) {
-			setErrorMsg(err instanceof Error ? err.message : "Não foi possível guardar a receita.");
-			handleFirestoreError(err, OperationType.WRITE, "traditionalRemedies");
+			console.error("Erro ao guardar receita:", err);
+			const errMsg = err instanceof Error ? err.message : String(err);
+			setErrorMsg(/permission|insufficient/i.test(errMsg) ? "Permissão recusada ao guardar a receita." : "Não foi possível guardar a receita.");
 		} finally {
 			setSaving(false);
 		}
@@ -146151,15 +146709,16 @@ var TraditionalRemediesModule = ({ diseases, remedies, settings, currentUid, aut
 		setErrorMsg(null);
 		setSuccessMsg(null);
 		try {
-			if (!(typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser))) enqueueOfflineReplay({
+			applyOptimisticCollectionCache("traditionalRemedies", (prev) => prev.filter((item) => item.id !== remedy.id));
+			const delReplay = {
 				label: `Remoção da receita "${remedy.title}"`,
 				collectionName: "traditionalRemedies",
 				docId: remedy.id,
 				opType: "delete",
 				payload: {}
-			});
-			else await fastCommit(`Remoção da receita "${remedy.title}"`, `traditionalRemedies/${remedy.id}`, deleteDoc(doc(db, "traditionalRemedies", remedy.id)));
-			applyOptimisticCollectionCache("traditionalRemedies", (prev) => prev.filter((item) => item.id !== remedy.id));
+			};
+			if (!(typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser))) enqueueOfflineReplay(delReplay);
+			else await fastCommit(`Remoção da receita "${remedy.title}"`, `traditionalRemedies/${remedy.id}`, deleteDoc(doc(db, "traditionalRemedies", remedy.id)), { fallbackReplay: delReplay });
 			if (viewingRemedy?.id === remedy.id) setViewingRemedy(null);
 			recordAuditLog({
 				uid: currentUid,
@@ -146168,8 +146727,8 @@ var TraditionalRemediesModule = ({ diseases, remedies, settings, currentUid, aut
 			}, "ELIMINAR_RECEITA_TRADICIONAL", `Receita tradicional removida: "${remedy.title}" (${remedy.diseaseName})`, remedy.id);
 			setSuccessMsg(`Receita "${remedy.title}" removida.`);
 		} catch (err) {
+			console.error("Erro ao remover receita:", err);
 			setErrorMsg("Não foi possível remover esta receita tradicional.");
-			handleFirestoreError(err, OperationType.DELETE, `traditionalRemedies/${remedy.id}`);
 		}
 	};
 	if (!isCoreFamilyMember) return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -147446,29 +148005,36 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 		setActionSuccess(null);
 		setTogglingAccessUid(entry.uid);
 		try {
+			applyOptimisticCollectionCache("memberDirectory", (prev) => prev.map((d) => d.uid === entry.uid ? {
+				...d,
+				treasuryAccessRevoked: revoke,
+				treasuryAccessRevokedBy: currentUid
+			} : d));
+			const userAccessReplay = {
+				label: `${revoke ? "Revogar" : "Restaurar"} Caixa: ${entry.displayName}`,
+				collectionName: "users",
+				docId: entry.uid,
+				opType: "update",
+				payload: {
+					treasuryAccessRevoked: revoke,
+					treasuryAccessRevokedBy: currentUid
+				},
+				timestampFields: ["treasuryAccessRevokedAt", "updatedAt"]
+			};
+			const dirAccessReplay = {
+				label: `${revoke ? "Revogar" : "Restaurar"} Diretório Caixa: ${entry.displayName}`,
+				collectionName: "memberDirectory",
+				docId: entry.uid,
+				opType: "update",
+				payload: {
+					treasuryAccessRevoked: revoke,
+					treasuryAccessRevokedBy: currentUid
+				},
+				timestampFields: ["treasuryAccessRevokedAt", "updatedAt"]
+			};
 			if (!(typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser))) {
-				enqueueOfflineReplay({
-					label: `${revoke ? "Revogar" : "Restaurar"} Caixa: ${entry.displayName}`,
-					collectionName: "users",
-					docId: entry.uid,
-					opType: "update",
-					payload: {
-						treasuryAccessRevoked: revoke,
-						treasuryAccessRevokedBy: currentUid
-					},
-					timestampFields: ["treasuryAccessRevokedAt", "updatedAt"]
-				});
-				enqueueOfflineReplay({
-					label: `${revoke ? "Revogar" : "Restaurar"} Diretório Caixa: ${entry.displayName}`,
-					collectionName: "memberDirectory",
-					docId: entry.uid,
-					opType: "update",
-					payload: {
-						treasuryAccessRevoked: revoke,
-						treasuryAccessRevokedBy: currentUid
-					},
-					timestampFields: ["treasuryAccessRevokedAt", "updatedAt"]
-				}, { silentToast: true });
+				enqueueOfflineReplay(userAccessReplay);
+				enqueueOfflineReplay(dirAccessReplay, { silentToast: true });
 			} else {
 				const batch = writeBatch(db);
 				const now = serverTimestamp();
@@ -147484,13 +148050,8 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 					treasuryAccessRevokedAt: now,
 					updatedAt: now
 				});
-				await fastCommit(`${revoke ? "Revogar" : "Restaurar"} Caixa: ${entry.displayName}`, `users/${entry.uid}`, batch.commit());
+				await fastCommit(userAccessReplay.label, `users/${entry.uid}`, batch.commit(), { fallbackReplays: [userAccessReplay, dirAccessReplay] });
 			}
-			applyOptimisticCollectionCache("memberDirectory", (prev) => prev.map((d) => d.uid === entry.uid ? {
-				...d,
-				treasuryAccessRevoked: revoke,
-				treasuryAccessRevokedBy: currentUid
-			} : d));
 			recordAuditLog({
 				uid: currentUid,
 				displayName: currentUserName,
@@ -147503,8 +148064,9 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 			});
 			setActionSuccess(revoke ? `Visualização da Caixa revogada para ${entry.displayName}.` : `Visualização da Caixa restaurada para ${entry.displayName}.`);
 		} catch (error) {
-			setActionError("Não foi possível atualizar a permissão de visualização da Caixa.");
-			handleFirestoreError(error, OperationType.UPDATE, `users/${entry.uid}`);
+			const msg = error instanceof Error ? error.message : String(error);
+			setActionError(/permission|insufficient/i.test(msg) ? "Sem permissão no Firebase (PERMISSION_DENIED) para alterar esta permissão." : "Não foi possível atualizar a permissão de visualização da Caixa.");
+			console.error("Erro ao atualizar permissão da Caixa:", error);
 		} finally {
 			setTogglingAccessUid(null);
 		}
@@ -147584,7 +148146,15 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				status: statusVal,
 				recordedBy: currentUid
 			};
-			if (!(typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser))) enqueueOfflineReplay({
+			const nowSec = Math.floor(Date.now() / 1e3);
+			applyOptimisticCollectionCache("contributions", (prev) => [{
+				id: contribId,
+				...plainPayload,
+				createdAt: { seconds: nowSec },
+				updatedAt: { seconds: nowSec }
+			}, ...prev.filter((item) => item.id !== contribId)]);
+			const isLiveOnline = typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser);
+			if (!isLiveOnline) enqueueOfflineReplay({
 				label: `Contribuição de ${cleanName}`,
 				collectionName: "contributions",
 				docId: contribId,
@@ -147607,12 +148177,6 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 					timestampFields: ["createdAt", "updatedAt"]
 				} });
 			}
-			applyOptimisticCollectionCache("contributions", (prev) => [{
-				id: contribId,
-				...plainPayload,
-				createdAt: { seconds: Math.floor(Date.now() / 1e3) },
-				updatedAt: { seconds: Math.floor(Date.now() / 1e3) }
-			}, ...prev.filter((item) => item.id !== contribId)]);
 			recordAuditLog({
 				uid: currentUid,
 				displayName: currentUserName,
@@ -147625,10 +148189,11 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 			setCAmount("");
 			setCFundOrigin("Quota Pessoal / Rendimento Próprio");
 			setCRef("");
-			setActionSuccess("Contribuição registada com sucesso na Caixa da Família.");
+			setActionSuccess(isLiveOnline ? "Contribuição registada com sucesso na Caixa da Família." : "Contribuição guardada no dispositivo. Será enviada ao Firebase quando voltar a ligar.");
 		} catch (error) {
-			setActionError("Não foi possível registar a contribuição.");
-			handleFirestoreError(error, OperationType.CREATE, "contributions");
+			const msg = error instanceof Error ? error.message : String(error);
+			setActionError(/permission|insufficient/i.test(msg) ? "Sem permissão para gravar no Firebase (PERMISSION_DENIED). A alteração ficou registada no dispositivo para revisão." : "Não foi possível confirmar no Firebase. A contribuição ficou guardada no dispositivo.");
+			console.error("Erro ao registar contribuição:", error);
 		} finally {
 			setSaving(false);
 		}
@@ -147637,6 +148202,10 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 		if (!canManageTreasury) return;
 		setActionError(null);
 		try {
+			applyOptimisticCollectionCache("contributions", (prev) => prev.map((c) => c.id === contrib.id ? {
+				...c,
+				status: "confirmed"
+			} : c));
 			if (!(typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser))) enqueueOfflineReplay({
 				label: `Confirmar contribuição de ${contrib.memberName}`,
 				collectionName: "contributions",
@@ -147656,18 +148225,15 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				payload: { status: "confirmed" },
 				timestampFields: ["updatedAt"]
 			} });
-			applyOptimisticCollectionCache("contributions", (prev) => prev.map((c) => c.id === contrib.id ? {
-				...c,
-				status: "confirmed"
-			} : c));
 			recordAuditLog({
 				uid: currentUid,
 				displayName: currentUserName,
 				role: userRole
 			}, "CONFIRMAR_CONTRIBUICAO", `Contribuição confirmada: ${contrib.memberName} (${formatAOA(contrib.amountAOA)})`, contrib.id);
 		} catch (error) {
-			setActionError("Não foi possível confirmar a contribuição.");
-			handleFirestoreError(error, OperationType.UPDATE, `contributions/${contrib.id}`);
+			const msg = error instanceof Error ? error.message : String(error);
+			setActionError(/permission|insufficient/i.test(msg) ? "Sem permissão para confirmar no Firebase (PERMISSION_DENIED). A alteração ficou registada no dispositivo." : "Não foi possível confirmar a contribuição no Firebase. Ficou guardada no dispositivo.");
+			console.error("Erro ao confirmar contribuição:", error);
 		}
 	};
 	const handleAddExpense = async (e) => {
@@ -147701,7 +148267,15 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				} : {},
 				recordedBy: currentUid
 			};
-			if (!(typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser))) enqueueOfflineReplay({
+			const nowSec = Math.floor(Date.now() / 1e3);
+			applyOptimisticCollectionCache("expenses", (prev) => [{
+				id: expId,
+				...plainPayload,
+				createdAt: { seconds: nowSec },
+				updatedAt: { seconds: nowSec }
+			}, ...prev.filter((item) => item.id !== expId)]);
+			const isLiveOnline = typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser);
+			if (!isLiveOnline) enqueueOfflineReplay({
 				label: `Despesa "${cleanTitle}"`,
 				collectionName: "expenses",
 				docId: expId,
@@ -147724,12 +148298,6 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 					timestampFields: ["createdAt", "updatedAt"]
 				} });
 			}
-			applyOptimisticCollectionCache("expenses", (prev) => [{
-				id: expId,
-				...plainPayload,
-				createdAt: { seconds: Math.floor(Date.now() / 1e3) },
-				updatedAt: { seconds: Math.floor(Date.now() / 1e3) }
-			}, ...prev.filter((item) => item.id !== expId)]);
 			recordAuditLog({
 				uid: currentUid,
 				displayName: currentUserName,
@@ -147741,10 +148309,11 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 			setEAmount("");
 			setEBeneficiary("");
 			setENotes("");
-			setActionSuccess("Gasto registado com sucesso.");
+			setActionSuccess(isLiveOnline ? "Gasto registado com sucesso." : "Gasto guardado no dispositivo. Será enviado ao Firebase quando voltar a ligar.");
 		} catch (error) {
-			setActionError("Não foi possível registar o gasto.");
-			handleFirestoreError(error, OperationType.CREATE, "expenses");
+			const msg = error instanceof Error ? error.message : String(error);
+			setActionError(/permission|insufficient/i.test(msg) ? "Sem permissão para gravar no Firebase (PERMISSION_DENIED). O gasto ficou registado no dispositivo." : "Não foi possível confirmar no Firebase. O gasto ficou guardado no dispositivo.");
+			console.error("Erro ao registar gasto:", error);
 		} finally {
 			setSaving(false);
 		}
@@ -147753,6 +148322,10 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 		if (!canManageTreasury || expense.status === "paid") return;
 		setActionError(null);
 		try {
+			applyOptimisticCollectionCache("expenses", (prev) => prev.map((item) => item.id === expense.id ? {
+				...item,
+				status: "paid"
+			} : item));
 			if (!(typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser))) enqueueOfflineReplay({
 				label: `Pagar despesa "${expense.title}"`,
 				collectionName: "expenses",
@@ -147772,18 +148345,15 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				payload: { status: "paid" },
 				timestampFields: ["updatedAt"]
 			} });
-			applyOptimisticCollectionCache("expenses", (prev) => prev.map((item) => item.id === expense.id ? {
-				...item,
-				status: "paid"
-			} : item));
 			recordAuditLog({
 				uid: currentUid,
 				displayName: currentUserName,
 				role: userRole
 			}, "PAGAR_DESPESA", `Despesa marcada como paga: "${expense.title}" (${formatAOA(expense.amountAOA)})`, expense.id);
 		} catch (error) {
-			setActionError("Não foi possível atualizar o estado do gasto.");
-			handleFirestoreError(error, OperationType.UPDATE, `expenses/${expense.id}`);
+			const msg = error instanceof Error ? error.message : String(error);
+			setActionError(/permission|insufficient/i.test(msg) ? "Sem permissão para atualizar no Firebase (PERMISSION_DENIED). Ficou registado no dispositivo." : "Não foi possível atualizar o estado do gasto no Firebase. Ficou guardado no dispositivo.");
+			console.error("Erro ao pagar despesa:", error);
 		}
 	};
 	const handleAddEnterprise = async (e) => {
@@ -147808,7 +148378,14 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				...entDesc.trim() ? { description: sanitizeField(entDesc, 500) } : {},
 				createdBy: currentUid
 			};
-			if (!(typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser))) enqueueOfflineReplay({
+			applyOptimisticCollectionCache("enterprises", (prev) => [{
+				id: entId,
+				...plainPayload,
+				createdAt: { seconds: Math.floor(Date.now() / 1e3) },
+				updatedAt: { seconds: Math.floor(Date.now() / 1e3) }
+			}, ...prev.filter((item) => item.id !== entId)]);
+			const isLiveOnline = typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser);
+			if (!isLiveOnline) enqueueOfflineReplay({
 				label: `Nova empresa "${plainPayload.name}"`,
 				collectionName: "enterprises",
 				docId: entId,
@@ -147831,12 +148408,6 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 					timestampFields: ["createdAt", "updatedAt"]
 				} });
 			}
-			applyOptimisticCollectionCache("enterprises", (prev) => [{
-				id: entId,
-				...plainPayload,
-				createdAt: { seconds: Math.floor(Date.now() / 1e3) },
-				updatedAt: { seconds: Math.floor(Date.now() / 1e3) }
-			}, ...prev.filter((item) => item.id !== entId)]);
 			recordAuditLog({
 				uid: currentUid,
 				displayName: currentUserName,
@@ -147848,10 +148419,11 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 			setEntManager("");
 			setEntAnnual("");
 			setEntDesc("");
-			setActionSuccess("Empresa familiar registada com sucesso.");
+			setActionSuccess(isLiveOnline ? "Empresa familiar registada com sucesso." : "Empresa guardada no dispositivo. Será enviada ao Firebase quando voltar a ligar.");
 		} catch (error) {
-			setActionError("Não foi possível guardar a empresa familiar.");
-			handleFirestoreError(error, OperationType.CREATE, "enterprises");
+			const msg = error instanceof Error ? error.message : String(error);
+			setActionError(/permission|insufficient/i.test(msg) ? "Sem permissão para gravar no Firebase (PERMISSION_DENIED). A empresa ficou registada no dispositivo." : "Não foi possível confirmar no Firebase. A empresa ficou guardada no dispositivo.");
+			console.error("Erro ao registar empresa:", error);
 		} finally {
 			setSaving(false);
 		}
@@ -147949,52 +148521,6 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				loanId,
 				recordedBy: currentUid
 			} : null;
-			const isOnline = (typeof navigator === "undefined" || navigator.onLine) && Boolean(auth.currentUser);
-			if (!isOnline) {
-				enqueueOfflineReplay({
-					label: `Empréstimo (${cleanParty})`,
-					collectionName: "loans",
-					docId: loanId,
-					opType: "set",
-					payload: loanPayload,
-					timestampFields: ["createdAt", "updatedAt"]
-				});
-				if (expId && expensePayload) enqueueOfflineReplay({
-					label: `Despesa empréstimo (${cleanParty})`,
-					collectionName: "expenses",
-					docId: expId,
-					opType: "set",
-					payload: expensePayload,
-					timestampFields: ["createdAt", "updatedAt"]
-				}, { silentToast: true });
-				if (cntId && contribPayload) enqueueOfflineReplay({
-					label: `Entrada dívida (${cleanParty})`,
-					collectionName: "contributions",
-					docId: cntId,
-					opType: "set",
-					payload: contribPayload,
-					timestampFields: ["createdAt", "updatedAt"]
-				}, { silentToast: true });
-			} else {
-				const now = serverTimestamp();
-				const batch = writeBatch(db);
-				batch.set(doc(db, "loans", loanId), {
-					...loanPayload,
-					createdAt: now,
-					updatedAt: now
-				});
-				if (expId && expensePayload) batch.set(doc(db, "expenses", expId), {
-					...expensePayload,
-					createdAt: now,
-					updatedAt: now
-				});
-				if (cntId && contribPayload) batch.set(doc(db, "contributions", cntId), {
-					...contribPayload,
-					createdAt: now,
-					updatedAt: now
-				});
-				await fastCommit(`Empréstimo (${cleanParty})`, `loans/${loanId}`, batch.commit());
-			}
 			const nowSec = Math.floor(Date.now() / 1e3);
 			applyOptimisticCollectionCache("loans", (prev) => [{
 				id: loanId,
@@ -148014,6 +148540,52 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				createdAt: { seconds: nowSec },
 				updatedAt: { seconds: nowSec }
 			}, ...prev.filter((c) => c.id !== cntId)]);
+			const extraLoanReplays = [{
+				label: `Empréstimo (${cleanParty})`,
+				collectionName: "loans",
+				docId: loanId,
+				opType: "set",
+				payload: loanPayload,
+				timestampFields: ["createdAt", "updatedAt"]
+			}];
+			if (expId && expensePayload) extraLoanReplays.push({
+				label: `Despesa empréstimo (${cleanParty})`,
+				collectionName: "expenses",
+				docId: expId,
+				opType: "set",
+				payload: expensePayload,
+				timestampFields: ["createdAt", "updatedAt"]
+			});
+			if (cntId && contribPayload) extraLoanReplays.push({
+				label: `Entrada dívida (${cleanParty})`,
+				collectionName: "contributions",
+				docId: cntId,
+				opType: "set",
+				payload: contribPayload,
+				timestampFields: ["createdAt", "updatedAt"]
+			});
+			const isOnline = (typeof navigator === "undefined" || navigator.onLine) && Boolean(auth.currentUser);
+			if (!isOnline) extraLoanReplays.forEach((op, idx) => enqueueOfflineReplay(op, idx > 0 ? { silentToast: true } : void 0));
+			else {
+				const now = serverTimestamp();
+				const batch = writeBatch(db);
+				batch.set(doc(db, "loans", loanId), {
+					...loanPayload,
+					createdAt: now,
+					updatedAt: now
+				});
+				if (expId && expensePayload) batch.set(doc(db, "expenses", expId), {
+					...expensePayload,
+					createdAt: now,
+					updatedAt: now
+				});
+				if (cntId && contribPayload) batch.set(doc(db, "contributions", cntId), {
+					...contribPayload,
+					createdAt: now,
+					updatedAt: now
+				});
+				await fastCommit(`Empréstimo (${cleanParty})`, `loans/${loanId}`, batch.commit(), { fallbackReplays: extraLoanReplays });
+			}
 			setShowLoanForm(false);
 			setLMemberId("");
 			setLDebtorUid("");
@@ -148028,25 +148600,37 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 			setLNotes("");
 			setActionSuccess(!isOnline ? "Registo guardado offline no dispositivo. Será sincronizado automaticamente quando ficar online." : lType === "emprestimo_concedido" ? "Empréstimo concedido registado com sucesso." : "Dívida contraída registada com sucesso.");
 		} catch (error) {
-			setActionError("Não foi possível registar o empréstimo/dívida.");
-			handleFirestoreError(error, OperationType.WRITE, "loans");
+			const msg = error instanceof Error ? error.message : String(error);
+			setActionError(/permission|insufficient/i.test(msg) ? "Sem permissão para gravar no Firebase (PERMISSION_DENIED). O empréstimo ficou registado no dispositivo." : "Não foi possível confirmar no Firebase. O empréstimo ficou guardado no dispositivo.");
+			console.error("Erro ao registar empréstimo:", error);
 		} finally {
 			setSaving(false);
 		}
 	};
 	const fetchSettlementsForLoan = async (loanId) => {
 		setLoadingSettlementsFor(loanId);
-		try {
-			const list = (await getDocs(query(collection(db, "loans", loanId, "settlements"), where("familyId", "==", FAMILY_ID), limit(50)))).docs.map((d) => ({
-				id: d.id,
-				...d.data()
-			})).sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+		const cacheKey = `loanSettlements_${loanId}`;
+		const cached = readOfflineSnapshot(cacheKey) || [];
+		if (cached.length > 0) {
+			const overlaidCached = overlayPendingReplayOps(`loans/${loanId}/settlements`, cached).sort((a, b) => (b.date || "").localeCompare(a.date || ""));
 			setSettlementsByLoan((prev) => ({
 				...prev,
-				[loanId]: list
+				[loanId]: overlaidCached
+			}));
+		}
+		try {
+			const serverList = (await getDocs(query(collection(db, "loans", loanId, "settlements"), where("familyId", "==", FAMILY_ID), limit(200)))).docs.map((d) => ({
+				id: d.id,
+				...d.data()
+			}));
+			const overlaid = overlayPendingReplayOps(`loans/${loanId}/settlements`, serverList).sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+			writeOfflineSnapshot(cacheKey, overlaid);
+			setSettlementsByLoan((prev) => ({
+				...prev,
+				[loanId]: overlaid
 			}));
 		} catch (error) {
-			setActionError("Não foi possível carregar o histórico de liquidações.");
+			if (cached.length === 0) setActionError("Não foi possível carregar o histórico de liquidações.");
 			console.error(error);
 		} finally {
 			setLoadingSettlementsFor(null);
@@ -148168,41 +148752,71 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				loanId: settlingLoan.id,
 				recordedBy: currentUid
 			} : null;
-			const isOnline = (typeof navigator === "undefined" || navigator.onLine) && Boolean(auth.currentUser);
-			if (!isOnline) {
-				enqueueOfflineReplay({
+			const nowSec = Math.floor(Date.now() / 1e3);
+			applyOptimisticCollectionCache("loans", (prev) => prev.map((l) => l.id === settlingLoan.id ? {
+				...l,
+				...loanUpdatePayload,
+				updatedAt: { seconds: nowSec }
+			} : l));
+			if (cntId && contribPayload) applyOptimisticCollectionCache("contributions", (prev) => [{
+				id: cntId,
+				...contribPayload,
+				createdAt: { seconds: nowSec },
+				updatedAt: { seconds: nowSec }
+			}, ...prev.filter((c) => c.id !== cntId)]);
+			if (expId && expensePayload) applyOptimisticCollectionCache("expenses", (prev) => [{
+				id: expId,
+				...expensePayload,
+				createdAt: { seconds: nowSec },
+				updatedAt: { seconds: nowSec }
+			}, ...prev.filter((ex) => ex.id !== expId)]);
+			const nextSettlementsList = [{
+				id: stlId,
+				...settlementPayload,
+				createdAt: { seconds: nowSec }
+			}, ...(settlementsByLoan[settlingLoan.id] || []).filter((s) => s.id !== stlId)];
+			setSettlementsByLoan((prev) => ({
+				...prev,
+				[settlingLoan.id]: nextSettlementsList
+			}));
+			writeOfflineSnapshot(`loanSettlements_${settlingLoan.id}`, nextSettlementsList);
+			const settleFallbackReplays = [
+				{
 					label: `Liquidação (${settlingLoan.partyName})`,
 					collectionName: `loans/${settlingLoan.id}/settlements`,
 					docId: stlId,
 					opType: "set",
 					payload: settlementPayload,
 					timestampFields: ["createdAt"]
-				});
-				enqueueOfflineReplay({
+				},
+				{
 					label: `Atualizar empréstimo (${settlingLoan.partyName})`,
 					collectionName: "loans",
 					docId: settlingLoan.id,
 					opType: "update",
 					payload: loanUpdatePayload,
 					timestampFields: ["updatedAt"]
-				}, { silentToast: true });
-				if (cntId && contribPayload) enqueueOfflineReplay({
+				},
+				...cntId && contribPayload ? [{
 					label: `Entrada liquidação (${cleanParty})`,
 					collectionName: "contributions",
 					docId: cntId,
 					opType: "set",
 					payload: contribPayload,
 					timestampFields: ["createdAt", "updatedAt"]
-				}, { silentToast: true });
-				if (expId && expensePayload) enqueueOfflineReplay({
+				}] : [],
+				...expId && expensePayload ? [{
 					label: `Saída liquidação (${cleanParty})`,
 					collectionName: "expenses",
 					docId: expId,
 					opType: "set",
 					payload: expensePayload,
 					timestampFields: ["createdAt", "updatedAt"]
-				}, { silentToast: true });
-			} else {
+				}] : []
+			];
+			const isOnline = (typeof navigator === "undefined" || navigator.onLine) && Boolean(auth.currentUser);
+			if (!isOnline) settleFallbackReplays.forEach((op, idx) => enqueueOfflineReplay(op, idx > 0 ? { silentToast: true } : void 0));
+			else {
 				const now = serverTimestamp();
 				const batch = writeBatch(db);
 				batch.set(doc(db, "loans", settlingLoan.id, "settlements", stlId), {
@@ -148223,34 +148837,8 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 					createdAt: now,
 					updatedAt: now
 				});
-				await fastCommit(`Liquidação (${settlingLoan.partyName})`, `loans/${settlingLoan.id}/settlements/${stlId}`, batch.commit());
+				await fastCommit(`Liquidação (${settlingLoan.partyName})`, `loans/${settlingLoan.id}/settlements/${stlId}`, batch.commit(), { fallbackReplays: settleFallbackReplays });
 			}
-			const nowSec = Math.floor(Date.now() / 1e3);
-			applyOptimisticCollectionCache("loans", (prev) => prev.map((l) => l.id === settlingLoan.id ? {
-				...l,
-				...loanUpdatePayload,
-				updatedAt: { seconds: nowSec }
-			} : l));
-			if (cntId && contribPayload) applyOptimisticCollectionCache("contributions", (prev) => [{
-				id: cntId,
-				...contribPayload,
-				createdAt: { seconds: nowSec },
-				updatedAt: { seconds: nowSec }
-			}, ...prev.filter((c) => c.id !== cntId)]);
-			if (expId && expensePayload) applyOptimisticCollectionCache("expenses", (prev) => [{
-				id: expId,
-				...expensePayload,
-				createdAt: { seconds: nowSec },
-				updatedAt: { seconds: nowSec }
-			}, ...prev.filter((ex) => ex.id !== expId)]);
-			setSettlementsByLoan((prev) => ({
-				...prev,
-				[settlingLoan.id]: [{
-					id: stlId,
-					...settlementPayload,
-					createdAt: { seconds: nowSec }
-				}, ...prev[settlingLoan.id] || []]
-			}));
 			recordAuditLog({
 				uid: currentUid,
 				displayName: currentUserName,
@@ -148261,8 +148849,9 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 			setActionSuccess(!isOnline ? "Liquidação guardada offline no dispositivo. Será sincronizada automaticamente quando ficar online." : nextStatus === "settled" ? "Liquidação total concluída e registada." : "Liquidação parcial registada com sucesso.");
 			if (isOnline && (expandedLoanId === closedLoanId || settlementsByLoan[closedLoanId])) fetchSettlementsForLoan(closedLoanId);
 		} catch (error) {
-			setSettlementError("Não foi possível concluir a liquidação.");
-			handleFirestoreError(error, OperationType.WRITE, `loans/${settlingLoan.id}/settlements`);
+			const msg = error instanceof Error ? error.message : String(error);
+			setSettlementError(/permission|insufficient/i.test(msg) ? "Sem permissão para gravar no Firebase (PERMISSION_DENIED). A liquidação ficou guardada no dispositivo." : "Não foi possível confirmar no Firebase. A liquidação ficou guardada no dispositivo.");
+			console.error("Erro ao liquidar empréstimo:", error);
 		} finally {
 			setSaving(false);
 		}
@@ -148302,7 +148891,26 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 			const cleanNotes = sanitizeField(ecNotes, 300);
 			const cleanCountry = sanitizeField(ecCountry, FIELD_LIMITS.country) || "Angola";
 			const matchedMember = members.find((m) => normalizeText(m.fullName) === normalizeText(cleanName));
-			if (!(typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser))) enqueueOfflineReplay({
+			const isLiveOnline = typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser);
+			applyOptimisticCollectionCache("contributions", (prev) => prev.map((item) => item.id === editingContrib.id ? {
+				...item,
+				memberId: matchedMember?.id,
+				memberName: cleanName,
+				originRegion: ecRegion,
+				country: cleanCountry,
+				category: ecCategory,
+				amount: numeric,
+				currency: ecCurrency,
+				amountAOA,
+				date: ecDate,
+				status: ecStatus,
+				fundOrigin: cleanOrigin || void 0,
+				reference: cleanRef || void 0,
+				notes: cleanNotes || void 0,
+				eventId: linkedEvent?.id,
+				eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : void 0
+			} : item));
+			if (!isLiveOnline) enqueueOfflineReplay({
 				label: `Edição da contribuição de ${cleanName}`,
 				collectionName: "contributions",
 				docId: editingContrib.id,
@@ -148367,34 +148975,17 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				},
 				timestampFields: ["updatedAt"]
 			} });
-			applyOptimisticCollectionCache("contributions", (prev) => prev.map((item) => item.id === editingContrib.id ? {
-				...item,
-				memberId: matchedMember?.id,
-				memberName: cleanName,
-				originRegion: ecRegion,
-				country: cleanCountry,
-				category: ecCategory,
-				amount: numeric,
-				currency: ecCurrency,
-				amountAOA,
-				date: ecDate,
-				status: ecStatus,
-				fundOrigin: cleanOrigin || void 0,
-				reference: cleanRef || void 0,
-				notes: cleanNotes || void 0,
-				eventId: linkedEvent?.id,
-				eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : void 0
-			} : item));
 			recordAuditLog({
 				uid: currentUid,
 				displayName: currentUserName,
 				role: userRole
 			}, "EDITAR_CONTRIBUICAO", `Editou contribuição de ${cleanName}: ${formatAOA(amountAOA)} (${ecStatus})`, editingContrib.id);
 			setEditingContrib(null);
-			setActionSuccess("Contribuição atualizada com sucesso.");
+			setActionSuccess(isLiveOnline ? "Contribuição atualizada com sucesso." : "Edição guardada no dispositivo. Será sincronizada quando voltar a ligar.");
 		} catch (error) {
-			setActionError("Não foi possível atualizar esta contribuição.");
-			handleFirestoreError(error, OperationType.UPDATE, `contributions/${editingContrib.id}`);
+			const msg = error instanceof Error ? error.message : String(error);
+			setActionError(/permission|insufficient/i.test(msg) ? "Sem permissão para atualizar no Firebase (PERMISSION_DENIED). A edição ficou guardada no dispositivo." : "Não foi possível confirmar a edição no Firebase. Ficou guardada no dispositivo.");
+			console.error("Erro ao atualizar contribuição:", error);
 		} finally {
 			setSaving(false);
 		}
@@ -148426,7 +149017,20 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 		try {
 			const linkedEvent = eeEventId ? events.find((ev) => ev.id === eeEventId) : void 0;
 			const cleanNotes = sanitizeField(eeNotes, FIELD_LIMITS.notes);
-			if (!(typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser))) enqueueOfflineReplay({
+			applyOptimisticCollectionCache("expenses", (prev) => prev.map((item) => item.id === editingExpense.id ? {
+				...item,
+				title: cleanTitle,
+				category: eeCategory,
+				amountAOA: numeric,
+				date: eeDate,
+				beneficiary: cleanBen,
+				status: eeStatus,
+				notes: cleanNotes || void 0,
+				eventId: linkedEvent?.id,
+				eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : void 0
+			} : item));
+			const isLiveOnline = typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser);
+			if (!isLiveOnline) enqueueOfflineReplay({
 				label: `Edição do gasto "${cleanTitle}"`,
 				collectionName: "expenses",
 				docId: editingExpense.id,
@@ -148473,28 +149077,17 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				},
 				timestampFields: ["updatedAt"]
 			} });
-			applyOptimisticCollectionCache("expenses", (prev) => prev.map((item) => item.id === editingExpense.id ? {
-				...item,
-				title: cleanTitle,
-				category: eeCategory,
-				amountAOA: numeric,
-				date: eeDate,
-				beneficiary: cleanBen,
-				status: eeStatus,
-				notes: cleanNotes || void 0,
-				eventId: linkedEvent?.id,
-				eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : void 0
-			} : item));
 			recordAuditLog({
 				uid: currentUid,
 				displayName: currentUserName,
 				role: userRole
 			}, "EDITAR_DESPESA", `Admin editou gasto "${cleanTitle}": ${formatAOA(numeric)} (${eeStatus})`, editingExpense.id);
 			setEditingExpense(null);
-			setActionSuccess("Gasto atualizado com sucesso.");
+			setActionSuccess(isLiveOnline ? "Gasto atualizado com sucesso." : "Edição guardada no dispositivo. Será sincronizada quando voltar a ligar.");
 		} catch (error) {
-			setActionError("Não foi possível atualizar o gasto.");
-			handleFirestoreError(error, OperationType.UPDATE, `expenses/${editingExpense.id}`);
+			const msg = error instanceof Error ? error.message : String(error);
+			setActionError(/permission|insufficient/i.test(msg) ? "Sem permissão para atualizar no Firebase (PERMISSION_DENIED). A edição ficou guardada no dispositivo." : "Não foi possível confirmar a edição no Firebase. Ficou guardada no dispositivo.");
+			console.error("Erro ao atualizar gasto:", error);
 		} finally {
 			setSaving(false);
 		}
@@ -148533,27 +149126,45 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 		const nextRemaining = elStatus === "settled" ? 0 : Math.max(0, Math.round((principal - paid) * 100) / 100);
 		setSaving(true);
 		try {
-			if (!(typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser))) enqueueOfflineReplay({
+			const editLoanReplayPayload = {
+				loanType: elType,
+				partyName: cleanParty,
+				principalAOA: principal,
+				paidAmountAOA: paid,
+				remainingAmountAOA: nextRemaining,
+				interestRatePercent: safeRate,
+				interestPeriod: elPeriod,
+				date: elDate,
+				dueDate: elDueDate || "__deleteField__",
+				fundOrigin: cleanOrigin || "__deleteField__",
+				purpose: cleanPurpose,
+				notes: cleanNotes || "__deleteField__",
+				status: elStatus,
+				...elStatus === "settled" ? { settledDate: editingLoan.settledDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10) } : { settledDate: "__deleteField__" }
+			};
+			applyOptimisticCollectionCache("loans", (prev) => prev.map((item) => item.id === editingLoan.id ? {
+				...item,
+				loanType: elType,
+				partyName: cleanParty,
+				principalAOA: principal,
+				paidAmountAOA: paid,
+				remainingAmountAOA: nextRemaining,
+				interestRatePercent: safeRate,
+				interestPeriod: elPeriod,
+				date: elDate,
+				dueDate: elDueDate || void 0,
+				fundOrigin: cleanOrigin || void 0,
+				purpose: cleanPurpose,
+				notes: cleanNotes || void 0,
+				status: elStatus
+			} : item));
+			const isLiveOnline = typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser);
+			if (!isLiveOnline) enqueueOfflineReplay({
 				label: `Edição de empréstimo (${cleanParty})`,
 				collectionName: "loans",
 				docId: editingLoan.id,
 				opType: "update",
-				payload: {
-					loanType: elType,
-					partyName: cleanParty,
-					principalAOA: principal,
-					paidAmountAOA: paid,
-					remainingAmountAOA: nextRemaining,
-					interestRatePercent: safeRate,
-					interestPeriod: elPeriod,
-					date: elDate,
-					dueDate: elDueDate || "__deleteField__",
-					fundOrigin: cleanOrigin || "__deleteField__",
-					purpose: cleanPurpose,
-					notes: cleanNotes || "__deleteField__",
-					status: elStatus,
-					...elStatus === "settled" ? { settledDate: editingLoan.settledDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10) } : { settledDate: "__deleteField__" }
-				},
+				payload: editLoanReplayPayload,
 				timestampFields: ["updatedAt"]
 			});
 			else await fastCommit(`Edição de empréstimo (${cleanParty})`, `loans/${editingLoan.id}`, updateDoc(doc(db, "loans", editingLoan.id), {
@@ -148572,33 +149183,25 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				status: elStatus,
 				settledDate: elStatus === "settled" ? editingLoan.settledDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10) : deleteField(),
 				updatedAt: serverTimestamp()
-			}));
-			applyOptimisticCollectionCache("loans", (prev) => prev.map((item) => item.id === editingLoan.id ? {
-				...item,
-				loanType: elType,
-				partyName: cleanParty,
-				principalAOA: principal,
-				paidAmountAOA: paid,
-				remainingAmountAOA: nextRemaining,
-				interestRatePercent: safeRate,
-				interestPeriod: elPeriod,
-				date: elDate,
-				dueDate: elDueDate || void 0,
-				fundOrigin: cleanOrigin || void 0,
-				purpose: cleanPurpose,
-				notes: cleanNotes || void 0,
-				status: elStatus
-			} : item));
+			}), { fallbackReplay: {
+				label: `Edição de empréstimo (${cleanParty})`,
+				collectionName: "loans",
+				docId: editingLoan.id,
+				opType: "update",
+				payload: editLoanReplayPayload,
+				timestampFields: ["updatedAt"]
+			} });
 			recordAuditLog({
 				uid: currentUid,
 				displayName: currentUserName,
 				role: userRole
 			}, "EDITAR_EMPRESTIMO", `Admin editou empréstimo/dívida de ${cleanParty}: ${formatAOA(principal)}`, editingLoan.id);
 			setEditingLoan(null);
-			setActionSuccess("Registo de empréstimo/dívida atualizado com sucesso.");
+			setActionSuccess(isLiveOnline ? "Registo de empréstimo/dívida atualizado com sucesso." : "Alteração guardada no dispositivo. Será sincronizada automaticamente.");
 		} catch (error) {
-			setActionError("Não foi possível atualizar o empréstimo/dívida.");
-			handleFirestoreError(error, OperationType.UPDATE, `loans/${editingLoan.id}`);
+			const msg = error instanceof Error ? error.message : String(error);
+			setActionError(/permission|insufficient/i.test(msg) ? "Sem permissão para atualizar no Firebase (PERMISSION_DENIED). A edição ficou guardada no dispositivo." : "Não foi possível confirmar no Firebase. A edição ficou guardada no dispositivo.");
+			console.error("Erro ao editar empréstimo:", error);
 		} finally {
 			setSaving(false);
 		}
@@ -148656,37 +149259,46 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				notes: cleanNotes || void 0
 			} : item);
 			const recalc = recalculateLoanTotalsFromSettlements(loan, nextList);
-			if (!(typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser))) {
-				enqueueOfflineReplay({
-					label: `Edição de liquidação (${loan.partyName})`,
-					collectionName: `loans/${loan.id}/settlements`,
-					docId: settlement.id,
-					opType: "update",
-					payload: {
-						amountAOA: numeric,
-						principalPortionAOA: nextPrincipal,
-						interestPortionAOA: nextInterest,
-						date: esDate,
-						paymentMethod: esMethod,
-						fundOrigin: cleanOrigin || "__deleteField__",
-						notes: cleanNotes || "__deleteField__"
-					},
-					timestampFields: []
-				});
-				enqueueOfflineReplay({
-					label: `Recálculo de empréstimo (${loan.partyName})`,
-					collectionName: "loans",
-					docId: loan.id,
-					opType: "update",
-					payload: {
-						paidAmountAOA: recalc.paidAmountAOA,
-						remainingAmountAOA: recalc.remainingAmountAOA,
-						status: recalc.status,
-						settledDate: recalc.settledDate || "__deleteField__"
-					},
-					timestampFields: ["updatedAt"]
-				});
-			} else {
+			const editSettlementReplays = [{
+				label: `Edição de liquidação (${loan.partyName})`,
+				collectionName: `loans/${loan.id}/settlements`,
+				docId: settlement.id,
+				opType: "update",
+				payload: {
+					amountAOA: numeric,
+					principalPortionAOA: nextPrincipal,
+					interestPortionAOA: nextInterest,
+					date: esDate,
+					paymentMethod: esMethod,
+					fundOrigin: cleanOrigin || "__deleteField__",
+					notes: cleanNotes || "__deleteField__"
+				},
+				timestampFields: []
+			}, {
+				label: `Recálculo de empréstimo (${loan.partyName})`,
+				collectionName: "loans",
+				docId: loan.id,
+				opType: "update",
+				payload: {
+					paidAmountAOA: recalc.paidAmountAOA,
+					remainingAmountAOA: recalc.remainingAmountAOA,
+					status: recalc.status,
+					settledDate: recalc.settledDate || "__deleteField__"
+				},
+				timestampFields: ["updatedAt"]
+			}];
+			setSettlementsByLoan((prev) => ({
+				...prev,
+				[loan.id]: nextList
+			}));
+			writeOfflineSnapshot(`loanSettlements_${loan.id}`, nextList);
+			applyOptimisticCollectionCache("loans", (prev) => prev.map((item) => item.id === loan.id ? {
+				...item,
+				...recalc
+			} : item));
+			const isLiveOnline = typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser);
+			if (!isLiveOnline) editSettlementReplays.forEach((op, idx) => enqueueOfflineReplay(op, idx > 0 ? { silentToast: true } : void 0));
+			else {
 				const batch = writeBatch(db);
 				batch.update(doc(db, "loans", loan.id, "settlements", settlement.id), {
 					amountAOA: numeric,
@@ -148704,26 +149316,19 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 					settledDate: recalc.settledDate ? recalc.settledDate : deleteField(),
 					updatedAt: serverTimestamp()
 				});
-				await fastCommit(`Edição de liquidação (${loan.partyName})`, `loans/${loan.id}`, batch.commit());
+				await fastCommit(`Edição de liquidação (${loan.partyName})`, `loans/${loan.id}`, batch.commit(), { fallbackReplays: editSettlementReplays });
 			}
-			setSettlementsByLoan((prev) => ({
-				...prev,
-				[loan.id]: nextList
-			}));
-			applyOptimisticCollectionCache("loans", (prev) => prev.map((item) => item.id === loan.id ? {
-				...item,
-				...recalc
-			} : item));
 			recordAuditLog({
 				uid: currentUid,
 				displayName: currentUserName,
 				role: userRole
 			}, "EDITAR_LIQUIDACAO", `Admin editou liquidação de ${loan.partyName}: ${formatAOA(numeric)}`, settlement.id);
 			setEditingSettlement(null);
-			setActionSuccess("Liquidação atualizada e saldo do empréstimo recalculado.");
+			setActionSuccess(isLiveOnline ? "Liquidação atualizada e saldo do empréstimo recalculado." : "Edição guardada no dispositivo. Será sincronizada automaticamente.");
 		} catch (error) {
-			setActionError("Não foi possível editar esta liquidação.");
-			handleFirestoreError(error, OperationType.UPDATE, `loans/${loan.id}/settlements/${settlement.id}`);
+			const msg = error instanceof Error ? error.message : String(error);
+			setActionError(/permission|insufficient/i.test(msg) ? "Sem permissão para atualizar no Firebase (PERMISSION_DENIED). A edição ficou guardada no dispositivo." : "Não foi possível confirmar no Firebase. A edição ficou guardada no dispositivo.");
+			console.error("Erro ao editar liquidação:", error);
 		} finally {
 			setSaving(false);
 		}
@@ -148756,21 +149361,34 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 		}
 		setSaving(true);
 		try {
-			if (!(typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser))) enqueueOfflineReplay({
+			const entUpdatePayload = {
+				name: cleanName,
+				sector: cleanSector,
+				location: cleanLoc,
+				inAngola: eentInAngola,
+				managerName: cleanManager,
+				annualContributionAOA: numeric,
+				status: eentStatus,
+				description: cleanDesc || "__deleteField__"
+			};
+			applyOptimisticCollectionCache("enterprises", (prev) => prev.map((item) => item.id === editingEnterprise.id ? {
+				...item,
+				name: cleanName,
+				sector: cleanSector,
+				location: cleanLoc,
+				inAngola: eentInAngola,
+				managerName: cleanManager,
+				annualContributionAOA: numeric,
+				status: eentStatus,
+				description: cleanDesc || void 0
+			} : item));
+			const isLiveOnline = typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser);
+			if (!isLiveOnline) enqueueOfflineReplay({
 				label: `Edição da empresa "${cleanName}"`,
 				collectionName: "enterprises",
 				docId: editingEnterprise.id,
 				opType: "update",
-				payload: {
-					name: cleanName,
-					sector: cleanSector,
-					location: cleanLoc,
-					inAngola: eentInAngola,
-					managerName: cleanManager,
-					annualContributionAOA: numeric,
-					status: eentStatus,
-					description: cleanDesc || "__deleteField__"
-				},
+				payload: entUpdatePayload,
 				timestampFields: ["updatedAt"]
 			});
 			else await fastCommit(`Edição da empresa "${cleanName}"`, `enterprises/${editingEnterprise.id}`, updateDoc(doc(db, "enterprises", editingEnterprise.id), {
@@ -148783,28 +149401,25 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				status: eentStatus,
 				description: cleanDesc ? cleanDesc : deleteField(),
 				updatedAt: serverTimestamp()
-			}));
-			applyOptimisticCollectionCache("enterprises", (prev) => prev.map((item) => item.id === editingEnterprise.id ? {
-				...item,
-				name: cleanName,
-				sector: cleanSector,
-				location: cleanLoc,
-				inAngola: eentInAngola,
-				managerName: cleanManager,
-				annualContributionAOA: numeric,
-				status: eentStatus,
-				description: cleanDesc || void 0
-			} : item));
+			}), { fallbackReplay: {
+				label: `Edição da empresa "${cleanName}"`,
+				collectionName: "enterprises",
+				docId: editingEnterprise.id,
+				opType: "update",
+				payload: entUpdatePayload,
+				timestampFields: ["updatedAt"]
+			} });
 			recordAuditLog({
 				uid: currentUid,
 				displayName: currentUserName,
 				role: userRole
 			}, "EDITAR_EMPRESA", `Admin editou empresa familiar "${cleanName}"`, editingEnterprise.id);
 			setEditingEnterprise(null);
-			setActionSuccess("Empresa familiar atualizada com sucesso.");
+			setActionSuccess(isLiveOnline ? "Empresa familiar atualizada com sucesso." : "Edição guardada no dispositivo. Será sincronizada automaticamente.");
 		} catch (error) {
-			setActionError("Não foi possível atualizar esta empresa.");
-			handleFirestoreError(error, OperationType.UPDATE, `enterprises/${editingEnterprise.id}`);
+			const msg = error instanceof Error ? error.message : String(error);
+			setActionError(/permission|insufficient/i.test(msg) ? "Sem permissão para atualizar no Firebase (PERMISSION_DENIED). A edição ficou guardada no dispositivo." : "Não foi possível confirmar no Firebase. A edição ficou guardada no dispositivo.");
+			console.error("Erro ao editar empresa:", error);
 		} finally {
 			setSaving(false);
 		}
@@ -148817,66 +149432,78 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 		try {
 			const isLiveOnline = typeof navigator !== "undefined" && navigator.onLine && Boolean(auth.currentUser);
 			if (target.kind === "contribution") {
-				if (!isLiveOnline) enqueueOfflineReplay({
+				applyOptimisticCollectionCache("contributions", (prev) => prev.filter((item) => item.id !== target.id));
+				const delOp = {
 					label: `Remoção de contribuição (${target.label})`,
 					collectionName: "contributions",
 					docId: target.id,
 					opType: "delete",
 					payload: {}
-				});
-				else await fastCommit(`Remoção de contribuição (${target.label})`, `contributions/${target.id}`, deleteDoc(doc(db, "contributions", target.id)));
-				applyOptimisticCollectionCache("contributions", (prev) => prev.filter((item) => item.id !== target.id));
+				};
+				if (!isLiveOnline) enqueueOfflineReplay(delOp);
+				else await fastCommit(delOp.label, `contributions/${target.id}`, deleteDoc(doc(db, "contributions", target.id)), { fallbackReplay: delOp });
 				recordAuditLog({
 					uid: currentUid,
 					displayName: currentUserName,
 					role: userRole
 				}, "ELIMINAR_CONTRIBUICAO", `Admin eliminou contribuição: ${target.label}`, target.id);
 			} else if (target.kind === "expense") {
-				if (!isLiveOnline) enqueueOfflineReplay({
+				applyOptimisticCollectionCache("expenses", (prev) => prev.filter((item) => item.id !== target.id));
+				const delOp = {
 					label: `Remoção de despesa (${target.label})`,
 					collectionName: "expenses",
 					docId: target.id,
 					opType: "delete",
 					payload: {}
-				});
-				else await fastCommit(`Remoção de despesa (${target.label})`, `expenses/${target.id}`, deleteDoc(doc(db, "expenses", target.id)));
-				applyOptimisticCollectionCache("expenses", (prev) => prev.filter((item) => item.id !== target.id));
+				};
+				if (!isLiveOnline) enqueueOfflineReplay(delOp);
+				else await fastCommit(delOp.label, `expenses/${target.id}`, deleteDoc(doc(db, "expenses", target.id)), { fallbackReplay: delOp });
 				recordAuditLog({
 					uid: currentUid,
 					displayName: currentUserName,
 					role: userRole
 				}, "ELIMINAR_DESPESA", `Admin eliminou despesa: ${target.label}`, target.id);
 			} else if (target.kind === "enterprise") {
-				if (!isLiveOnline) enqueueOfflineReplay({
+				applyOptimisticCollectionCache("enterprises", (prev) => prev.filter((item) => item.id !== target.id));
+				const delOp = {
 					label: `Remoção de empresa (${target.label})`,
 					collectionName: "enterprises",
 					docId: target.id,
 					opType: "delete",
 					payload: {}
-				});
-				else await fastCommit(`Remoção de empresa (${target.label})`, `enterprises/${target.id}`, deleteDoc(doc(db, "enterprises", target.id)));
-				applyOptimisticCollectionCache("enterprises", (prev) => prev.filter((item) => item.id !== target.id));
+				};
+				if (!isLiveOnline) enqueueOfflineReplay(delOp);
+				else await fastCommit(delOp.label, `enterprises/${target.id}`, deleteDoc(doc(db, "enterprises", target.id)), { fallbackReplay: delOp });
 				recordAuditLog({
 					uid: currentUid,
 					displayName: currentUserName,
 					role: userRole
 				}, "ELIMINAR_EMPRESA", `Admin eliminou empresa: ${target.label}`, target.id);
 			} else if (target.kind === "loan") {
-				if (!isLiveOnline) enqueueOfflineReplay({
+				applyOptimisticCollectionCache("loans", (prev) => prev.filter((item) => item.id !== target.id));
+				const delLoanOp = {
 					label: `Remoção de empréstimo (${target.label})`,
 					collectionName: "loans",
 					docId: target.id,
 					opType: "delete",
 					payload: {}
-				});
+				};
+				if (!isLiveOnline) enqueueOfflineReplay(delLoanOp);
 				else {
 					const stlSnap = await getDocs(query(collection(db, "loans", target.id, "settlements"), where("familyId", "==", FAMILY_ID), limit(200)));
 					const batch = writeBatch(db);
+					const deleteReplays = [delLoanOp, ...stlSnap.docs.map((d) => ({
+						label: `Remoção de liquidação (${target.label})`,
+						collectionName: `loans/${target.id}/settlements`,
+						docId: d.id,
+						opType: "delete",
+						payload: {}
+					}))];
 					stlSnap.docs.forEach((d) => batch.delete(d.ref));
 					batch.delete(doc(db, "loans", target.id));
-					await fastCommit(`Remoção de empréstimo (${target.label})`, `loans/${target.id}`, batch.commit());
+					await fastCommit(delLoanOp.label, `loans/${target.id}`, batch.commit(), { fallbackReplays: deleteReplays });
 				}
-				applyOptimisticCollectionCache("loans", (prev) => prev.filter((item) => item.id !== target.id));
+				writeOfflineSnapshot(`loanSettlements_${target.id}`, []);
 				recordAuditLog({
 					uid: currentUid,
 					displayName: currentUserName,
@@ -148886,28 +149513,36 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				const loan = target.parentLoan;
 				const nextList = (settlementsByLoan[loan.id] || []).filter((s) => s.id !== target.id);
 				const recalc = recalculateLoanTotalsFromSettlements(loan, nextList);
-				if (!isLiveOnline) {
-					enqueueOfflineReplay({
-						label: `Remoção de liquidação (${target.label})`,
-						collectionName: `loans/${loan.id}/settlements`,
-						docId: target.id,
-						opType: "delete",
-						payload: {}
-					});
-					enqueueOfflineReplay({
-						label: `Recálculo de empréstimo (${loan.partyName})`,
-						collectionName: "loans",
-						docId: loan.id,
-						opType: "update",
-						payload: {
-							paidAmountAOA: recalc.paidAmountAOA,
-							remainingAmountAOA: recalc.remainingAmountAOA,
-							status: recalc.status,
-							settledDate: recalc.settledDate || "__deleteField__"
-						},
-						timestampFields: ["updatedAt"]
-					});
-				} else {
+				setSettlementsByLoan((prev) => ({
+					...prev,
+					[loan.id]: nextList
+				}));
+				writeOfflineSnapshot(`loanSettlements_${loan.id}`, nextList);
+				applyOptimisticCollectionCache("loans", (prev) => prev.map((item) => item.id === loan.id ? {
+					...item,
+					...recalc
+				} : item));
+				const delSettlementReplays = [{
+					label: `Remoção de liquidação (${target.label})`,
+					collectionName: `loans/${loan.id}/settlements`,
+					docId: target.id,
+					opType: "delete",
+					payload: {}
+				}, {
+					label: `Recálculo de empréstimo (${loan.partyName})`,
+					collectionName: "loans",
+					docId: loan.id,
+					opType: "update",
+					payload: {
+						paidAmountAOA: recalc.paidAmountAOA,
+						remainingAmountAOA: recalc.remainingAmountAOA,
+						status: recalc.status,
+						settledDate: recalc.settledDate || "__deleteField__"
+					},
+					timestampFields: ["updatedAt"]
+				}];
+				if (!isLiveOnline) delSettlementReplays.forEach((op, idx) => enqueueOfflineReplay(op, idx > 0 ? { silentToast: true } : void 0));
+				else {
 					const batch = writeBatch(db);
 					batch.delete(doc(db, "loans", loan.id, "settlements", target.id));
 					batch.update(doc(db, "loans", loan.id), {
@@ -148917,16 +149552,8 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 						settledDate: recalc.settledDate ? recalc.settledDate : deleteField(),
 						updatedAt: serverTimestamp()
 					});
-					await fastCommit(`Remoção de liquidação`, `loans/${loan.id}`, batch.commit());
+					await fastCommit(`Remoção de liquidação`, `loans/${loan.id}`, batch.commit(), { fallbackReplays: delSettlementReplays });
 				}
-				setSettlementsByLoan((prev) => ({
-					...prev,
-					[loan.id]: nextList
-				}));
-				applyOptimisticCollectionCache("loans", (prev) => prev.map((item) => item.id === loan.id ? {
-					...item,
-					...recalc
-				} : item));
 				recordAuditLog({
 					uid: currentUid,
 					displayName: currentUserName,
@@ -148936,8 +149563,9 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 			setPendingDelete(null);
 			setActionSuccess("Registo eliminado com sucesso.");
 		} catch (error) {
-			setActionError("Não foi possível eliminar este registo financeiro.");
-			handleFirestoreError(error, OperationType.DELETE, `${target.kind}/${target.id}`);
+			const msg = error instanceof Error ? error.message : String(error);
+			setActionError(/permission|insufficient/i.test(msg) ? "Sem permissão no Firebase (PERMISSION_DENIED) para eliminar este registo." : "Não foi possível confirmar a eliminação no Firebase. A alteração ficou guardada no dispositivo.");
+			console.error("Erro ao eliminar registo financeiro:", error);
 		} finally {
 			setSaving(false);
 		}
@@ -149280,62 +149908,75 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				]
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "flex flex-wrap items-center justify-between gap-3",
+				className: "flex flex-col lg:flex-row lg:items-center justify-between gap-3",
 				children: [
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center p-1 bg-slate-100 rounded-lg border border-slate-200 overflow-x-auto",
+						role: "tablist",
+						"aria-label": "Áreas da Caixa & Empresas",
+						className: "flex items-center gap-1 p-1 bg-slate-100/90 rounded-xl border border-[#DCE6F5] overflow-x-auto max-w-full",
 						children: [
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 								type: "button",
+								role: "tab",
+								"aria-selected": tab === "contributions",
 								onClick: () => setTab("contributions"),
-								className: `px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${tab === "contributions" ? "bg-white text-[#0A2E6E] shadow-sm" : "text-slate-600"}`,
-								children: [
-									"Contribuições (",
-									contributions.length,
-									")"
-								]
+								className: `inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap transition-colors ${tab === "contributions" ? "bg-white text-[#0A2E6E] shadow-xs ring-1 ring-[#DCE6F5]" : "text-slate-600 hover:text-[#0A2E6E] hover:bg-white/60"}`,
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Contribuições" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: `px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${tab === "contributions" ? "bg-[#DCEEFF] text-[#0A2E6E]" : "bg-slate-200/80 text-slate-600"}`,
+									children: contributions.length
+								})]
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 								type: "button",
+								role: "tab",
+								"aria-selected": tab === "expenses",
 								onClick: () => setTab("expenses"),
-								className: `px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${tab === "expenses" ? "bg-white text-[#0A2E6E] shadow-sm" : "text-slate-600"}`,
-								children: [
-									"Gastos (",
-									expenses.length,
-									")"
-								]
+								className: `inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap transition-colors ${tab === "expenses" ? "bg-white text-[#0A2E6E] shadow-xs ring-1 ring-[#DCE6F5]" : "text-slate-600 hover:text-[#0A2E6E] hover:bg-white/60"}`,
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Gastos" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: `px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${tab === "expenses" ? "bg-[#DCEEFF] text-[#0A2E6E]" : "bg-slate-200/80 text-slate-600"}`,
+									children: expenses.length
+								})]
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 								type: "button",
+								role: "tab",
+								"aria-selected": tab === "loans",
 								onClick: () => setTab("loans"),
-								className: `px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${tab === "loans" ? "bg-white text-[#0A2E6E] shadow-sm" : "text-slate-600"}`,
-								children: [
-									"Empréstimos & Dívidas (",
-									loans.length,
-									")"
-								]
+								className: `inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap transition-colors ${tab === "loans" ? "bg-white text-[#0A2E6E] shadow-xs ring-1 ring-[#DCE6F5]" : "text-slate-600 hover:text-[#0A2E6E] hover:bg-white/60"}`,
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Empréstimos" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: `px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${tab === "loans" ? "bg-[#DCEEFF] text-[#0A2E6E]" : "bg-slate-200/80 text-slate-600"}`,
+									children: loans.length
+								})]
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 								type: "button",
+								role: "tab",
+								"aria-selected": tab === "enterprises",
 								onClick: () => setTab("enterprises"),
-								className: `px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${tab === "enterprises" ? "bg-white text-[#0A2E6E] shadow-sm" : "text-slate-600"}`,
-								children: [
-									"Empresas Familiares (",
-									enterprises.length,
-									")"
-								]
+								className: `inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap transition-colors ${tab === "enterprises" ? "bg-white text-[#0A2E6E] shadow-xs ring-1 ring-[#DCE6F5]" : "text-slate-600 hover:text-[#0A2E6E] hover:bg-white/60"}`,
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Empresas" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: `px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${tab === "enterprises" ? "bg-[#DCEEFF] text-[#0A2E6E]" : "bg-slate-200/80 text-slate-600"}`,
+									children: enterprises.length
+								})]
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 								type: "button",
+								role: "tab",
+								"aria-selected": tab === "stats",
 								onClick: () => setTab("stats"),
-								className: `px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${tab === "stats" ? "bg-white text-[#0A2E6E] shadow-sm" : "text-slate-600"}`,
+								className: `px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap transition-colors ${tab === "stats" ? "bg-white text-[#0A2E6E] shadow-xs ring-1 ring-[#DCE6F5]" : "text-slate-600 hover:text-[#0A2E6E] hover:bg-white/60"}`,
 								children: "Estatísticas"
 							}),
 							isSuperAdmin && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 								type: "button",
+								role: "tab",
+								"aria-selected": tab === "access",
 								onClick: () => setTab("access"),
-								className: `px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${tab === "access" ? "bg-white text-[#0A2E6E] shadow-sm" : "text-slate-600"}`,
-								children: ["Acesso Contribuintes", revokedCount > 0 ? ` (${revokedCount} rev.)` : ""]
+								className: `inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap transition-colors ${tab === "access" ? "bg-white text-[#0A2E6E] shadow-xs ring-1 ring-[#DCE6F5]" : "text-slate-600 hover:text-[#0A2E6E] hover:bg-white/60"}`,
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Acesso" }), revokedCount > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 tabular-nums",
+									children: [revokedCount, " rev."]
+								})]
 							})
 						]
 					}),
@@ -153788,94 +154429,94 @@ function FamilyPlatformApp() {
 				case "members": {
 					const next = readOfflineSnapshot("members");
 					if (next) {
-						setMembers(deduplicateFamilyMembers(next));
+						setMembers(deduplicateFamilyMembers(overlayPendingReplayOps("members", next)));
 						setMembersLoaded(true);
 					}
 					break;
 				}
 				case "posts": {
 					const next = readOfflineSnapshot("posts");
-					if (next) setPosts(next);
+					if (next) setPosts(overlayPendingReplayOps("posts", next));
 					break;
 				}
 				case "pendingPosts": {
 					const next = readOfflineSnapshot("pendingPosts");
-					if (next) setPendingPosts(next);
+					if (next) setPendingPosts(overlayPendingReplayOps("pendingPosts", next));
 					break;
 				}
 				case "contributions": {
 					const next = readOfflineSnapshot("contributions");
-					if (next) setContributions(next);
+					if (next) setContributions(overlayPendingReplayOps("contributions", next));
 					break;
 				}
 				case "expenses": {
 					const next = readOfflineSnapshot("expenses");
-					if (next) setExpenses(next);
+					if (next) setExpenses(overlayPendingReplayOps("expenses", next));
 					break;
 				}
 				case "loans": {
 					const next = readOfflineSnapshot("loans");
-					if (next) setLoans(next);
+					if (next) setLoans(overlayPendingReplayOps("loans", next));
 					break;
 				}
 				case "enterprises": {
 					const next = readOfflineSnapshot("enterprises");
-					if (next) setEnterprises(next);
+					if (next) setEnterprises(overlayPendingReplayOps("enterprises", next));
 					break;
 				}
 				case "events": {
 					const next = readOfflineSnapshot("events");
-					if (next) setEvents(next);
+					if (next) setEvents(overlayPendingReplayOps("events", next));
 					break;
 				}
 				case "stories": {
 					const next = readOfflineSnapshot("stories");
-					if (next) setStories(next);
+					if (next) setStories(overlayPendingReplayOps("stories", next));
 					break;
 				}
 				case "documents": {
 					const next = readOfflineSnapshot("documents");
-					if (next) setDocuments(next);
+					if (next) setDocuments(overlayPendingReplayOps("documents", next));
 					break;
 				}
 				case "memberDocuments": {
 					const next = readOfflineSnapshot("memberDocuments");
-					if (next) setMemberDocuments(next);
+					if (next) setMemberDocuments(overlayPendingReplayOps("memberDocuments", next));
 					break;
 				}
 				case "kinshipAssertions": {
 					const next = readOfflineSnapshot("kinshipAssertions");
-					if (next) setKinshipAssertions(next);
+					if (next) setKinshipAssertions(overlayPendingReplayOps("kinshipAssertions", next));
 					break;
 				}
 				case "communications": {
 					const next = readOfflineSnapshot("communications");
-					if (next) setCommunications(next);
+					if (next) setCommunications(overlayPendingReplayOps("communications", next));
 					break;
 				}
 				case "fileDownloadRequests": {
 					const next = readOfflineSnapshot("fileDownloadRequests");
-					if (next) setFileRequests(next);
+					if (next) setFileRequests(overlayPendingReplayOps("fileDownloadRequests", next));
 					break;
 				}
 				case "deathReports": {
 					const next = readOfflineSnapshot("deathReports");
-					if (next) setDeathReports(next);
+					if (next) setDeathReports(overlayPendingReplayOps("deathReports", next));
 					break;
 				}
 				case "passwordSupportRequests": {
 					const next = readOfflineSnapshot("passwordSupportRequests");
-					if (next) setPasswordRequests(next);
+					if (next) setPasswordRequests(overlayPendingReplayOps("passwordSupportRequests", next));
 					break;
 				}
 				case "traditionalDiseases": {
 					const next = readOfflineSnapshot("traditionalDiseases");
-					if (next) setTraditionalDiseases(next);
+					if (next) setTraditionalDiseases(overlayPendingReplayOps("traditionalDiseases", next));
 					break;
 				}
 				case "traditionalRemedies": {
 					const next = readOfflineSnapshot("traditionalRemedies");
-					if (next) setTraditionalRemedies(next);
+					if (next) setTraditionalRemedies(overlayPendingReplayOps("traditionalRemedies", next));
 					break;
 				}
 				case "familySettings": {
@@ -153978,6 +154619,21 @@ function FamilyPlatformApp() {
 		firebaseUser,
 		isDeviceOnline
 	]);
+	(0, import_react.useEffect)(() => {
+		const onSyncDone = (ev) => {
+			const detail = ev.detail;
+			if (!detail || !detail.errorCount) return;
+			const actor = userAccount || offlineAccount;
+			if (!actor || actor.status !== "active") return;
+			recordSyncBatchAudit({
+				uid: actor.uid,
+				displayName: actor.displayName,
+				role: actor.role
+			}, detail.syncedCount || 0, detail.errorCount, detail.remaining || 0, detail.lastError);
+		};
+		window.addEventListener("nkanga-sync-completed", onSyncDone);
+		return () => window.removeEventListener("nkanga-sync-completed", onSyncDone);
+	}, [userAccount, offlineAccount]);
 	(0, import_react.useEffect)(() => {
 		if (!authReady || !effectiveAccount || effectiveAccount.status !== "active") return;
 		if (sessionAuditLoggedUidRef.current === effectiveAccount.uid) return;
@@ -154192,7 +154848,7 @@ function FamilyPlatformApp() {
 				console.warn("members snapshot warning:", err.message);
 				setMembersLoaded(true);
 			});
-			unsubContribs = onSnapshot(query(collection(db, "contributions"), where("familyId", "==", FAMILY_ID), limit(200)), (snap) => {
+			unsubContribs = onSnapshot(query(collection(db, "contributions"), where("familyId", "==", FAMILY_ID), limit(1e3)), (snap) => {
 				const list = overlayPendingReplayOps("contributions", snap.docs.map((d) => ({
 					id: d.id,
 					...d.data()
@@ -154201,7 +154857,7 @@ function FamilyPlatformApp() {
 				setContributions(list);
 				writeOfflineSnapshot("contributions", list);
 			}, (err) => console.warn("contributions snapshot warning:", err.message));
-			unsubExpenses = onSnapshot(query(collection(db, "expenses"), where("familyId", "==", FAMILY_ID), limit(200)), (snap) => {
+			unsubExpenses = onSnapshot(query(collection(db, "expenses"), where("familyId", "==", FAMILY_ID), limit(1e3)), (snap) => {
 				const list = overlayPendingReplayOps("expenses", snap.docs.map((d) => ({
 					id: d.id,
 					...d.data()
@@ -154210,7 +154866,7 @@ function FamilyPlatformApp() {
 				setExpenses(list);
 				writeOfflineSnapshot("expenses", list);
 			}, (err) => console.warn("expenses snapshot warning:", err.message));
-			unsubLoans = onSnapshot(query(collection(db, "loans"), where("familyId", "==", FAMILY_ID), limit(200)), (snap) => {
+			unsubLoans = onSnapshot(query(collection(db, "loans"), where("familyId", "==", FAMILY_ID), limit(1e3)), (snap) => {
 				const list = overlayPendingReplayOps("loans", snap.docs.map((d) => ({
 					id: d.id,
 					...d.data()
@@ -154219,7 +154875,7 @@ function FamilyPlatformApp() {
 				setLoans(list);
 				writeOfflineSnapshot("loans", list);
 			}, (err) => console.warn("loans snapshot warning:", err.message));
-			unsubEnts = onSnapshot(query(collection(db, "enterprises"), where("familyId", "==", FAMILY_ID), limit(100)), (snap) => {
+			unsubEnts = onSnapshot(query(collection(db, "enterprises"), where("familyId", "==", FAMILY_ID), limit(300)), (snap) => {
 				const list = overlayPendingReplayOps("enterprises", snap.docs.map((d) => ({
 					id: d.id,
 					...d.data()
@@ -154228,7 +154884,7 @@ function FamilyPlatformApp() {
 				setEnterprises(list);
 				writeOfflineSnapshot("enterprises", list);
 			}, (err) => console.warn("enterprises snapshot warning:", err.message));
-			unsubDocs = onSnapshot(query(collection(db, "documents"), where("familyId", "==", FAMILY_ID), limit(150)), (snap) => {
+			unsubDocs = onSnapshot(query(collection(db, "documents"), where("familyId", "==", FAMILY_ID), limit(300)), (snap) => {
 				const list = overlayPendingReplayOps("documents", snap.docs.map((d) => ({
 					id: d.id,
 					...d.data()
@@ -154237,7 +154893,7 @@ function FamilyPlatformApp() {
 				setDocuments(list);
 				writeOfflineSnapshot("documents", list);
 			}, (err) => console.warn("documents snapshot warning:", err.message));
-			unsubStories = onSnapshot(query(collection(db, "stories"), where("familyId", "==", FAMILY_ID), limit(150)), (snap) => {
+			unsubStories = onSnapshot(query(collection(db, "stories"), where("familyId", "==", FAMILY_ID), limit(300)), (snap) => {
 				const list = overlayPendingReplayOps("stories", snap.docs.map((d) => ({
 					id: d.id,
 					...d.data()
@@ -154741,6 +155397,13 @@ function FamilyPlatformApp() {
 	const activeReleaseExpiresAt = activeApprovedFileReq?.expiresAtMs ?? null;
 	const canDownloadProtectedFiles = isCoreFamilyMember && (isElderOrAdmin || Boolean(activeApprovedFileReq));
 	const pendingFileRequestsCount = isElderOrAdmin ? fileRequests.filter((r) => r.status === "pending").length : 0;
+	const hasPersonalDebts = isCoreFamilyMember && loans.some((loan) => {
+		if (loan.status === "settled" || loan.remainingAmountAOA <= 0) return false;
+		if (loan.loanType !== "emprestimo_concedido") return false;
+		if (loan.debtorUid && loan.debtorUid === activeAccount.uid) return true;
+		if (activeAccount.linkedMemberId && loan.memberId && loan.memberId === activeAccount.linkedMemberId) return true;
+		return false;
+	});
 	const handleGlobalSearchSelect = (target) => {
 		setJumpMemberId(target.memberId || null);
 		setJumpPostId(target.postId || null);
@@ -154759,12 +155422,12 @@ function FamilyPlatformApp() {
 				village: settings.village,
 				logoImageUrl: settings.logoImageUrl,
 				isCoreFamilyMember,
-				hasPersonalDebts: false
+				hasPersonalDebts
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				className: "flex-1 flex flex-col min-w-0",
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("header", {
-					className: "sticky top-0 z-30 bg-white border-b border-[#DCE6F5] px-4 sm:px-8 py-3 flex flex-wrap md:flex-nowrap items-center justify-between gap-3",
+					className: "sticky top-0 z-30 bg-white/95 backdrop-blur-sm border-b border-[#DCE6F5] shadow-[0_1px_3px_rgba(10,46,110,0.04)] px-4 sm:px-8 py-3 flex flex-wrap md:flex-nowrap items-center justify-between gap-3",
 					children: [
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							className: "flex items-center gap-3 min-w-0",
@@ -154920,6 +155583,8 @@ function FamilyPlatformApp() {
 							enterprises,
 							events,
 							posts,
+							stories,
+							remedies: traditionalRemedies,
 							directory,
 							currentUser: activeAccount,
 							canEditSettings: isPrivilegedManager,

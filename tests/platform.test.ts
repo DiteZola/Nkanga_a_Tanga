@@ -35,6 +35,10 @@ import {
 } from '../src/lib/offlineSyncQueue';
 import { buildAlternatingEventSequence } from '../src/lib/eventShowcase';
 import {
+  buildUnifiedHomeFeed,
+  resolveDateStringMs,
+} from '../src/lib/chronology';
+import {
   buildActivityGrowthWaveSeries,
   buildMemberGrowthWaveSeries,
   buildMemberTreasuryWaveTimeline,
@@ -1420,6 +1424,52 @@ test('buildAlternatingEventSequence inserts each future event only after 2 to 4 
     ['future', 'future']
   );
   assert.equal(buildAlternatingEventSequence([], past, () => 0.5).every((x) => x.kind === 'past'), true);
+});
+
+test('resolveDateStringMs and buildUnifiedHomeFeed merge all 4 content types newest-first (oldest at bottom)', () => {
+  assert.equal(resolveDateStringMs(undefined), 0);
+  assert.equal(resolveDateStringMs('sem data'), 0);
+  assert.ok(resolveDateStringMs('2026-05-10') > resolveDateStringMs('2025-12-01'));
+  assert.ok(resolveDateStringMs('15/08/2024') > resolveDateStringMs('Anos 1980'));
+
+  const feed = buildUnifiedHomeFeed({
+    posts: [
+      { id: 'p_new', createdAt: { seconds: 1780000000 }, referenceDate: '2026-05-28' },
+      { id: 'p_mid', createdAt: { seconds: 1750000000 }, referenceDate: '2025-06-15' },
+    ],
+    events: [
+      { id: 'e_future', date: '2027-01-10', createdAt: { seconds: 1760000000 } },
+      { id: 'e_old', date: '2018-03-04', createdAt: { seconds: 1700000000 } },
+    ],
+    stories: [
+      { id: 's_1980', eraOrDate: 'Anos 1980', createdAt: { seconds: 1770000000 } },
+      { id: 's_2026', eraOrDate: '2026-01-05', createdAt: { seconds: 1740000000 } },
+    ],
+    remedies: [
+      { id: 'r_recent', createdAt: { seconds: 1775000000 } },
+      { id: 'r_updated', updatedAt: { seconds: 1765000000 } },
+    ],
+  });
+
+  assert.equal(feed.length, 8);
+  assert.deepEqual(
+    feed.map((entry) => entry.key),
+    [
+      'event:e_future',
+      'post:p_new',
+      'remedy:r_recent',
+      'story:s_2026',
+      'remedy:r_updated',
+      'post:p_mid',
+      'event:e_old',
+      'story:s_1980',
+    ]
+  );
+
+  // Confirm strictly descending sortMs from top (newest) to bottom (oldest)
+  for (let i = 1; i < feed.length; i++) {
+    assert.ok(feed[i - 1].sortMs >= feed[i].sortMs);
+  }
 });
 
 

@@ -167,6 +167,16 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
           : {}),
         status: 'pending' as const,
       };
+      const nowSec = Math.floor(Date.now() / 1000);
+      applyOptimisticCollectionCache<FileDownloadRequest>('fileDownloadRequests', (prev) => [
+        {
+          id: reqId,
+          ...basePayload,
+          createdAt: { seconds: nowSec },
+          updatedAt: { seconds: nowSec },
+        },
+        ...prev.filter((r) => r.id !== reqId),
+      ]);
       if (!isOnlineSession()) {
         enqueueOfflineReplay({
           label: 'Pedido de liberação de ficheiro PDF',
@@ -185,19 +195,19 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
             ...basePayload,
             createdAt: now,
             updatedAt: now,
-          })
+          }),
+          {
+            fallbackReplay: {
+              label: 'Pedido de liberação de ficheiro PDF',
+              collectionName: 'fileDownloadRequests',
+              docId: reqId,
+              opType: 'set',
+              payload: basePayload,
+              timestampFields: ['createdAt', 'updatedAt'],
+            },
+          }
         );
       }
-      const nowSec = Math.floor(Date.now() / 1000);
-      applyOptimisticCollectionCache<FileDownloadRequest>('fileDownloadRequests', (prev) => [
-        {
-          id: reqId,
-          ...basePayload,
-          createdAt: { seconds: nowSec },
-          updatedAt: { seconds: nowSec },
-        },
-        ...prev.filter((r) => r.id !== reqId),
-      ]);
       setShowRequestForm(false);
       setReqDetails('');
       setReqFeedback(
@@ -206,7 +216,13 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
           : 'Pedido enviado aos Mais Velhos e ao Administrador. Assim que for liberado, poderá descarregar os ficheiros PDF.'
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, 'fileDownloadRequests');
+      console.error('Erro ao submeter pedido de ficheiro:', error);
+      const errMsg = error instanceof Error ? error.message : String(error);
+      setReqFeedback(
+        /permission|insufficient/i.test(errMsg)
+          ? 'Permissão recusada ao enviar pedido. Contacte o Administrador.'
+          : 'Não foi possível enviar o pedido neste momento.'
+      );
     } finally {
       setSubmittingReq(false);
     }
@@ -262,26 +278,39 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
         ),
       };
 
+      const nowSec = Math.floor(Date.now() / 1000);
+      applyOptimisticCollectionCache<FileDownloadRequest>('fileDownloadRequests', (prev) =>
+        prev.map((item) =>
+          item.id === req.id
+            ? {
+                ...item,
+                ...updatePayload,
+                updatedAt: { seconds: nowSec },
+              }
+            : item
+        )
+      );
+
+      const reqReplay = {
+        label: `Decisão de ficheiro (${req.requesterName})`,
+        collectionName: 'fileDownloadRequests' as const,
+        docId: req.id,
+        opType: 'update' as const,
+        payload: updatePayload,
+        timestampFields: ['updatedAt'],
+      };
+      const logReplay = {
+        label: 'Registo de auditoria',
+        collectionName: 'securityAuditLogs' as const,
+        docId: logId,
+        opType: 'set' as const,
+        payload: logPayload,
+        timestampFields: ['createdAt'],
+      };
+
       if (!isOnlineSession()) {
-        enqueueOfflineReplay({
-          label: `Decisão de ficheiro (${req.requesterName})`,
-          collectionName: 'fileDownloadRequests',
-          docId: req.id,
-          opType: 'update',
-          payload: updatePayload,
-          timestampFields: ['updatedAt'],
-        });
-        enqueueOfflineReplay(
-          {
-            label: 'Registo de auditoria',
-            collectionName: 'securityAuditLogs',
-            docId: logId,
-            opType: 'set',
-            payload: logPayload,
-            timestampFields: ['createdAt'],
-          },
-          { silentToast: true }
-        );
+        enqueueOfflineReplay(reqReplay);
+        enqueueOfflineReplay(logReplay, { silentToast: true });
       } else {
         const now = serverTimestamp();
         const batch = writeBatch(db);
@@ -296,24 +325,20 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
         await fastCommit(
           `Decisão de ficheiro (${req.requesterName})`,
           `fileDownloadRequests/${req.id}`,
-          batch.commit()
+          batch.commit(),
+          {
+            fallbackReplays: [reqReplay, logReplay],
+          }
         );
       }
-
-      const nowSec = Math.floor(Date.now() / 1000);
-      applyOptimisticCollectionCache<FileDownloadRequest>('fileDownloadRequests', (prev) =>
-        prev.map((item) =>
-          item.id === req.id
-            ? {
-                ...item,
-                ...updatePayload,
-                updatedAt: { seconds: nowSec },
-              }
-            : item
-        )
-      );
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `fileDownloadRequests/${req.id}`);
+      console.error('Erro ao decidir pedido de ficheiro:', error);
+      const errMsg = error instanceof Error ? error.message : String(error);
+      setReqFeedback(
+        /permission|insufficient/i.test(errMsg)
+          ? 'Permissão recusada ao atualizar o pedido.'
+          : 'Não foi possível atualizar a decisão do pedido.'
+      );
     }
   };
 
@@ -352,25 +377,6 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
         authorName: safeAuthor,
         createdBy: currentUser.uid,
       };
-      if (!isOnlineSession()) {
-        enqueueOfflineReplay({
-          label: `Documento oficial: ${cleanTitle}`,
-          collectionName: 'documents',
-          docId,
-          opType: 'set',
-          payload: basePayload,
-          timestampFields: ['createdAt'],
-        });
-      } else {
-        await fastCommit(
-          `Documento oficial: ${cleanTitle}`,
-          `documents/${docId}`,
-          setDoc(doc(db, 'documents', docId), {
-            ...basePayload,
-            createdAt: serverTimestamp(),
-          })
-        );
-      }
       applyOptimisticCollectionCache<FamilyDocument>('documents', (prev) => [
         {
           id: docId,
@@ -379,6 +385,27 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
         },
         ...prev.filter((d) => d.id !== docId),
       ]);
+      const docReplay = {
+        label: `Documento oficial: ${cleanTitle}`,
+        collectionName: 'documents' as const,
+        docId,
+        opType: 'set' as const,
+        payload: basePayload,
+        timestampFields: ['createdAt'],
+      };
+      if (!isOnlineSession()) {
+        enqueueOfflineReplay(docReplay);
+      } else {
+        await fastCommit(
+          `Documento oficial: ${cleanTitle}`,
+          `documents/${docId}`,
+          setDoc(doc(db, 'documents', docId), {
+            ...basePayload,
+            createdAt: serverTimestamp(),
+          }),
+          { fallbackReplay: docReplay }
+        );
+      }
       void recordAuditLog(
         { uid: currentUser.uid, displayName: safeAuthor, role: currentUser.role },
         'CRIAR_DOCUMENTO_OFICIAL',
@@ -390,7 +417,13 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
       setReferenceCode('');
       setSummary('');
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, 'documents');
+      console.error('Erro ao criar documento oficial:', error);
+      const errMsg = error instanceof Error ? error.message : String(error);
+      setMDocError(
+        /permission|insufficient/i.test(errMsg)
+          ? 'Permissão recusada ao registar documento oficial.'
+          : 'Não foi possível registar o documento oficial.'
+      );
     } finally {
       setSaving(false);
     }
@@ -400,29 +433,31 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
     if (!isElderOrAdmin) return;
     try {
       const next = !d.approvedByElders;
-      if (!isOnlineSession()) {
-        enqueueOfflineReplay({
-          label: `${next ? 'Aprovar' : 'Desaprovar'} documento (${d.title})`,
-          collectionName: 'documents',
-          docId: d.id,
-          opType: 'update',
-          payload: { approvedByElders: next },
-          timestampFields: [],
-        });
-      } else {
-        await fastCommit(
-          `${next ? 'Aprovar' : 'Desaprovar'} documento (${d.title})`,
-          `documents/${d.id}`,
-          updateDoc(doc(db, 'documents', d.id), {
-            approvedByElders: next,
-          })
-        );
-      }
       applyOptimisticCollectionCache<FamilyDocument>('documents', (prev) =>
         prev.map((item) =>
           item.id === d.id ? { ...item, approvedByElders: next } : item
         )
       );
+      const approvalReplay = {
+        label: `${next ? 'Aprovar' : 'Desaprovar'} documento (${d.title})`,
+        collectionName: 'documents' as const,
+        docId: d.id,
+        opType: 'update' as const,
+        payload: { approvedByElders: next },
+        timestampFields: [] as string[],
+      };
+      if (!isOnlineSession()) {
+        enqueueOfflineReplay(approvalReplay);
+      } else {
+        await fastCommit(
+          approvalReplay.label,
+          `documents/${d.id}`,
+          updateDoc(doc(db, 'documents', d.id), {
+            approvedByElders: next,
+          }),
+          { fallbackReplay: approvalReplay }
+        );
+      }
       void recordAuditLog(
         { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
         next ? 'APROVAR_DOCUMENTO' : 'DESAPROVAR_DOCUMENTO',
@@ -430,30 +465,33 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
         d.id
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `documents/${d.id}`);
+      console.error('Erro ao atualizar aprovação do documento:', error);
+      setMDocError('Não foi possível atualizar a aprovação do documento.');
     }
   };
 
   const handleDeleteDoc = async (id: string) => {
     if (!canManageDocs) return;
     try {
+      applyOptimisticCollectionCache<FamilyDocument>('documents', (prev) =>
+        prev.filter((item) => item.id !== id)
+      );
+      const delReplay = {
+        label: 'Eliminar documento oficial',
+        collectionName: 'documents' as const,
+        docId: id,
+        opType: 'delete' as const,
+      };
       if (!isOnlineSession()) {
-        enqueueOfflineReplay({
-          label: 'Eliminar documento oficial',
-          collectionName: 'documents',
-          docId: id,
-          opType: 'delete',
-        });
+        enqueueOfflineReplay(delReplay);
       } else {
         await fastCommit(
           'Eliminar documento oficial',
           `documents/${id}`,
-          deleteDoc(doc(db, 'documents', id))
+          deleteDoc(doc(db, 'documents', id)),
+          { fallbackReplay: delReplay }
         );
       }
-      applyOptimisticCollectionCache<FamilyDocument>('documents', (prev) =>
-        prev.filter((item) => item.id !== id)
-      );
       void recordAuditLog(
         { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
         'ELIMINAR_DOCUMENTO_OFICIAL',
@@ -461,7 +499,8 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
         id
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `documents/${id}`);
+      console.error('Erro ao eliminar documento oficial:', error);
+      setMDocError('Não foi possível eliminar o documento oficial.');
     }
   };
 
@@ -531,28 +570,6 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
         uploadedByName: safeUploaderName,
       };
 
-      if (!isOnlineSession()) {
-        enqueueOfflineReplay({
-          label: `Anexo carregado: ${cleanTitle}`,
-          collectionName: 'memberDocuments',
-          docId,
-          opType: 'set',
-          payload: basePayload,
-          timestampFields: ['createdAt', 'updatedAt'],
-        });
-      } else {
-        const now = serverTimestamp();
-        await fastCommit(
-          `Anexo carregado: ${cleanTitle}`,
-          `memberDocuments/${docId}`,
-          setDoc(doc(db, 'memberDocuments', docId), {
-            ...basePayload,
-            createdAt: now,
-            updatedAt: now,
-          })
-        );
-      }
-
       const nowSec = Math.floor(Date.now() / 1000);
       applyOptimisticCollectionCache<MemberUploadedDocument>('memberDocuments', (prev) => [
         {
@@ -563,6 +580,31 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
         },
         ...prev.filter((d) => d.id !== docId),
       ]);
+
+      const mDocReplay = {
+        label: `Anexo carregado: ${cleanTitle}`,
+        collectionName: 'memberDocuments' as const,
+        docId,
+        opType: 'set' as const,
+        payload: basePayload,
+        timestampFields: ['createdAt', 'updatedAt'],
+      };
+
+      if (!isOnlineSession()) {
+        enqueueOfflineReplay(mDocReplay);
+      } else {
+        const now = serverTimestamp();
+        await fastCommit(
+          `Anexo carregado: ${cleanTitle}`,
+          `memberDocuments/${docId}`,
+          setDoc(doc(db, 'memberDocuments', docId), {
+            ...basePayload,
+            createdAt: now,
+            updatedAt: now,
+          }),
+          { fallbackReplay: mDocReplay }
+        );
+      }
 
       void recordAuditLog(
         { uid: currentUser.uid, displayName: safeUploaderName, role: currentUser.role },
@@ -596,25 +638,6 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
     if (!isElderOrAdmin) return;
     try {
       const next = !d.approvedForOfficialDoc;
-      if (!isOnlineSession()) {
-        enqueueOfflineReplay({
-          label: `${next ? 'Aprovar' : 'Remover'} anexo oficial (${d.title})`,
-          collectionName: 'memberDocuments',
-          docId: d.id,
-          opType: 'update',
-          payload: { approvedForOfficialDoc: next },
-          timestampFields: ['updatedAt'],
-        });
-      } else {
-        await fastCommit(
-          `${next ? 'Aprovar' : 'Remover'} anexo oficial (${d.title})`,
-          `memberDocuments/${d.id}`,
-          updateDoc(doc(db, 'memberDocuments', d.id), {
-            approvedForOfficialDoc: next,
-            updatedAt: serverTimestamp(),
-          })
-        );
-      }
       applyOptimisticCollectionCache<MemberUploadedDocument>('memberDocuments', (prev) =>
         prev.map((item) =>
           item.id === d.id
@@ -626,6 +649,27 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
             : item
         )
       );
+      const toggleReplay = {
+        label: `${next ? 'Aprovar' : 'Remover'} anexo oficial (${d.title})`,
+        collectionName: 'memberDocuments' as const,
+        docId: d.id,
+        opType: 'update' as const,
+        payload: { approvedForOfficialDoc: next },
+        timestampFields: ['updatedAt'],
+      };
+      if (!isOnlineSession()) {
+        enqueueOfflineReplay(toggleReplay);
+      } else {
+        await fastCommit(
+          toggleReplay.label,
+          `memberDocuments/${d.id}`,
+          updateDoc(doc(db, 'memberDocuments', d.id), {
+            approvedForOfficialDoc: next,
+            updatedAt: serverTimestamp(),
+          }),
+          { fallbackReplay: toggleReplay }
+        );
+      }
       void recordAuditLog(
         { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
         next ? 'APROVAR_ANEXO_OFICIAL' : 'REMOVER_ANEXO_OFICIAL',
@@ -633,30 +677,33 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
         d.id
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `memberDocuments/${d.id}`);
+      console.error('Erro ao atualizar anexo oficial:', error);
+      setMDocError('Não foi possível atualizar o estado do anexo.');
     }
   };
 
   const handleDeleteMemberDoc = async (d: MemberUploadedDocument) => {
     if (!isElderOrAdmin && d.uploadedByUid !== currentUser.uid) return;
     try {
-      if (!isOnlineSession()) {
-        enqueueOfflineReplay({
-          label: `Eliminar anexo (${d.title})`,
-          collectionName: 'memberDocuments',
-          docId: d.id,
-          opType: 'delete',
-        });
-      } else {
-        await fastCommit(
-          `Eliminar anexo (${d.title})`,
-          `memberDocuments/${d.id}`,
-          deleteDoc(doc(db, 'memberDocuments', d.id))
-        );
-      }
       applyOptimisticCollectionCache<MemberUploadedDocument>('memberDocuments', (prev) =>
         prev.filter((item) => item.id !== d.id)
       );
+      const delReplay = {
+        label: `Eliminar anexo (${d.title})`,
+        collectionName: 'memberDocuments' as const,
+        docId: d.id,
+        opType: 'delete' as const,
+      };
+      if (!isOnlineSession()) {
+        enqueueOfflineReplay(delReplay);
+      } else {
+        await fastCommit(
+          delReplay.label,
+          `memberDocuments/${d.id}`,
+          deleteDoc(doc(db, 'memberDocuments', d.id)),
+          { fallbackReplay: delReplay }
+        );
+      }
       void recordAuditLog(
         { uid: currentUser.uid, displayName: currentUser.displayName, role: currentUser.role },
         'ELIMINAR_ANEXO_MEMBRO',
@@ -664,7 +711,8 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
         d.id
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `memberDocuments/${d.id}`);
+      console.error('Erro ao eliminar anexo:', error);
+      setMDocError('Não foi possível eliminar o anexo.');
     }
   };
 

@@ -80,28 +80,6 @@ export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
         ...(cleanLocation ? { authorLocation: cleanLocation } : {}),
       };
 
-      const isLiveOnline =
-        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
-      if (!isLiveOnline) {
-        enqueueOfflineReplay({
-          label: `Comunicado: ${cleanTitle}`,
-          collectionName: 'communications',
-          docId: commId,
-          opType: 'set',
-          payload: basePayload,
-          timestampFields: ['createdAt'],
-        });
-      } else {
-        await fastCommit(
-          `Comunicado: ${cleanTitle}`,
-          `communications/${commId}`,
-          setDoc(doc(db, 'communications', commId), {
-            ...basePayload,
-            createdAt: serverTimestamp(),
-          })
-        );
-      }
-
       applyOptimisticCollectionCache<FamilyCommunication>('communications', (prev) => [
         {
           id: commId,
@@ -111,16 +89,42 @@ export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
         ...prev.filter((item) => item.id !== commId),
       ]);
 
+      const commReplay = {
+        label: `Comunicado: ${cleanTitle}`,
+        collectionName: 'communications' as const,
+        docId: commId,
+        opType: 'set' as const,
+        payload: basePayload,
+        timestampFields: ['createdAt'],
+      };
+
+      const isLiveOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay(commReplay);
+      } else {
+        await fastCommit(
+          `Comunicado: ${cleanTitle}`,
+          `communications/${commId}`,
+          setDoc(doc(db, 'communications', commId), {
+            ...basePayload,
+            createdAt: serverTimestamp(),
+          }),
+          { fallbackReplay: commReplay }
+        );
+      }
+
       setTitle('');
       setBody('');
       setPriority('normal');
     } catch (error) {
+      console.error('Erro ao enviar comunicado:', error);
+      const errMsg = error instanceof Error ? error.message : String(error);
       setFormError(
-        error instanceof Error && !error.message.includes('Firestore')
-          ? error.message
+        /permission|insufficient/i.test(errMsg)
+          ? 'Permissão recusada ao enviar o comunicado.'
           : 'Não foi possível enviar o comunicado neste momento.'
       );
-      handleFirestoreError(error, OperationType.CREATE, 'communications');
     } finally {
       setSending(false);
     }
@@ -128,27 +132,30 @@ export const CommunicationsModule: React.FC<CommunicationsModuleProps> = ({
 
   const handleDelete = async (id: string) => {
     try {
+      applyOptimisticCollectionCache<FamilyCommunication>('communications', (prev) =>
+        prev.filter((item) => item.id !== id)
+      );
+      const delReplay = {
+        label: 'Remover comunicado',
+        collectionName: 'communications' as const,
+        docId: id,
+        opType: 'delete' as const,
+      };
       const isLiveOnline =
         (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
       if (!isLiveOnline) {
-        enqueueOfflineReplay({
-          label: 'Remover comunicado',
-          collectionName: 'communications',
-          docId: id,
-          opType: 'delete',
-        });
+        enqueueOfflineReplay(delReplay);
       } else {
         await fastCommit(
           'Remover comunicado',
           `communications/${id}`,
-          deleteDoc(doc(db, 'communications', id))
+          deleteDoc(doc(db, 'communications', id)),
+          { fallbackReplay: delReplay }
         );
       }
-      applyOptimisticCollectionCache<FamilyCommunication>('communications', (prev) =>
-        prev.filter((item) => item.id !== id)
-      );
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `communications/${id}`);
+      console.error('Erro ao remover comunicado:', error);
+      setFormError('Não foi possível remover o comunicado.');
     }
   };
 

@@ -14,6 +14,7 @@ import {
 } from 'firebase/firestore';
 import {
   ArrowRight,
+  BookOpen,
   Building2,
   Calendar,
   ChevronLeft,
@@ -23,6 +24,7 @@ import {
   Globe,
   Heart,
   Landmark,
+  Leaf,
   MapPin,
   MessageCircle,
   MessageSquare,
@@ -42,10 +44,12 @@ import {
   FamilyLoan,
   FamilyMember,
   FamilySettings,
+  FamilyStory,
   MemberDirectoryEntry,
   NavSection,
   PostComment,
   SocialPost,
+  TraditionalRemedy,
   UserAccount,
   UserRole,
 } from '../types/family';
@@ -56,7 +60,7 @@ import { AnimatedCommentTicker } from './AnimatedCommentTicker';
 import { FamilyImage } from './FamilyImage';
 import { HeroCarousel } from './HeroCarousel';
 import { PhotoGalleryGrid } from './PhotoGalleryGrid';
-import { parseChronologicalSlices } from '../lib/chronology';
+import { buildUnifiedHomeFeed, parseChronologicalSlices } from '../lib/chronology';
 import { formatAOA } from '../lib/pdfGenerator';
 import { fastCommit } from '../lib/offlineSyncQueue';
 import {
@@ -83,6 +87,8 @@ interface DashboardHomeProps {
   enterprises: FamilyEnterprise[];
   events: FamilyEvent[];
   posts?: SocialPost[];
+  stories?: FamilyStory[];
+  remedies?: TraditionalRemedy[];
   directory?: MemberDirectoryEntry[];
   currentUser?: UserAccount;
   canEditSettings: boolean;
@@ -135,6 +141,8 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
   enterprises,
   events,
   posts = [],
+  stories = [],
+  remedies = [],
   directory = [],
   currentUser,
   canEditSettings,
@@ -194,11 +202,50 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
     [posts, privacyViewer]
   );
 
+  const [feedKindFilter, setFeedKindFilter] = useState<'all' | 'post' | 'event' | 'story' | 'remedy'>('all');
+
   const sortedPosts = useMemo(() => {
     return [...visiblePosts].sort(
       (a, b) => getSeconds(b.createdAt) - getSeconds(a.createdAt)
     );
   }, [visiblePosts]);
+
+  const feedVisibleEvents = useMemo(
+    () =>
+      events.filter(
+        (ev) => ev.eventStatus !== 'cancelled' && isEventVisibleToViewer(ev, privacyViewer)
+      ),
+    [events, privacyViewer]
+  );
+
+  const feedVisibleStories = useMemo(
+    () => (isCoreFamilyMember ? stories : []),
+    [stories, isCoreFamilyMember]
+  );
+
+  const feedVisibleRemedies = useMemo(
+    () => (isCoreFamilyMember ? remedies : []),
+    [remedies, isCoreFamilyMember]
+  );
+
+  const unifiedFeed = useMemo(
+    () =>
+      buildUnifiedHomeFeed({
+        posts: visiblePosts,
+        events: feedVisibleEvents,
+        stories: feedVisibleStories,
+        remedies: feedVisibleRemedies,
+      }),
+    [visiblePosts, feedVisibleEvents, feedVisibleStories, feedVisibleRemedies]
+  );
+
+  const filteredUnifiedFeed = useMemo(
+    () =>
+      feedKindFilter === 'all'
+        ? unifiedFeed
+        : unifiedFeed.filter((entry) => entry.kind === feedKindFilter),
+    [unifiedFeed, feedKindFilter]
+  );
 
   const directoryByUid = useMemo(() => {
     const map = new Map<string, { photoUrl?: string; username?: string }>();
@@ -666,9 +713,16 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
               </div>
             </div>
 
-            <div className="flex-1 flex flex-col justify-center">
-              {infoSlide === 'info' ? (
-                <dl key="slide_info" className="animate-family-swap space-y-2.5 text-sm">
+            <div className="flex-1 grid items-center">
+              <div
+                aria-hidden={infoSlide !== 'info'}
+                className={`col-start-1 row-start-1 transition-all duration-500 ease-out ${
+                  infoSlide === 'info'
+                    ? 'opacity-100 translate-y-0'
+                    : 'opacity-0 translate-y-1.5 pointer-events-none select-none'
+                }`}
+              >
+                <dl className="space-y-2.5 text-sm">
                   <div className="flex items-center justify-between py-1 border-b border-slate-100 gap-2">
                     <dt className="text-slate-500">Nome da Família</dt>
                     <dd className="font-semibold text-slate-900 text-right">{settings.familyName}</dd>
@@ -686,11 +740,16 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                     <dd className="font-semibold text-slate-900 text-right">{settings.country}</dd>
                   </div>
                 </dl>
-              ) : (
-                <div
-                  key="slide_mission"
-                  className="animate-family-swap rounded-xl bg-[#F8FAFF] border border-[#DCE6F5] p-4 space-y-2"
-                >
+              </div>
+              <div
+                aria-hidden={infoSlide !== 'mission'}
+                className={`col-start-1 row-start-1 transition-all duration-500 ease-out ${
+                  infoSlide === 'mission'
+                    ? 'opacity-100 translate-y-0'
+                    : 'opacity-0 -translate-y-1.5 pointer-events-none select-none'
+                }`}
+              >
+                <div className="rounded-xl bg-[#F8FAFF] border border-[#DCE6F5] p-4 space-y-2">
                   <p className="text-sm text-slate-700 leading-relaxed">{settings.mission}</p>
                   {settings.motto && (
                     <p className="text-xs font-semibold text-[#155EEF] italic">
@@ -698,7 +757,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                     </p>
                   )}
                 </div>
-              )}
+              </div>
             </div>
 
             <div className="mt-4 pt-2 flex items-center justify-between gap-2">
@@ -1094,7 +1153,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
             return (
               <div
                 key={`${eventShowcaseIdx}_${ev.id}`}
-                className={`animate-family-swap p-3.5 rounded-xl border flex items-center gap-3.5 ${
+                className={`animate-family-swap p-3.5 rounded-xl border flex items-start gap-3.5 ${
                   isFuture
                     ? 'bg-emerald-50/65 border-emerald-200/90'
                     : 'bg-[#F2F6FC] border-[#DCE6F5]'
@@ -1119,7 +1178,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                 </div>
 
                 <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span
                       className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wide ${
                         isFuture
@@ -1140,8 +1199,8 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                       {ev.plannedTime ? ` · ${ev.plannedTime}` : ''}
                     </span>
                   </div>
-                  <p className="text-sm font-bold text-[#0A2E6E] truncate">{ev.title}</p>
-                  <p className="text-[11px] text-slate-600 flex items-center gap-1 truncate">
+                  <p className="text-sm font-bold text-[#0A2E6E] leading-snug break-words">{ev.title}</p>
+                  <p className="text-[11px] text-slate-600 flex items-center gap-1 min-w-0">
                     <MapPin
                       className={`w-3 h-3 shrink-0 ${
                         isFuture ? 'text-emerald-700' : 'text-[#155EEF]'
@@ -1181,19 +1240,19 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
         </div>
       </div>
 
-      {/* Live Family Feed Section (All Posts on Início) */}
+      {/* Live Unified Family Feed Section (Posts, Events, Stories & Remedies — Newest on Top) */}
       <section className="space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-bold text-[#0A2E6E]">
-              Feed de Publicações da Família
+              Feed Cronológico da Família
             </h2>
             <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-              {sortedPosts.length === 0
-                ? 'Sem publicações ainda — partilhe o primeiro momento na Rede Social.'
-                : `${sortedPosts.length} ${
-                    sortedPosts.length === 1 ? 'publicação partilhada' : 'publicações partilhadas'
-                  } pelos membros`}
+              {unifiedFeed.length === 0
+                ? 'Sem registos publicados ainda — partilhe publicações, eventos, histórias ou receitas.'
+                : `${unifiedFeed.length} ${
+                    unifiedFeed.length === 1 ? 'registo publicado' : 'registos publicados'
+                  } · Mais novos em cima, mais antigos em baixo`}
             </p>
           </div>
           <button
@@ -1206,18 +1265,66 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
           </button>
         </div>
 
-        {sortedPosts.length === 0 ? (
+        {/* Feed Category Filter Strip */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {[
+            { id: 'all' as const, label: 'Todos', count: unifiedFeed.length },
+            { id: 'post' as const, label: 'Publicações', count: visiblePosts.length },
+            { id: 'event' as const, label: 'Eventos', count: feedVisibleEvents.length },
+            ...(isCoreFamilyMember
+              ? [
+                  { id: 'story' as const, label: 'Histórias', count: feedVisibleStories.length },
+                  { id: 'remedy' as const, label: 'Receitas', count: feedVisibleRemedies.length },
+                ]
+              : []),
+          ].map((tab) => {
+            const active = feedKindFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setFeedKindFilter(tab.id)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                  active
+                    ? 'bg-[#0A2E6E] text-white border-[#0A2E6E]'
+                    : 'bg-white text-slate-700 border-[#DCE6F5] hover:bg-[#F2F6FC] hover:text-[#0A2E6E]'
+                }`}
+              >
+                <span>{tab.label}</span>
+                <span
+                  className={`font-mono text-[10.5px] tabular-nums ${
+                    active ? 'text-[#F4B400]' : 'text-slate-400'
+                  }`}
+                >
+                  {tab.count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {filteredUnifiedFeed.length === 0 ? (
           <div className="bg-white border border-[#DCE6F5] rounded-2xl p-8 text-center">
             <MessageSquare className="w-10 h-10 text-slate-300 mx-auto mb-3" />
             <p className="text-sm font-semibold text-[#0A2E6E]">
-              O feed da família está pronto para receber memórias e notícias.
+              Ainda não há registos nesta vista do feed.
             </p>
             <p className="text-xs text-slate-500 mt-1 mb-4">
-              Crie uma publicação com fotografias (até 15 MB) na Rede Social e ela aparecerá aqui automaticamente.
+              Publicações, eventos, histórias e receitas tradicionais publicadas aparecem aqui ordenados cronologicamente.
             </p>
             <button
               type="button"
-              onClick={() => onNavigate('redesocial')}
+              onClick={() =>
+                onNavigate(
+                  feedKindFilter === 'event'
+                    ? 'eventos'
+                    : feedKindFilter === 'story'
+                    ? 'historias'
+                    : feedKindFilter === 'remedy'
+                    ? 'receitas'
+                    : 'redesocial'
+                )
+              }
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs font-bold hover:bg-[#E0A300]"
             >
               <span>Publicar Agora</span>
@@ -1226,7 +1333,268 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
           </div>
         ) : (
           <div className="space-y-4">
-            {sortedPosts.map((post) => {
+            {filteredUnifiedFeed.map((entry) => {
+              if (entry.kind === 'event') {
+                const ev = entry.item;
+                const todayIso = new Date().toISOString().slice(0, 10);
+                const isFuture =
+                  ev.eventStatus === 'planned' || (!ev.isHistorical && ev.date >= todayIso);
+                const evPhotos = ev.imageUrls || [];
+                return (
+                  <article
+                    key={entry.key}
+                    className="bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden"
+                  >
+                    <div className="p-4 sm:p-5 space-y-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div
+                            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
+                              isFuture
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                : 'bg-[#DCEEFF] border-[#DCE6F5] text-[#0A2E6E]'
+                            }`}
+                          >
+                            <Calendar className="w-5 h-5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wide ${
+                                  isFuture
+                                    ? 'bg-emerald-600 text-white'
+                                    : ev.isHistorical
+                                    ? 'bg-[#0A2E6E] text-white'
+                                    : 'bg-[#155EEF] text-white'
+                                }`}
+                              >
+                                {ev.isHistorical
+                                  ? 'Marco Histórico'
+                                  : isFuture
+                                  ? 'Evento Futuro'
+                                  : 'Evento Publicado'}
+                              </span>
+                              <span className="text-xs font-semibold text-slate-600">
+                                {ev.eventType}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 mt-0.5">
+                              <span className="font-mono font-semibold text-[#0A2E6E] tabular-nums">
+                                {ev.date}
+                                {ev.plannedTime ? ` · ${ev.plannedTime}` : ''}
+                              </span>
+                              {ev.location && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="inline-flex items-center gap-1">
+                                    <MapPin className="w-3 h-3 text-slate-400" />
+                                    {ev.location}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('eventos')}
+                          className="text-xs font-semibold text-[#155EEF] hover:underline whitespace-nowrap shrink-0"
+                        >
+                          Ver em Eventos
+                        </button>
+                      </div>
+                      <h3 className="text-base font-bold text-[#0A2E6E] leading-snug break-words">
+                        {ev.title}
+                      </h3>
+                      {ev.summary &&
+                        (parseChronologicalSlices(ev.summary, ev.date).some((s) => s.hasExplicitDate) ? (
+                          <ChronologicalTextView text={ev.summary} fallbackDateLabel={ev.date} compact />
+                        ) : (
+                          <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line break-words">
+                            {ev.summary}
+                          </p>
+                        ))}
+                      {evPhotos.length > 0 && (
+                        <PhotoGalleryGrid
+                          photos={evPhotos}
+                          captions={ev.photoCaptions}
+                          altPrefix={ev.title}
+                          onPhotoClick={(idx) => {
+                            setLightboxImages(evPhotos);
+                            setLightboxIdx(idx);
+                          }}
+                          className="pt-1"
+                        />
+                      )}
+                    </div>
+                  </article>
+                );
+              }
+
+              if (entry.kind === 'story') {
+                const st = entry.item;
+                const stPhotos = (st.photos || []).map((ph) => ph.url).filter(Boolean);
+                const stCaptions = (st.photos || []).map((ph) => ph.caption || '');
+                return (
+                  <article
+                    key={entry.key}
+                    className="bg-white border border-purple-200/80 rounded-2xl overflow-hidden"
+                  >
+                    <div className="p-4 sm:p-5 space-y-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-10 h-10 rounded-xl bg-purple-50 border border-purple-200 text-purple-700 flex items-center justify-center shrink-0">
+                            <BookOpen className="w-5 h-5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-purple-700 text-white text-[10px] font-extrabold uppercase tracking-wide">
+                                História Familiar
+                              </span>
+                              <span className="text-xs font-semibold text-purple-800">
+                                {st.category}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 mt-0.5">
+                              <span className="font-mono font-semibold text-purple-900 tabular-nums">
+                                {st.eraOrDate}
+                              </span>
+                              {(st.village || st.location) && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="inline-flex items-center gap-1">
+                                    <MapPin className="w-3 h-3 text-slate-400" />
+                                    {st.village || st.location}
+                                  </span>
+                                </>
+                              )}
+                              {st.narrator && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>Narr.: {st.narrator}</span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('historias')}
+                          className="text-xs font-semibold text-purple-700 hover:underline whitespace-nowrap shrink-0"
+                        >
+                          Abrir Histórias
+                        </button>
+                      </div>
+                      <h3 className="text-base font-bold text-slate-900 leading-snug break-words">
+                        {st.title}
+                      </h3>
+                      {parseChronologicalSlices(st.body, st.eraOrDate).some((s) => s.hasExplicitDate) ? (
+                        <ChronologicalTextView text={st.body} fallbackDateLabel={st.eraOrDate} compact />
+                      ) : (
+                        <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line break-words">
+                          {st.body}
+                        </p>
+                      )}
+                      {stPhotos.length > 0 && (
+                        <PhotoGalleryGrid
+                          photos={stPhotos}
+                          captions={stCaptions}
+                          altPrefix={st.title}
+                          onPhotoClick={(idx) => {
+                            setLightboxImages(stPhotos);
+                            setLightboxIdx(idx);
+                          }}
+                          className="pt-1"
+                        />
+                      )}
+                    </div>
+                  </article>
+                );
+              }
+
+              if (entry.kind === 'remedy') {
+                const rem = entry.item;
+                const remPhotos = rem.photoUrl ? [rem.photoUrl] : [];
+                return (
+                  <article
+                    key={entry.key}
+                    className="bg-white border border-emerald-200/80 rounded-2xl overflow-hidden"
+                  >
+                    <div className="p-4 sm:p-5 space-y-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
+                            <Leaf className="w-5 h-5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-700 text-white text-[10px] font-extrabold uppercase tracking-wide">
+                                Receita Tradicional
+                              </span>
+                              <span className="text-xs font-semibold text-emerald-800">
+                                {rem.diseaseName}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 mt-0.5">
+                              <span>Por {rem.authorName}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="tabular-nums">{formatPostDate(rem.createdAt)}</span>
+                              {rem.originOrSource && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>{rem.originOrSource}</span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('receitas')}
+                          className="text-xs font-semibold text-emerald-700 hover:underline whitespace-nowrap shrink-0"
+                        >
+                          Ver Receitas
+                        </button>
+                      </div>
+                      <h3 className="text-base font-bold text-slate-900 leading-snug break-words">
+                        {rem.title}
+                      </h3>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                        <div className="p-2.5 rounded-xl bg-emerald-50/50 border border-emerald-100">
+                          <p className="font-bold text-emerald-900 uppercase text-[10px] tracking-wide mb-0.5">
+                            Ingredientes / Ervas
+                          </p>
+                          <p className="text-slate-700 whitespace-pre-line break-words line-clamp-4">
+                            {rem.ingredients}
+                          </p>
+                        </div>
+                        <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/70">
+                          <p className="font-bold text-[#0A2E6E] uppercase text-[10px] tracking-wide mb-0.5">
+                            Preparação & Dosagem
+                          </p>
+                          <p className="text-slate-700 whitespace-pre-line break-words line-clamp-4">
+                            {rem.preparation}
+                            {rem.dosage ? `\nDosagem: ${rem.dosage}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                      {remPhotos.length > 0 && (
+                        <PhotoGalleryGrid
+                          photos={remPhotos}
+                          altPrefix={rem.title}
+                          onPhotoClick={(idx) => {
+                            setLightboxImages(remPhotos);
+                            setLightboxIdx(idx);
+                          }}
+                          className="pt-1"
+                        />
+                      )}
+                    </div>
+                  </article>
+                );
+              }
+
+              const post = entry.item;
               const photos =
                 post.imageUrls && post.imageUrls.length > 0
                   ? post.imageUrls

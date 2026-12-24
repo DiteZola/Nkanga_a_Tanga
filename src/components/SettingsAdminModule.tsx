@@ -81,6 +81,7 @@ import {
   LINEAGE_DEFINITIONS,
 } from '../lib/lineage';
 import { readOfflineSnapshot, writeOfflineSnapshot } from '../lib/offlineCache';
+import { overlayPendingReplayOps, useSyncQueue } from '../lib/offlineSyncQueue';
 import { FamilyImage } from './FamilyImage';
 import { cloneFileListToMemory, cloneFileToMemory, uploadFamilyImage } from '../lib/mediaUpload';
 import {
@@ -196,6 +197,7 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
   const canEditFamily =
     isElderOrAdmin || currentUserAccount.role === 'secretary';
   const totalMembersFallback = members.length || membersCount;
+  const syncQueue = useSyncQueue();
 
   const [familyName, setFamilyName] = useState(settings.familyName);
   const [village, setVillage] = useState(settings.village);
@@ -295,7 +297,11 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
     for (const item of remoteLogs) {
       byId.set(item.id, item);
     }
-    const merged = Array.from(byId.values())
+    const overlaid = overlayPendingReplayOps<SecurityAuditLog>(
+      'securityAuditLogs',
+      Array.from(byId.values())
+    );
+    const merged = overlaid
       .sort((a, b) => getAuditTimestampMs(b) - getAuditTimestampMs(a))
       .slice(0, 500);
     setAuditLogs(merged);
@@ -309,8 +315,9 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
       if (key === 'securityAuditLogs') {
         const next = readOfflineSnapshot<SecurityAuditLog[]>('securityAuditLogs');
         if (next) {
+          const overlaid = overlayPendingReplayOps<SecurityAuditLog>('securityAuditLogs', next);
           setAuditLogs(
-            [...next].sort((a, b) => getAuditTimestampMs(b) - getAuditTimestampMs(a))
+            [...overlaid].sort((a, b) => getAuditTimestampMs(b) - getAuditTimestampMs(a))
           );
         }
       }
@@ -2457,6 +2464,24 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {(syncQueue.pendingCount > 0 || syncQueue.errorCount > 0) && (
+                <button
+                  type="button"
+                  onClick={() => void (syncQueue.errorCount > 0 ? syncQueue.retryFailed() : syncQueue.syncNow())}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border ${
+                    syncQueue.errorCount > 0
+                      ? 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                      : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                  }`}
+                >
+                  <WifiOff className="w-3.5 h-3.5" />
+                  <span className="tabular-nums">
+                    {syncQueue.errorCount > 0
+                      ? `${syncQueue.errorCount} erro(s) · Reenviar`
+                      : `${syncQueue.pendingCount} pendente(s) · Sincronizar`}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 disabled={refreshingAudit}

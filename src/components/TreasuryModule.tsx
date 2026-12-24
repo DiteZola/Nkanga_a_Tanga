@@ -56,6 +56,7 @@ import {
   applyOptimisticCollectionCache,
   enqueueOfflineReplay,
   fastCommit,
+  overlayPendingReplayOps,
 } from '../lib/offlineSyncQueue';
 import { formatAOA } from '../lib/pdfGenerator';
 import { PdfPreviewSourcePayload } from '../lib/pdfPreviewTypes';
@@ -987,34 +988,44 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     setActionSuccess(null);
     setTogglingAccessUid(entry.uid);
     try {
+      applyOptimisticCollectionCache<MemberDirectoryEntry>('memberDirectory', (prev) =>
+        prev.map((d) =>
+          d.uid === entry.uid
+            ? {
+                ...d,
+                treasuryAccessRevoked: revoke,
+                treasuryAccessRevokedBy: currentUid,
+              }
+            : d
+        )
+      );
+      const userAccessReplay = {
+        label: `${revoke ? 'Revogar' : 'Restaurar'} Caixa: ${entry.displayName}`,
+        collectionName: 'users' as const,
+        docId: entry.uid,
+        opType: 'update' as const,
+        payload: {
+          treasuryAccessRevoked: revoke,
+          treasuryAccessRevokedBy: currentUid,
+        },
+        timestampFields: ['treasuryAccessRevokedAt', 'updatedAt'],
+      };
+      const dirAccessReplay = {
+        label: `${revoke ? 'Revogar' : 'Restaurar'} Diretório Caixa: ${entry.displayName}`,
+        collectionName: 'memberDirectory' as const,
+        docId: entry.uid,
+        opType: 'update' as const,
+        payload: {
+          treasuryAccessRevoked: revoke,
+          treasuryAccessRevokedBy: currentUid,
+        },
+        timestampFields: ['treasuryAccessRevokedAt', 'updatedAt'],
+      };
       const isLiveOnline =
         typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
       if (!isLiveOnline) {
-        enqueueOfflineReplay({
-          label: `${revoke ? 'Revogar' : 'Restaurar'} Caixa: ${entry.displayName}`,
-          collectionName: 'users',
-          docId: entry.uid,
-          opType: 'update',
-          payload: {
-            treasuryAccessRevoked: revoke,
-            treasuryAccessRevokedBy: currentUid,
-          },
-          timestampFields: ['treasuryAccessRevokedAt', 'updatedAt'],
-        });
-        enqueueOfflineReplay(
-          {
-            label: `${revoke ? 'Revogar' : 'Restaurar'} Diretório Caixa: ${entry.displayName}`,
-            collectionName: 'memberDirectory',
-            docId: entry.uid,
-            opType: 'update',
-            payload: {
-              treasuryAccessRevoked: revoke,
-              treasuryAccessRevokedBy: currentUid,
-            },
-            timestampFields: ['treasuryAccessRevokedAt', 'updatedAt'],
-          },
-          { silentToast: true }
-        );
+        enqueueOfflineReplay(userAccessReplay);
+        enqueueOfflineReplay(dirAccessReplay, { silentToast: true });
       } else {
         const batch = writeBatch(db);
         const now = serverTimestamp();
@@ -1031,23 +1042,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           updatedAt: now,
         });
         await fastCommit(
-          `${revoke ? 'Revogar' : 'Restaurar'} Caixa: ${entry.displayName}`,
+          userAccessReplay.label,
           `users/${entry.uid}`,
-          batch.commit()
+          batch.commit(),
+          { fallbackReplays: [userAccessReplay, dirAccessReplay] }
         );
       }
-
-      applyOptimisticCollectionCache<MemberDirectoryEntry>('memberDirectory', (prev) =>
-        prev.map((d) =>
-          d.uid === entry.uid
-            ? {
-                ...d,
-                treasuryAccessRevoked: revoke,
-                treasuryAccessRevokedBy: currentUid,
-              }
-            : d
-        )
-      );
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         revoke ? 'REVOGAR_ACESSO_CAIXA' : 'RESTAURAR_ACESSO_CAIXA',
@@ -1066,8 +1066,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           : `Visualização da Caixa restaurada para ${entry.displayName}.`
       );
     } catch (error) {
-      setActionError('Não foi possível atualizar a permissão de visualização da Caixa.');
-      handleFirestoreError(error, OperationType.UPDATE, `users/${entry.uid}`);
+      const msg = error instanceof Error ? error.message : String(error);
+      setActionError(
+        /permission|insufficient/i.test(msg)
+          ? 'Sem permissão no Firebase (PERMISSION_DENIED) para alterar esta permissão.'
+          : 'Não foi possível atualizar a permissão de visualização da Caixa.'
+      );
+      console.error('Erro ao atualizar permissão da Caixa:', error);
     } finally {
       setTogglingAccessUid(null);
     }
@@ -1150,6 +1155,16 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         status: statusVal,
         recordedBy: currentUid,
       };
+      const nowSec = Math.floor(Date.now() / 1000);
+      applyOptimisticCollectionCache<Contribution>('contributions', (prev) => [
+        {
+          id: contribId,
+          ...(plainPayload as Omit<Contribution, 'id'>),
+          createdAt: { seconds: nowSec },
+          updatedAt: { seconds: nowSec },
+        },
+        ...prev.filter((item) => item.id !== contribId),
+      ]);
       const isLiveOnline =
         typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
       if (!isLiveOnline) {
@@ -1183,15 +1198,6 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           }
         );
       }
-      applyOptimisticCollectionCache<Contribution>('contributions', (prev) => [
-        {
-          id: contribId,
-          ...(plainPayload as Omit<Contribution, 'id'>),
-          createdAt: { seconds: Math.floor(Date.now() / 1000) },
-          updatedAt: { seconds: Math.floor(Date.now() / 1000) },
-        },
-        ...prev.filter((item) => item.id !== contribId),
-      ]);
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'REGISTAR_CONTRIBUICAO',
@@ -1205,10 +1211,19 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       setCAmount('');
       setCFundOrigin('Quota Pessoal / Rendimento Próprio');
       setCRef('');
-      setActionSuccess('Contribuição registada com sucesso na Caixa da Família.');
+      setActionSuccess(
+        isLiveOnline
+          ? 'Contribuição registada com sucesso na Caixa da Família.'
+          : 'Contribuição guardada no dispositivo. Será enviada ao Firebase quando voltar a ligar.'
+      );
     } catch (error) {
-      setActionError('Não foi possível registar a contribuição.');
-      handleFirestoreError(error, OperationType.CREATE, 'contributions');
+      const msg = error instanceof Error ? error.message : String(error);
+      setActionError(
+        /permission|insufficient/i.test(msg)
+          ? 'Sem permissão para gravar no Firebase (PERMISSION_DENIED). A alteração ficou registada no dispositivo para revisão.'
+          : 'Não foi possível confirmar no Firebase. A contribuição ficou guardada no dispositivo.'
+      );
+      console.error('Erro ao registar contribuição:', error);
     } finally {
       setSaving(false);
     }
@@ -1218,6 +1233,9 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     if (!canManageTreasury) return;
     setActionError(null);
     try {
+      applyOptimisticCollectionCache<Contribution>('contributions', (prev) =>
+        prev.map((c) => (c.id === contrib.id ? { ...c, status: 'confirmed' } : c))
+      );
       const isLiveOnline =
         typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
       if (!isLiveOnline) {
@@ -1249,9 +1267,6 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           }
         );
       }
-      applyOptimisticCollectionCache<Contribution>('contributions', (prev) =>
-        prev.map((c) => (c.id === contrib.id ? { ...c, status: 'confirmed' } : c))
-      );
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'CONFIRMAR_CONTRIBUICAO',
@@ -1259,8 +1274,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         contrib.id
       );
     } catch (error) {
-      setActionError('Não foi possível confirmar a contribuição.');
-      handleFirestoreError(error, OperationType.UPDATE, `contributions/${contrib.id}`);
+      const msg = error instanceof Error ? error.message : String(error);
+      setActionError(
+        /permission|insufficient/i.test(msg)
+          ? 'Sem permissão para confirmar no Firebase (PERMISSION_DENIED). A alteração ficou registada no dispositivo.'
+          : 'Não foi possível confirmar a contribuição no Firebase. Ficou guardada no dispositivo.'
+      );
+      console.error('Erro ao confirmar contribuição:', error);
     }
   };
 
@@ -1297,6 +1317,16 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           : {}),
         recordedBy: currentUid,
       };
+      const nowSec = Math.floor(Date.now() / 1000);
+      applyOptimisticCollectionCache<Expense>('expenses', (prev) => [
+        {
+          id: expId,
+          ...(plainPayload as Omit<Expense, 'id'>),
+          createdAt: { seconds: nowSec },
+          updatedAt: { seconds: nowSec },
+        },
+        ...prev.filter((item) => item.id !== expId),
+      ]);
       const isLiveOnline =
         typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
       if (!isLiveOnline) {
@@ -1330,15 +1360,6 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           }
         );
       }
-      applyOptimisticCollectionCache<Expense>('expenses', (prev) => [
-        {
-          id: expId,
-          ...(plainPayload as Omit<Expense, 'id'>),
-          createdAt: { seconds: Math.floor(Date.now() / 1000) },
-          updatedAt: { seconds: Math.floor(Date.now() / 1000) },
-        },
-        ...prev.filter((item) => item.id !== expId),
-      ]);
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'REGISTAR_DESPESA',
@@ -1351,10 +1372,19 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       setEAmount('');
       setEBeneficiary('');
       setENotes('');
-      setActionSuccess('Gasto registado com sucesso.');
+      setActionSuccess(
+        isLiveOnline
+          ? 'Gasto registado com sucesso.'
+          : 'Gasto guardado no dispositivo. Será enviado ao Firebase quando voltar a ligar.'
+      );
     } catch (error) {
-      setActionError('Não foi possível registar o gasto.');
-      handleFirestoreError(error, OperationType.CREATE, 'expenses');
+      const msg = error instanceof Error ? error.message : String(error);
+      setActionError(
+        /permission|insufficient/i.test(msg)
+          ? 'Sem permissão para gravar no Firebase (PERMISSION_DENIED). O gasto ficou registado no dispositivo.'
+          : 'Não foi possível confirmar no Firebase. O gasto ficou guardado no dispositivo.'
+      );
+      console.error('Erro ao registar gasto:', error);
     } finally {
       setSaving(false);
     }
@@ -1364,6 +1394,9 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     if (!canManageTreasury || expense.status === 'paid') return;
     setActionError(null);
     try {
+      applyOptimisticCollectionCache<Expense>('expenses', (prev) =>
+        prev.map((item) => (item.id === expense.id ? { ...item, status: 'paid' } : item))
+      );
       const isLiveOnline =
         typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
       if (!isLiveOnline) {
@@ -1395,9 +1428,6 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           }
         );
       }
-      applyOptimisticCollectionCache<Expense>('expenses', (prev) =>
-        prev.map((item) => (item.id === expense.id ? { ...item, status: 'paid' } : item))
-      );
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'PAGAR_DESPESA',
@@ -1405,8 +1435,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         expense.id
       );
     } catch (error) {
-      setActionError('Não foi possível atualizar o estado do gasto.');
-      handleFirestoreError(error, OperationType.UPDATE, `expenses/${expense.id}`);
+      const msg = error instanceof Error ? error.message : String(error);
+      setActionError(
+        /permission|insufficient/i.test(msg)
+          ? 'Sem permissão para atualizar no Firebase (PERMISSION_DENIED). Ficou registado no dispositivo.'
+          : 'Não foi possível atualizar o estado do gasto no Firebase. Ficou guardado no dispositivo.'
+      );
+      console.error('Erro ao pagar despesa:', error);
     }
   };
 
@@ -1432,6 +1467,15 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         ...(entDesc.trim() ? { description: sanitizeField(entDesc, 500) } : {}),
         createdBy: currentUid,
       };
+      applyOptimisticCollectionCache<FamilyEnterprise>('enterprises', (prev) => [
+        {
+          id: entId,
+          ...(plainPayload as Omit<FamilyEnterprise, 'id'>),
+          createdAt: { seconds: Math.floor(Date.now() / 1000) },
+          updatedAt: { seconds: Math.floor(Date.now() / 1000) },
+        },
+        ...prev.filter((item) => item.id !== entId),
+      ]);
       const isLiveOnline =
         typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
       if (!isLiveOnline) {
@@ -1465,15 +1509,6 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           }
         );
       }
-      applyOptimisticCollectionCache<FamilyEnterprise>('enterprises', (prev) => [
-        {
-          id: entId,
-          ...(plainPayload as Omit<FamilyEnterprise, 'id'>),
-          createdAt: { seconds: Math.floor(Date.now() / 1000) },
-          updatedAt: { seconds: Math.floor(Date.now() / 1000) },
-        },
-        ...prev.filter((item) => item.id !== entId),
-      ]);
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'CRIAR_EMPRESA',
@@ -1486,10 +1521,19 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       setEntManager('');
       setEntAnnual('');
       setEntDesc('');
-      setActionSuccess('Empresa familiar registada com sucesso.');
+      setActionSuccess(
+        isLiveOnline
+          ? 'Empresa familiar registada com sucesso.'
+          : 'Empresa guardada no dispositivo. Será enviada ao Firebase quando voltar a ligar.'
+      );
     } catch (error) {
-      setActionError('Não foi possível guardar a empresa familiar.');
-      handleFirestoreError(error, OperationType.CREATE, 'enterprises');
+      const msg = error instanceof Error ? error.message : String(error);
+      setActionError(
+        /permission|insufficient/i.test(msg)
+          ? 'Sem permissão para gravar no Firebase (PERMISSION_DENIED). A empresa ficou registada no dispositivo.'
+          : 'Não foi possível confirmar no Firebase. A empresa ficou guardada no dispositivo.'
+      );
+      console.error('Erro ao registar empresa:', error);
     } finally {
       setSaving(false);
     }
@@ -1615,72 +1659,6 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           }
         : null;
 
-      const isOnline =
-        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
-      if (!isOnline) {
-        enqueueOfflineReplay({
-          label: `Empréstimo (${cleanParty})`,
-          collectionName: 'loans',
-          docId: loanId,
-          opType: 'set',
-          payload: loanPayload,
-          timestampFields: ['createdAt', 'updatedAt'],
-        });
-        if (expId && expensePayload) {
-          enqueueOfflineReplay(
-            {
-              label: `Despesa empréstimo (${cleanParty})`,
-              collectionName: 'expenses',
-              docId: expId,
-              opType: 'set',
-              payload: expensePayload,
-              timestampFields: ['createdAt', 'updatedAt'],
-            },
-            { silentToast: true }
-          );
-        }
-        if (cntId && contribPayload) {
-          enqueueOfflineReplay(
-            {
-              label: `Entrada dívida (${cleanParty})`,
-              collectionName: 'contributions',
-              docId: cntId,
-              opType: 'set',
-              payload: contribPayload,
-              timestampFields: ['createdAt', 'updatedAt'],
-            },
-            { silentToast: true }
-          );
-        }
-      } else {
-        const now = serverTimestamp();
-        const batch = writeBatch(db);
-        batch.set(doc(db, 'loans', loanId), {
-          ...loanPayload,
-          createdAt: now,
-          updatedAt: now,
-        });
-        if (expId && expensePayload) {
-          batch.set(doc(db, 'expenses', expId), {
-            ...expensePayload,
-            createdAt: now,
-            updatedAt: now,
-          });
-        }
-        if (cntId && contribPayload) {
-          batch.set(doc(db, 'contributions', cntId), {
-            ...contribPayload,
-            createdAt: now,
-            updatedAt: now,
-          });
-        }
-        await fastCommit(
-          `Empréstimo (${cleanParty})`,
-          `loans/${loanId}`,
-          batch.commit()
-        );
-      }
-
       const nowSec = Math.floor(Date.now() / 1000);
       applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) => [
         {
@@ -1714,6 +1692,72 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         ]);
       }
 
+      const loanReplay = {
+        label: `Empréstimo (${cleanParty})`,
+        collectionName: 'loans' as const,
+        docId: loanId,
+        opType: 'set' as const,
+        payload: loanPayload,
+        timestampFields: ['createdAt', 'updatedAt'],
+      };
+      const extraLoanReplays: Array<Parameters<typeof enqueueOfflineReplay>[0]> = [loanReplay];
+      if (expId && expensePayload) {
+        extraLoanReplays.push({
+          label: `Despesa empréstimo (${cleanParty})`,
+          collectionName: 'expenses' as const,
+          docId: expId,
+          opType: 'set' as const,
+          payload: expensePayload,
+          timestampFields: ['createdAt', 'updatedAt'],
+        });
+      }
+      if (cntId && contribPayload) {
+        extraLoanReplays.push({
+          label: `Entrada dívida (${cleanParty})`,
+          collectionName: 'contributions' as const,
+          docId: cntId,
+          opType: 'set' as const,
+          payload: contribPayload,
+          timestampFields: ['createdAt', 'updatedAt'],
+        });
+      }
+
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        extraLoanReplays.forEach((op, idx) =>
+          enqueueOfflineReplay(op, idx > 0 ? { silentToast: true } : undefined)
+        );
+      } else {
+        const now = serverTimestamp();
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'loans', loanId), {
+          ...loanPayload,
+          createdAt: now,
+          updatedAt: now,
+        });
+        if (expId && expensePayload) {
+          batch.set(doc(db, 'expenses', expId), {
+            ...expensePayload,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+        if (cntId && contribPayload) {
+          batch.set(doc(db, 'contributions', cntId), {
+            ...contribPayload,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+        await fastCommit(
+          `Empréstimo (${cleanParty})`,
+          `loans/${loanId}`,
+          batch.commit(),
+          { fallbackReplays: extraLoanReplays }
+        );
+      }
+
       setShowLoanForm(false);
       setLMemberId('');
       setLDebtorUid('');
@@ -1734,8 +1778,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           : 'Dívida contraída registada com sucesso.'
       );
     } catch (error) {
-      setActionError('Não foi possível registar o empréstimo/dívida.');
-      handleFirestoreError(error, OperationType.WRITE, 'loans');
+      const msg = error instanceof Error ? error.message : String(error);
+      setActionError(
+        /permission|insufficient/i.test(msg)
+          ? 'Sem permissão para gravar no Firebase (PERMISSION_DENIED). O empréstimo ficou registado no dispositivo.'
+          : 'Não foi possível confirmar no Firebase. O empréstimo ficou guardado no dispositivo.'
+      );
+      console.error('Erro ao registar empréstimo:', error);
     } finally {
       setSaving(false);
     }
@@ -1743,19 +1792,36 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
   const fetchSettlementsForLoan = async (loanId: string) => {
     setLoadingSettlementsFor(loanId);
+    const cacheKey = `loanSettlements_${loanId}`;
+    const cached = readOfflineSnapshot<LoanSettlement[]>(cacheKey) || [];
+    if (cached.length > 0) {
+      const overlaidCached = overlayPendingReplayOps<LoanSettlement>(
+        `loans/${loanId}/settlements`,
+        cached
+      ).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+      setSettlementsByLoan((prev) => ({ ...prev, [loanId]: overlaidCached }));
+    }
     try {
       const q = query(
         collection(db, 'loans', loanId, 'settlements'),
         where('familyId', '==', FAMILY_ID),
-        limit(50)
+        limit(200)
       );
       const snap = await getDocs(q);
-      const list = snap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<LoanSettlement, 'id'>) }))
-        .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-      setSettlementsByLoan((prev) => ({ ...prev, [loanId]: list }));
+      const serverList = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<LoanSettlement, 'id'>),
+      }));
+      const overlaid = overlayPendingReplayOps<LoanSettlement>(
+        `loans/${loanId}/settlements`,
+        serverList
+      ).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+      writeOfflineSnapshot(cacheKey, overlaid);
+      setSettlementsByLoan((prev) => ({ ...prev, [loanId]: overlaid }));
     } catch (error) {
-      setActionError('Não foi possível carregar o histórico de liquidações.');
+      if (cached.length === 0) {
+        setActionError('Não foi possível carregar o histórico de liquidações.');
+      }
       console.error(error);
     } finally {
       setLoadingSettlementsFor(null);
@@ -1944,86 +2010,6 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           }
         : null;
 
-      const isOnline =
-        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
-      if (!isOnline) {
-        enqueueOfflineReplay({
-          label: `Liquidação (${settlingLoan.partyName})`,
-          collectionName: `loans/${settlingLoan.id}/settlements`,
-          docId: stlId,
-          opType: 'set',
-          payload: settlementPayload,
-          timestampFields: ['createdAt'],
-        });
-        enqueueOfflineReplay(
-          {
-            label: `Atualizar empréstimo (${settlingLoan.partyName})`,
-            collectionName: 'loans',
-            docId: settlingLoan.id,
-            opType: 'update',
-            payload: loanUpdatePayload,
-            timestampFields: ['updatedAt'],
-          },
-          { silentToast: true }
-        );
-        if (cntId && contribPayload) {
-          enqueueOfflineReplay(
-            {
-              label: `Entrada liquidação (${cleanParty})`,
-              collectionName: 'contributions',
-              docId: cntId,
-              opType: 'set',
-              payload: contribPayload,
-              timestampFields: ['createdAt', 'updatedAt'],
-            },
-            { silentToast: true }
-          );
-        }
-        if (expId && expensePayload) {
-          enqueueOfflineReplay(
-            {
-              label: `Saída liquidação (${cleanParty})`,
-              collectionName: 'expenses',
-              docId: expId,
-              opType: 'set',
-              payload: expensePayload,
-              timestampFields: ['createdAt', 'updatedAt'],
-            },
-            { silentToast: true }
-          );
-        }
-      } else {
-        const now = serverTimestamp();
-        const batch = writeBatch(db);
-        batch.set(doc(db, 'loans', settlingLoan.id, 'settlements', stlId), {
-          ...settlementPayload,
-          createdAt: now,
-        });
-        batch.update(doc(db, 'loans', settlingLoan.id), {
-          ...loanUpdatePayload,
-          updatedAt: now,
-        });
-        if (cntId && contribPayload) {
-          batch.set(doc(db, 'contributions', cntId), {
-            ...contribPayload,
-            createdAt: now,
-            updatedAt: now,
-          });
-        }
-        if (expId && expensePayload) {
-          batch.set(doc(db, 'expenses', expId), {
-            ...expensePayload,
-            createdAt: now,
-            updatedAt: now,
-          });
-        }
-        await fastCommit(
-          `Liquidação (${settlingLoan.partyName})`,
-          `loans/${settlingLoan.id}/settlements/${stlId}`,
-          batch.commit()
-        );
-      }
-
       const nowSec = Math.floor(Date.now() / 1000);
       applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
         prev.map((l) =>
@@ -2054,17 +2040,101 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           ...prev.filter((ex) => ex.id !== expId),
         ]);
       }
+      const nextSettlementsList: LoanSettlement[] = [
+        {
+          id: stlId,
+          ...settlementPayload,
+          createdAt: { seconds: nowSec },
+        },
+        ...(settlementsByLoan[settlingLoan.id] || []).filter((s) => s.id !== stlId),
+      ];
       setSettlementsByLoan((prev) => ({
         ...prev,
-        [settlingLoan.id]: [
-          {
-            id: stlId,
-            ...settlementPayload,
-            createdAt: { seconds: nowSec },
-          },
-          ...(prev[settlingLoan.id] || []),
-        ],
+        [settlingLoan.id]: nextSettlementsList,
       }));
+      writeOfflineSnapshot(`loanSettlements_${settlingLoan.id}`, nextSettlementsList);
+
+      const settleFallbackReplays = [
+        {
+          label: `Liquidação (${settlingLoan.partyName})`,
+          collectionName: `loans/${settlingLoan.id}/settlements`,
+          docId: stlId,
+          opType: 'set' as const,
+          payload: settlementPayload,
+          timestampFields: ['createdAt'],
+        },
+        {
+          label: `Atualizar empréstimo (${settlingLoan.partyName})`,
+          collectionName: 'loans',
+          docId: settlingLoan.id,
+          opType: 'update' as const,
+          payload: loanUpdatePayload,
+          timestampFields: ['updatedAt'],
+        },
+        ...(cntId && contribPayload
+          ? [
+              {
+                label: `Entrada liquidação (${cleanParty})`,
+                collectionName: 'contributions',
+                docId: cntId,
+                opType: 'set' as const,
+                payload: contribPayload,
+                timestampFields: ['createdAt', 'updatedAt'],
+              },
+            ]
+          : []),
+        ...(expId && expensePayload
+          ? [
+              {
+                label: `Saída liquidação (${cleanParty})`,
+                collectionName: 'expenses',
+                docId: expId,
+                opType: 'set' as const,
+                payload: expensePayload,
+                timestampFields: ['createdAt', 'updatedAt'],
+              },
+            ]
+          : []),
+      ];
+
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        settleFallbackReplays.forEach((op, idx) =>
+          enqueueOfflineReplay(op, idx > 0 ? { silentToast: true } : undefined)
+        );
+      } else {
+        const now = serverTimestamp();
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'loans', settlingLoan.id, 'settlements', stlId), {
+          ...settlementPayload,
+          createdAt: now,
+        });
+        batch.update(doc(db, 'loans', settlingLoan.id), {
+          ...loanUpdatePayload,
+          updatedAt: now,
+        });
+        if (cntId && contribPayload) {
+          batch.set(doc(db, 'contributions', cntId), {
+            ...contribPayload,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+        if (expId && expensePayload) {
+          batch.set(doc(db, 'expenses', expId), {
+            ...expensePayload,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+        await fastCommit(
+          `Liquidação (${settlingLoan.partyName})`,
+          `loans/${settlingLoan.id}/settlements/${stlId}`,
+          batch.commit(),
+          { fallbackReplays: settleFallbackReplays }
+        );
+      }
 
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
@@ -2085,12 +2155,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         void fetchSettlementsForLoan(closedLoanId);
       }
     } catch (error) {
-      setSettlementError('Não foi possível concluir a liquidação.');
-      handleFirestoreError(
-        error,
-        OperationType.WRITE,
-        `loans/${settlingLoan.id}/settlements`
+      const msg = error instanceof Error ? error.message : String(error);
+      setSettlementError(
+        /permission|insufficient/i.test(msg)
+          ? 'Sem permissão para gravar no Firebase (PERMISSION_DENIED). A liquidação ficou guardada no dispositivo.'
+          : 'Não foi possível confirmar no Firebase. A liquidação ficou guardada no dispositivo.'
       );
+      console.error('Erro ao liquidar empréstimo:', error);
     } finally {
       setSaving(false);
     }
@@ -2140,6 +2211,31 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
       const isLiveOnline =
         typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      applyOptimisticCollectionCache<Contribution>('contributions', (prev) =>
+        prev.map((item) =>
+          item.id === editingContrib.id
+            ? {
+                ...item,
+                memberId: matchedMember?.id,
+                memberName: cleanName,
+                originRegion: ecRegion,
+                country: cleanCountry,
+                category: ecCategory,
+                amount: numeric,
+                currency: ecCurrency,
+                amountAOA,
+                date: ecDate,
+                status: ecStatus,
+                fundOrigin: cleanOrigin || undefined,
+                reference: cleanRef || undefined,
+                notes: cleanNotes || undefined,
+                eventId: linkedEvent?.id,
+                eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : undefined,
+              }
+            : item
+        )
+      );
+
       if (!isLiveOnline) {
         enqueueOfflineReplay({
           label: `Edição da contribuição de ${cleanName}`,
@@ -2216,31 +2312,6 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         );
       }
 
-      applyOptimisticCollectionCache<Contribution>('contributions', (prev) =>
-        prev.map((item) =>
-          item.id === editingContrib.id
-            ? {
-                ...item,
-                memberId: matchedMember?.id,
-                memberName: cleanName,
-                originRegion: ecRegion,
-                country: cleanCountry,
-                category: ecCategory,
-                amount: numeric,
-                currency: ecCurrency,
-                amountAOA,
-                date: ecDate,
-                status: ecStatus,
-                fundOrigin: cleanOrigin || undefined,
-                reference: cleanRef || undefined,
-                notes: cleanNotes || undefined,
-                eventId: linkedEvent?.id,
-                eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : undefined,
-              }
-            : item
-        )
-      );
-
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'EDITAR_CONTRIBUICAO',
@@ -2248,10 +2319,19 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         editingContrib.id
       );
       setEditingContrib(null);
-      setActionSuccess('Contribuição atualizada com sucesso.');
+      setActionSuccess(
+        isLiveOnline
+          ? 'Contribuição atualizada com sucesso.'
+          : 'Edição guardada no dispositivo. Será sincronizada quando voltar a ligar.'
+      );
     } catch (error) {
-      setActionError('Não foi possível atualizar esta contribuição.');
-      handleFirestoreError(error, OperationType.UPDATE, `contributions/${editingContrib.id}`);
+      const msg = error instanceof Error ? error.message : String(error);
+      setActionError(
+        /permission|insufficient/i.test(msg)
+          ? 'Sem permissão para atualizar no Firebase (PERMISSION_DENIED). A edição ficou guardada no dispositivo.'
+          : 'Não foi possível confirmar a edição no Firebase. Ficou guardada no dispositivo.'
+      );
+      console.error('Erro ao atualizar contribuição:', error);
     } finally {
       setSaving(false);
     }
@@ -2285,6 +2365,24 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     try {
       const linkedEvent = eeEventId ? events.find((ev) => ev.id === eeEventId) : undefined;
       const cleanNotes = sanitizeField(eeNotes, FIELD_LIMITS.notes);
+      applyOptimisticCollectionCache<Expense>('expenses', (prev) =>
+        prev.map((item) =>
+          item.id === editingExpense.id
+            ? {
+                ...item,
+                title: cleanTitle,
+                category: eeCategory,
+                amountAOA: numeric,
+                date: eeDate,
+                beneficiary: cleanBen,
+                status: eeStatus,
+                notes: cleanNotes || undefined,
+                eventId: linkedEvent?.id,
+                eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : undefined,
+              }
+            : item
+        )
+      );
       const isLiveOnline =
         typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
       if (!isLiveOnline) {
@@ -2344,24 +2442,6 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           }
         );
       }
-      applyOptimisticCollectionCache<Expense>('expenses', (prev) =>
-        prev.map((item) =>
-          item.id === editingExpense.id
-            ? {
-                ...item,
-                title: cleanTitle,
-                category: eeCategory,
-                amountAOA: numeric,
-                date: eeDate,
-                beneficiary: cleanBen,
-                status: eeStatus,
-                notes: cleanNotes || undefined,
-                eventId: linkedEvent?.id,
-                eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : undefined,
-              }
-            : item
-        )
-      );
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'EDITAR_DESPESA',
@@ -2369,10 +2449,19 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         editingExpense.id
       );
       setEditingExpense(null);
-      setActionSuccess('Gasto atualizado com sucesso.');
+      setActionSuccess(
+        isLiveOnline
+          ? 'Gasto atualizado com sucesso.'
+          : 'Edição guardada no dispositivo. Será sincronizada quando voltar a ligar.'
+      );
     } catch (error) {
-      setActionError('Não foi possível atualizar o gasto.');
-      handleFirestoreError(error, OperationType.UPDATE, `expenses/${editingExpense.id}`);
+      const msg = error instanceof Error ? error.message : String(error);
+      setActionError(
+        /permission|insufficient/i.test(msg)
+          ? 'Sem permissão para atualizar no Firebase (PERMISSION_DENIED). A edição ficou guardada no dispositivo.'
+          : 'Não foi possível confirmar a edição no Firebase. Ficou guardada no dispositivo.'
+      );
+      console.error('Erro ao atualizar gasto:', error);
     } finally {
       setSaving(false);
     }
@@ -2414,6 +2503,48 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       elStatus === 'settled' ? 0 : Math.max(0, Math.round((principal - paid) * 100) / 100);
     setSaving(true);
     try {
+      const editLoanReplayPayload = {
+        loanType: elType,
+        partyName: cleanParty,
+        principalAOA: principal,
+        paidAmountAOA: paid,
+        remainingAmountAOA: nextRemaining,
+        interestRatePercent: safeRate,
+        interestPeriod: elPeriod,
+        date: elDate,
+        dueDate: elDueDate || '__deleteField__',
+        fundOrigin: cleanOrigin || '__deleteField__',
+        purpose: cleanPurpose,
+        notes: cleanNotes || '__deleteField__',
+        status: elStatus,
+        ...(elStatus === 'settled'
+          ? { settledDate: editingLoan.settledDate || new Date().toISOString().slice(0, 10) }
+          : { settledDate: '__deleteField__' }),
+      };
+
+      applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
+        prev.map((item) =>
+          item.id === editingLoan.id
+            ? {
+                ...item,
+                loanType: elType,
+                partyName: cleanParty,
+                principalAOA: principal,
+                paidAmountAOA: paid,
+                remainingAmountAOA: nextRemaining,
+                interestRatePercent: safeRate,
+                interestPeriod: elPeriod,
+                date: elDate,
+                dueDate: elDueDate || undefined,
+                fundOrigin: cleanOrigin || undefined,
+                purpose: cleanPurpose,
+                notes: cleanNotes || undefined,
+                status: elStatus,
+              }
+            : item
+        )
+      );
+
       const isLiveOnline =
         typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
       if (!isLiveOnline) {
@@ -2422,24 +2553,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           collectionName: 'loans',
           docId: editingLoan.id,
           opType: 'update',
-          payload: {
-            loanType: elType,
-            partyName: cleanParty,
-            principalAOA: principal,
-            paidAmountAOA: paid,
-            remainingAmountAOA: nextRemaining,
-            interestRatePercent: safeRate,
-            interestPeriod: elPeriod,
-            date: elDate,
-            dueDate: elDueDate || '__deleteField__',
-            fundOrigin: cleanOrigin || '__deleteField__',
-            purpose: cleanPurpose,
-            notes: cleanNotes || '__deleteField__',
-            status: elStatus,
-            ...(elStatus === 'settled'
-              ? { settledDate: editingLoan.settledDate || new Date().toISOString().slice(0, 10) }
-              : { settledDate: '__deleteField__' }),
-          },
+          payload: editLoanReplayPayload,
           timestampFields: ['updatedAt'],
         });
       } else {
@@ -2465,31 +2579,19 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                 ? editingLoan.settledDate || new Date().toISOString().slice(0, 10)
                 : deleteField(),
             updatedAt: serverTimestamp(),
-          })
+          }),
+          {
+            fallbackReplay: {
+              label: `Edição de empréstimo (${cleanParty})`,
+              collectionName: 'loans',
+              docId: editingLoan.id,
+              opType: 'update',
+              payload: editLoanReplayPayload,
+              timestampFields: ['updatedAt'],
+            },
+          }
         );
       }
-      applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
-        prev.map((item) =>
-          item.id === editingLoan.id
-            ? {
-                ...item,
-                loanType: elType,
-                partyName: cleanParty,
-                principalAOA: principal,
-                paidAmountAOA: paid,
-                remainingAmountAOA: nextRemaining,
-                interestRatePercent: safeRate,
-                interestPeriod: elPeriod,
-                date: elDate,
-                dueDate: elDueDate || undefined,
-                fundOrigin: cleanOrigin || undefined,
-                purpose: cleanPurpose,
-                notes: cleanNotes || undefined,
-                status: elStatus,
-              }
-            : item
-        )
-      );
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'EDITAR_EMPRESTIMO',
@@ -2497,10 +2599,19 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         editingLoan.id
       );
       setEditingLoan(null);
-      setActionSuccess('Registo de empréstimo/dívida atualizado com sucesso.');
+      setActionSuccess(
+        isLiveOnline
+          ? 'Registo de empréstimo/dívida atualizado com sucesso.'
+          : 'Alteração guardada no dispositivo. Será sincronizada automaticamente.'
+      );
     } catch (error) {
-      setActionError('Não foi possível atualizar o empréstimo/dívida.');
-      handleFirestoreError(error, OperationType.UPDATE, `loans/${editingLoan.id}`);
+      const msg = error instanceof Error ? error.message : String(error);
+      setActionError(
+        /permission|insufficient/i.test(msg)
+          ? 'Sem permissão para atualizar no Firebase (PERMISSION_DENIED). A edição ficou guardada no dispositivo.'
+          : 'Não foi possível confirmar no Firebase. A edição ficou guardada no dispositivo.'
+      );
+      console.error('Erro ao editar empréstimo:', error);
     } finally {
       setSaving(false);
     }
@@ -2581,14 +2692,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       );
       const recalc = recalculateLoanTotalsFromSettlements(loan, nextList);
 
-      const isLiveOnline =
-        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
-      if (!isLiveOnline) {
-        enqueueOfflineReplay({
+      const editSettlementReplays = [
+        {
           label: `Edição de liquidação (${loan.partyName})`,
           collectionName: `loans/${loan.id}/settlements`,
           docId: settlement.id,
-          opType: 'update',
+          opType: 'update' as const,
           payload: {
             amountAOA: numeric,
             principalPortionAOA: nextPrincipal,
@@ -2599,12 +2708,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             notes: cleanNotes || '__deleteField__',
           },
           timestampFields: [],
-        });
-        enqueueOfflineReplay({
+        },
+        {
           label: `Recálculo de empréstimo (${loan.partyName})`,
           collectionName: 'loans',
           docId: loan.id,
-          opType: 'update',
+          opType: 'update' as const,
           payload: {
             paidAmountAOA: recalc.paidAmountAOA,
             remainingAmountAOA: recalc.remainingAmountAOA,
@@ -2612,7 +2721,21 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             settledDate: recalc.settledDate || '__deleteField__',
           },
           timestampFields: ['updatedAt'],
-        });
+        },
+      ];
+
+      setSettlementsByLoan((prev) => ({ ...prev, [loan.id]: nextList }));
+      writeOfflineSnapshot(`loanSettlements_${loan.id}`, nextList);
+      applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
+        prev.map((item) => (item.id === loan.id ? { ...item, ...recalc } : item))
+      );
+
+      const isLiveOnline =
+        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        editSettlementReplays.forEach((op, idx) =>
+          enqueueOfflineReplay(op, idx > 0 ? { silentToast: true } : undefined)
+        );
       } else {
         const batch = writeBatch(db);
         batch.update(doc(db, 'loans', loan.id, 'settlements', settlement.id), {
@@ -2631,13 +2754,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           settledDate: recalc.settledDate ? recalc.settledDate : deleteField(),
           updatedAt: serverTimestamp(),
         });
-        await fastCommit(`Edição de liquidação (${loan.partyName})`, `loans/${loan.id}`, batch.commit());
+        await fastCommit(
+          `Edição de liquidação (${loan.partyName})`,
+          `loans/${loan.id}`,
+          batch.commit(),
+          { fallbackReplays: editSettlementReplays }
+        );
       }
-
-      setSettlementsByLoan((prev) => ({ ...prev, [loan.id]: nextList }));
-      applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
-        prev.map((item) => (item.id === loan.id ? { ...item, ...recalc } : item))
-      );
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'EDITAR_LIQUIDACAO',
@@ -2645,10 +2768,19 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         settlement.id
       );
       setEditingSettlement(null);
-      setActionSuccess('Liquidação atualizada e saldo do empréstimo recalculado.');
+      setActionSuccess(
+        isLiveOnline
+          ? 'Liquidação atualizada e saldo do empréstimo recalculado.'
+          : 'Edição guardada no dispositivo. Será sincronizada automaticamente.'
+      );
     } catch (error) {
-      setActionError('Não foi possível editar esta liquidação.');
-      handleFirestoreError(error, OperationType.UPDATE, `loans/${loan.id}/settlements/${settlement.id}`);
+      const msg = error instanceof Error ? error.message : String(error);
+      setActionError(
+        /permission|insufficient/i.test(msg)
+          ? 'Sem permissão para atualizar no Firebase (PERMISSION_DENIED). A edição ficou guardada no dispositivo.'
+          : 'Não foi possível confirmar no Firebase. A edição ficou guardada no dispositivo.'
+      );
+      console.error('Erro ao editar liquidação:', error);
     } finally {
       setSaving(false);
     }
@@ -2683,43 +2815,16 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     }
     setSaving(true);
     try {
-      const isLiveOnline =
-        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
-      if (!isLiveOnline) {
-        enqueueOfflineReplay({
-          label: `Edição da empresa "${cleanName}"`,
-          collectionName: 'enterprises',
-          docId: editingEnterprise.id,
-          opType: 'update',
-          payload: {
-            name: cleanName,
-            sector: cleanSector,
-            location: cleanLoc,
-            inAngola: eentInAngola,
-            managerName: cleanManager,
-            annualContributionAOA: numeric,
-            status: eentStatus,
-            description: cleanDesc || '__deleteField__',
-          },
-          timestampFields: ['updatedAt'],
-        });
-      } else {
-        await fastCommit(
-          `Edição da empresa "${cleanName}"`,
-          `enterprises/${editingEnterprise.id}`,
-          updateDoc(doc(db, 'enterprises', editingEnterprise.id), {
-            name: cleanName,
-            sector: cleanSector,
-            location: cleanLoc,
-            inAngola: eentInAngola,
-            managerName: cleanManager,
-            annualContributionAOA: numeric,
-            status: eentStatus,
-            description: cleanDesc ? cleanDesc : deleteField(),
-            updatedAt: serverTimestamp(),
-          })
-        );
-      }
+      const entUpdatePayload = {
+        name: cleanName,
+        sector: cleanSector,
+        location: cleanLoc,
+        inAngola: eentInAngola,
+        managerName: cleanManager,
+        annualContributionAOA: numeric,
+        status: eentStatus,
+        description: cleanDesc || '__deleteField__',
+      };
       applyOptimisticCollectionCache<FamilyEnterprise>('enterprises', (prev) =>
         prev.map((item) =>
           item.id === editingEnterprise.id
@@ -2737,6 +2842,44 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             : item
         )
       );
+      const isLiveOnline =
+        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay({
+          label: `Edição da empresa "${cleanName}"`,
+          collectionName: 'enterprises',
+          docId: editingEnterprise.id,
+          opType: 'update',
+          payload: entUpdatePayload,
+          timestampFields: ['updatedAt'],
+        });
+      } else {
+        await fastCommit(
+          `Edição da empresa "${cleanName}"`,
+          `enterprises/${editingEnterprise.id}`,
+          updateDoc(doc(db, 'enterprises', editingEnterprise.id), {
+            name: cleanName,
+            sector: cleanSector,
+            location: cleanLoc,
+            inAngola: eentInAngola,
+            managerName: cleanManager,
+            annualContributionAOA: numeric,
+            status: eentStatus,
+            description: cleanDesc ? cleanDesc : deleteField(),
+            updatedAt: serverTimestamp(),
+          }),
+          {
+            fallbackReplay: {
+              label: `Edição da empresa "${cleanName}"`,
+              collectionName: 'enterprises',
+              docId: editingEnterprise.id,
+              opType: 'update',
+              payload: entUpdatePayload,
+              timestampFields: ['updatedAt'],
+            },
+          }
+        );
+      }
       void recordAuditLog(
         { uid: currentUid, displayName: currentUserName, role: userRole },
         'EDITAR_EMPRESA',
@@ -2744,10 +2887,19 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         editingEnterprise.id
       );
       setEditingEnterprise(null);
-      setActionSuccess('Empresa familiar atualizada com sucesso.');
+      setActionSuccess(
+        isLiveOnline
+          ? 'Empresa familiar atualizada com sucesso.'
+          : 'Edição guardada no dispositivo. Será sincronizada automaticamente.'
+      );
     } catch (error) {
-      setActionError('Não foi possível atualizar esta empresa.');
-      handleFirestoreError(error, OperationType.UPDATE, `enterprises/${editingEnterprise.id}`);
+      const msg = error instanceof Error ? error.message : String(error);
+      setActionError(
+        /permission|insufficient/i.test(msg)
+          ? 'Sem permissão para atualizar no Firebase (PERMISSION_DENIED). A edição ficou guardada no dispositivo.'
+          : 'Não foi possível confirmar no Firebase. A edição ficou guardada no dispositivo.'
+      );
+      console.error('Erro ao editar empresa:', error);
     } finally {
       setSaving(false);
     }
@@ -2762,24 +2914,26 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       const isLiveOnline =
         typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
       if (target.kind === 'contribution') {
-        if (!isLiveOnline) {
-          enqueueOfflineReplay({
-            label: `Remoção de contribuição (${target.label})`,
-            collectionName: 'contributions',
-            docId: target.id,
-            opType: 'delete',
-            payload: {},
-          });
-        } else {
-          await fastCommit(
-            `Remoção de contribuição (${target.label})`,
-            `contributions/${target.id}`,
-            deleteDoc(doc(db, 'contributions', target.id))
-          );
-        }
         applyOptimisticCollectionCache<Contribution>('contributions', (prev) =>
           prev.filter((item) => item.id !== target.id)
         );
+        const delOp = {
+          label: `Remoção de contribuição (${target.label})`,
+          collectionName: 'contributions',
+          docId: target.id,
+          opType: 'delete' as const,
+          payload: {},
+        };
+        if (!isLiveOnline) {
+          enqueueOfflineReplay(delOp);
+        } else {
+          await fastCommit(
+            delOp.label,
+            `contributions/${target.id}`,
+            deleteDoc(doc(db, 'contributions', target.id)),
+            { fallbackReplay: delOp }
+          );
+        }
         void recordAuditLog(
           { uid: currentUid, displayName: currentUserName, role: userRole },
           'ELIMINAR_CONTRIBUICAO',
@@ -2787,24 +2941,26 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           target.id
         );
       } else if (target.kind === 'expense') {
-        if (!isLiveOnline) {
-          enqueueOfflineReplay({
-            label: `Remoção de despesa (${target.label})`,
-            collectionName: 'expenses',
-            docId: target.id,
-            opType: 'delete',
-            payload: {},
-          });
-        } else {
-          await fastCommit(
-            `Remoção de despesa (${target.label})`,
-            `expenses/${target.id}`,
-            deleteDoc(doc(db, 'expenses', target.id))
-          );
-        }
         applyOptimisticCollectionCache<Expense>('expenses', (prev) =>
           prev.filter((item) => item.id !== target.id)
         );
+        const delOp = {
+          label: `Remoção de despesa (${target.label})`,
+          collectionName: 'expenses',
+          docId: target.id,
+          opType: 'delete' as const,
+          payload: {},
+        };
+        if (!isLiveOnline) {
+          enqueueOfflineReplay(delOp);
+        } else {
+          await fastCommit(
+            delOp.label,
+            `expenses/${target.id}`,
+            deleteDoc(doc(db, 'expenses', target.id)),
+            { fallbackReplay: delOp }
+          );
+        }
         void recordAuditLog(
           { uid: currentUid, displayName: currentUserName, role: userRole },
           'ELIMINAR_DESPESA',
@@ -2812,24 +2968,26 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           target.id
         );
       } else if (target.kind === 'enterprise') {
-        if (!isLiveOnline) {
-          enqueueOfflineReplay({
-            label: `Remoção de empresa (${target.label})`,
-            collectionName: 'enterprises',
-            docId: target.id,
-            opType: 'delete',
-            payload: {},
-          });
-        } else {
-          await fastCommit(
-            `Remoção de empresa (${target.label})`,
-            `enterprises/${target.id}`,
-            deleteDoc(doc(db, 'enterprises', target.id))
-          );
-        }
         applyOptimisticCollectionCache<FamilyEnterprise>('enterprises', (prev) =>
           prev.filter((item) => item.id !== target.id)
         );
+        const delOp = {
+          label: `Remoção de empresa (${target.label})`,
+          collectionName: 'enterprises',
+          docId: target.id,
+          opType: 'delete' as const,
+          payload: {},
+        };
+        if (!isLiveOnline) {
+          enqueueOfflineReplay(delOp);
+        } else {
+          await fastCommit(
+            delOp.label,
+            `enterprises/${target.id}`,
+            deleteDoc(doc(db, 'enterprises', target.id)),
+            { fallbackReplay: delOp }
+          );
+        }
         void recordAuditLog(
           { uid: currentUid, displayName: currentUserName, role: userRole },
           'ELIMINAR_EMPRESA',
@@ -2837,14 +2995,18 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           target.id
         );
       } else if (target.kind === 'loan') {
+        applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
+          prev.filter((item) => item.id !== target.id)
+        );
+        const delLoanOp = {
+          label: `Remoção de empréstimo (${target.label})`,
+          collectionName: 'loans',
+          docId: target.id,
+          opType: 'delete' as const,
+          payload: {},
+        };
         if (!isLiveOnline) {
-          enqueueOfflineReplay({
-            label: `Remoção de empréstimo (${target.label})`,
-            collectionName: 'loans',
-            docId: target.id,
-            opType: 'delete',
-            payload: {},
-          });
+          enqueueOfflineReplay(delLoanOp);
         } else {
           const stlSnap = await getDocs(
             query(
@@ -2854,13 +3016,26 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             )
           );
           const batch = writeBatch(db);
+          const deleteReplays = [
+            delLoanOp,
+            ...stlSnap.docs.map((d) => ({
+              label: `Remoção de liquidação (${target.label})`,
+              collectionName: `loans/${target.id}/settlements`,
+              docId: d.id,
+              opType: 'delete' as const,
+              payload: {},
+            })),
+          ];
           stlSnap.docs.forEach((d) => batch.delete(d.ref));
           batch.delete(doc(db, 'loans', target.id));
-          await fastCommit(`Remoção de empréstimo (${target.label})`, `loans/${target.id}`, batch.commit());
+          await fastCommit(
+            delLoanOp.label,
+            `loans/${target.id}`,
+            batch.commit(),
+            { fallbackReplays: deleteReplays }
+          );
         }
-        applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
-          prev.filter((item) => item.id !== target.id)
-        );
+        writeOfflineSnapshot(`loanSettlements_${target.id}`, []);
         void recordAuditLog(
           { uid: currentUid, displayName: currentUserName, role: userRole },
           'ELIMINAR_EMPRESTIMO',
@@ -2871,19 +3046,24 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         const loan = target.parentLoan;
         const nextList = (settlementsByLoan[loan.id] || []).filter((s) => s.id !== target.id);
         const recalc = recalculateLoanTotalsFromSettlements(loan, nextList);
-        if (!isLiveOnline) {
-          enqueueOfflineReplay({
+        setSettlementsByLoan((prev) => ({ ...prev, [loan.id]: nextList }));
+        writeOfflineSnapshot(`loanSettlements_${loan.id}`, nextList);
+        applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
+          prev.map((item) => (item.id === loan.id ? { ...item, ...recalc } : item))
+        );
+        const delSettlementReplays = [
+          {
             label: `Remoção de liquidação (${target.label})`,
             collectionName: `loans/${loan.id}/settlements`,
             docId: target.id,
-            opType: 'delete',
+            opType: 'delete' as const,
             payload: {},
-          });
-          enqueueOfflineReplay({
+          },
+          {
             label: `Recálculo de empréstimo (${loan.partyName})`,
             collectionName: 'loans',
             docId: loan.id,
-            opType: 'update',
+            opType: 'update' as const,
             payload: {
               paidAmountAOA: recalc.paidAmountAOA,
               remainingAmountAOA: recalc.remainingAmountAOA,
@@ -2891,7 +3071,12 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               settledDate: recalc.settledDate || '__deleteField__',
             },
             timestampFields: ['updatedAt'],
-          });
+          },
+        ];
+        if (!isLiveOnline) {
+          delSettlementReplays.forEach((op, idx) =>
+            enqueueOfflineReplay(op, idx > 0 ? { silentToast: true } : undefined)
+          );
         } else {
           const batch = writeBatch(db);
           batch.delete(doc(db, 'loans', loan.id, 'settlements', target.id));
@@ -2902,12 +3087,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             settledDate: recalc.settledDate ? recalc.settledDate : deleteField(),
             updatedAt: serverTimestamp(),
           });
-          await fastCommit(`Remoção de liquidação`, `loans/${loan.id}`, batch.commit());
+          await fastCommit(
+            `Remoção de liquidação`,
+            `loans/${loan.id}`,
+            batch.commit(),
+            { fallbackReplays: delSettlementReplays }
+          );
         }
-        setSettlementsByLoan((prev) => ({ ...prev, [loan.id]: nextList }));
-        applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
-          prev.map((item) => (item.id === loan.id ? { ...item, ...recalc } : item))
-        );
         void recordAuditLog(
           { uid: currentUid, displayName: currentUserName, role: userRole },
           'ELIMINAR_LIQUIDACAO',
@@ -2919,8 +3105,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       setPendingDelete(null);
       setActionSuccess('Registo eliminado com sucesso.');
     } catch (error) {
-      setActionError('Não foi possível eliminar este registo financeiro.');
-      handleFirestoreError(error, OperationType.DELETE, `${target.kind}/${target.id}`);
+      const msg = error instanceof Error ? error.message : String(error);
+      setActionError(
+        /permission|insufficient/i.test(msg)
+          ? 'Sem permissão no Firebase (PERMISSION_DENIED) para eliminar este registo.'
+          : 'Não foi possível confirmar a eliminação no Firebase. A alteração ficou guardada no dispositivo.'
+      );
+      console.error('Erro ao eliminar registo financeiro:', error);
     } finally {
       setSaving(false);
     }

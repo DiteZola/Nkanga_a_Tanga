@@ -1326,24 +1326,25 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         prev.map((m) => (m.id === selectedMember.id ? optimisticUpdatedMember : m))
       );
 
+      const memberEditReplay = {
+        label: `Edição de ${selectedMember.fullName}`,
+        collectionName: 'members' as const,
+        docId: selectedMember.id,
+        opType: 'update' as const,
+        payload: patchData,
+        timestampFields: ['updatedAt'],
+      };
       if (!navigator.onLine || !auth.currentUser) {
-        enqueueOfflineReplay({
-          label: `Edição de ${selectedMember.fullName}`,
-          collectionName: 'members',
-          docId: selectedMember.id,
-          opType: 'update',
-          payload: patchData,
-          timestampFields: ['updatedAt'],
-        });
+        enqueueOfflineReplay(memberEditReplay);
       } else {
         await fastCommit(
-          `Edição de ${selectedMember.fullName}`,
+          memberEditReplay.label,
           `members/${selectedMember.id}`,
           updateDoc(doc(db, 'members', selectedMember.id), {
             ...patchData,
             updatedAt: serverTimestamp(),
           }),
-          { toastOnSuccess: true }
+          { toastOnSuccess: true, fallbackReplay: memberEditReplay }
         );
       }
 
@@ -1359,11 +1360,15 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
       );
       setEditingMember(false);
     } catch (error) {
-      if (error instanceof Error && !error.message.includes('Firestore')) {
-        setEditError(error.message);
-      } else {
-        handleFirestoreError(error, OperationType.UPDATE, `members/${selectedMember.id}`);
-      }
+      const msg = error instanceof Error ? error.message : String(error);
+      setEditError(
+        /permission|insufficient/i.test(msg)
+          ? 'Sem permissão no Firebase (PERMISSION_DENIED) para guardar esta edição.'
+          : !msg.includes('Firestore')
+          ? msg
+          : 'Não foi possível confirmar a edição no Firebase. Ficou guardada no dispositivo.'
+      );
+      console.error('Erro ao editar membro:', error);
     } finally {
       setSavingEdit(false);
     }
@@ -1403,29 +1408,6 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         reportedByName: safeReporterName,
         status: 'pending' as const,
       };
-      const isOnline =
-        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
-      if (!isOnline) {
-        enqueueOfflineReplay({
-          label: `Comunicação de falecimento (${safeDeceasedName})`,
-          collectionName: 'deathReports',
-          docId: reportId,
-          opType: 'set',
-          payload: reportPayload,
-          timestampFields: ['createdAt', 'updatedAt'],
-        });
-      } else {
-        const now = serverTimestamp();
-        await fastCommit(
-          `Comunicação de falecimento (${safeDeceasedName})`,
-          `deathReports/${reportId}`,
-          setDoc(doc(db, 'deathReports', reportId), {
-            ...reportPayload,
-            createdAt: now,
-            updatedAt: now,
-          })
-        );
-      }
       const nowSec = Math.floor(Date.now() / 1000);
       applyOptimisticCollectionCache<DeathReport>('deathReports', (prev) => [
         {
@@ -1436,6 +1418,31 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         },
         ...prev.filter((r) => r.id !== reportId),
       ]);
+      const deathReplay = {
+        label: `Comunicação de falecimento (${safeDeceasedName})`,
+        collectionName: 'deathReports' as const,
+        docId: reportId,
+        opType: 'set' as const,
+        payload: reportPayload,
+        timestampFields: ['createdAt', 'updatedAt'],
+      };
+      const isOnline =
+        (typeof navigator === 'undefined' || navigator.onLine) && Boolean(auth.currentUser);
+      if (!isOnline) {
+        enqueueOfflineReplay(deathReplay);
+      } else {
+        const now = serverTimestamp();
+        await fastCommit(
+          deathReplay.label,
+          `deathReports/${reportId}`,
+          setDoc(doc(db, 'deathReports', reportId), {
+            ...reportPayload,
+            createdAt: now,
+            updatedAt: now,
+          }),
+          { fallbackReplay: deathReplay }
+        );
+      }
       setDeathActionNotice(
         !isOnline
           ? `Comunicação de falecimento de "${reportingDeathMember.fullName}" guardada offline no dispositivo. Será sincronizada automaticamente quando ficar online.`
@@ -2497,7 +2504,15 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         await fastCommit(
           `Remover membro (${member.fullName})`,
           `members/${member.id}`,
-          deleteDoc(doc(db, 'members', member.id))
+          deleteDoc(doc(db, 'members', member.id)),
+          {
+            fallbackReplay: {
+              label: `Remover membro (${member.fullName})`,
+              collectionName: 'members',
+              docId: member.id,
+              opType: 'delete',
+            },
+          }
         );
         await deleteDoc(doc(db, 'memberIdentityIndex', member.identitySignature)).catch(() => undefined);
         await deleteDoc(doc(db, 'memberContacts', member.id)).catch(() => undefined);

@@ -1532,193 +1532,6 @@ export async function generateMemberLineagePDF(
 
   const seenMemberPdfPhotoKeys = new Set<string>();
 
-  // Stories details + inline photos (never repeated elsewhere)
-  if (memberStories.length > 0) {
-    y = ensurePageSpace(doc, y, 24);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10.5);
-    doc.setTextColor(...DEEP_NAVY);
-    doc.text(`Histórias & Crónicas Associadas (${memberStories.length})`, 14, y);
-    y += 5;
-
-    for (let sIdx = 0; sIdx < memberStories.length; sIdx++) {
-      const st = memberStories[sIdx];
-      const edEntry = curatedEntriesMap?.get(`story:${st.id}`);
-      const stBanner = `História #${sIdx + 1} · ${st.eraOrDate} · ${st.category}${st.narrator ? ` · Narr.: ${st.narrator}` : ''}`;
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8);
-      const stBannerLines = doc.splitTextToSize(stBanner, 174) as string[];
-      const stBannerH = Math.max(7.6, stBannerLines.length * 4.1 + 3.2);
-      y = ensurePageSpace(doc, y, stBannerH + 18);
-      doc.setFillColor(88, 28, 135);
-      doc.roundedRect(14, y, 182, stBannerH, 1.5, 1.5, 'F');
-      doc.setTextColor(255, 255, 255);
-      stBannerLines.forEach((line, lIdx) => {
-        doc.text(line, 17, y + 4.9 + lIdx * 4.1);
-      });
-      y += stBannerH + 3.8;
-
-      const sTitleLines = doc.splitTextToSize(st.title, 180) as string[];
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(10.2);
-      doc.setTextColor(...TEXT_DARK);
-      y = writeWrappedParagraphLines(doc, sTitleLines, 14, y, 4.7);
-      y += 1;
-
-      const stBody = formatChronologicalSlicesText(st.body, st.eraOrDate);
-      if (stBody) {
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(9);
-        doc.setTextColor(...TEXT_DARK);
-        const bLines = doc.splitTextToSize(stBody, 178) as string[];
-        y = writeWrappedParagraphLines(doc, bLines, 14, y, 4.4);
-        y += 2;
-      }
-
-      const rawStoryPhotos = edEntry
-        ? edEntry.photos.map((ph) => ({
-            url: ph.url,
-            caption: ph.caption || st.title,
-          }))
-        : st.approvedForOfficialDoc !== false
-          ? (st.photos || []).map((ph) => ({
-              url: ph.url,
-              caption: ph.caption || st.title,
-            }))
-          : [];
-      const uniqueStoryPhotos = claimUniquePhotos(rawStoryPhotos, seenMemberPdfPhotoKeys);
-      if (uniqueStoryPhotos.length > 0) {
-        const loadedStImgs = await Promise.all(
-          uniqueStoryPhotos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
-        );
-        const readyStPhotos = loadedStImgs
-          .map((photo, pIdx) =>
-            photo ? { photo, caption: uniqueStoryPhotos[pIdx].caption } : null
-          )
-          .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
-        if (readyStPhotos.length > 0) {
-          y = await renderPhotoGridPairs(doc, readyStPhotos, y);
-        }
-      }
-      doc.setDrawColor(226, 232, 240);
-      doc.line(14, y, 196, y);
-      y += 5;
-    }
-  }
-
-  // Full Event Participation & Mention Cards (Unabbreviated, Oldest -> Newest) with their exact photos
-  if (orderedMatchedEvents.length > 0) {
-    const memberEventCommentsMap = await fetchEventCommentsMap(
-      orderedMatchedEvents,
-      options.eventCommentsByEvent
-    );
-
-    y = ensurePageSpace(doc, y, 26);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10.5);
-    doc.setTextColor(...DEEP_NAVY);
-    doc.text(
-      `Eventos Realizados & Mencionados — Detalhes Completos (${orderedMatchedEvents.length})`,
-      14,
-      y
-    );
-    y += 6;
-
-    for (let idx = 0; idx < orderedMatchedEvents.length; idx++) {
-      const ev = orderedMatchedEvents[idx];
-      const edEntry = curatedEntriesMap?.get(`event:${ev.id}`);
-      const evComments = edEntry
-        ? edEntry.comments.map((c) => ({
-            authorName: c.authorName,
-            dateLabel: c.dateLabel || '',
-            text: c.text,
-          }))
-        : (memberEventCommentsMap[ev.id] || []).map((c) => ({
-            authorName: c.authorName,
-            dateLabel: formatCommentDateLabel(c.createdAt),
-            text: c.text,
-          }));
-
-      const bannerText = `Evento #${idx + 1} · ${ev.date} · ${ev.eventType} · ${ev.location}${ev.visibility === 'private_mentions' ? ' · Privado (Mencionados)' : ''}`;
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8);
-      const bannerLines = doc.splitTextToSize(bannerText, 174) as string[];
-      const bannerH = Math.max(7.8, bannerLines.length * 4.2 + 3.4);
-
-      y = ensurePageSpace(doc, y, bannerH + 22);
-      doc.setFillColor(...(ev.isHistorical ? DEEP_NAVY : ROYAL_BLUE));
-      doc.roundedRect(14, y, 182, bannerH, 1.5, 1.5, 'F');
-      doc.setTextColor(255, 255, 255);
-      bannerLines.forEach((line, lIdx) => {
-        doc.text(line, 17, y + 5 + lIdx * 4.2);
-      });
-      y += bannerH + 4;
-
-      const titleLines = doc.splitTextToSize(ev.title, 180) as string[];
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(10.5);
-      doc.setTextColor(...TEXT_DARK);
-      y = writeWrappedParagraphLines(doc, titleLines, 14, y, 4.8);
-      y += 1;
-
-      const formattedSummary = formatChronologicalSlicesText(ev.summary, ev.date) || 'Sem descrição registada.';
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(...TEXT_DARK);
-      const summaryLines = doc.splitTextToSize(formattedSummary, 178) as string[];
-      y = writeWrappedParagraphLines(doc, summaryLines, 14, y, 4.4);
-      y += 2;
-
-      if (evComments.length > 0) {
-        y = ensurePageSpace(doc, y, 12);
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(8);
-        doc.setTextColor(...DEEP_NAVY);
-        doc.text(`Comentários do Evento (${evComments.length}):`, 14, y);
-        y += 4.5;
-        for (let cIdx = 0; cIdx < evComments.length; cIdx++) {
-          const c = evComments[cIdx];
-          const prefix = `${cIdx + 1}. ${c.authorName}${c.dateLabel ? ` (${c.dateLabel})` : ''}: `;
-          const commentLines = doc.splitTextToSize(`${prefix}${c.text}`, 174) as string[];
-          y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.1 + 3));
-          doc.setFont('helvetica', 'normal');
-          doc.setFontSize(8.2);
-          doc.setTextColor(...TEXT_DARK);
-          y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4);
-          y += 1;
-        }
-      }
-
-      const rawEventPhotos = edEntry
-        ? edEntry.photos.map((ph) => ({ url: ph.url, caption: ph.caption || ev.title }))
-        : (ev.approvedForOfficialDoc !== false || ev.visibility === 'private_mentions') &&
-            ev.imageUrls?.length
-          ? ev.imageUrls.map((url, pIdx) => ({
-              url,
-              caption: ev.photoCaptions?.[pIdx]?.trim() || ev.title,
-            }))
-          : [];
-      const uniqueEventPhotos = claimUniquePhotos(rawEventPhotos, seenMemberPdfPhotoKeys);
-      if (uniqueEventPhotos.length > 0) {
-        const loadedEvImgs = await Promise.all(
-          uniqueEventPhotos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
-        );
-        const readyEvPhotos = loadedEvImgs
-          .map((photo, pIdx) =>
-            photo ? { photo, caption: uniqueEventPhotos[pIdx].caption } : null
-          )
-          .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
-        if (readyEvPhotos.length > 0) {
-          y = await renderPhotoGridPairs(doc, readyEvPhotos, y);
-        }
-      }
-
-      doc.setDrawColor(226, 232, 240);
-      doc.line(14, y, 196, y);
-      y += 5;
-    }
-  }
-
   const effectivePosts = curatedEntriesMap
     ? orderedTaggedPosts
         .filter((p) => curatedEntriesMap.has(`post:${p.id}`))
@@ -1733,133 +1546,262 @@ export async function generateMemberLineagePDF(
         })
     : orderedTaggedPosts;
 
-  if (effectivePosts.length > 0) {
-    const memberPostCommentsMap = await fetchPostCommentsMap(
-      effectivePosts,
-      options.postCommentsByPost
-    );
+  // Fetch comments once for events and posts before rendering the unified chronological stream
+  const [memberEventCommentsMap, memberPostCommentsMap] = await Promise.all([
+    orderedMatchedEvents.length > 0
+      ? fetchEventCommentsMap(orderedMatchedEvents, options.eventCommentsByEvent)
+      : Promise.resolve({} as Record<string, EventComment[]>),
+    effectivePosts.length > 0
+      ? fetchPostCommentsMap(effectivePosts, options.postCommentsByPost)
+      : Promise.resolve({} as Record<string, PostComment[]>),
+  ]);
 
+  // Unified chronological detail cards (NOT grouped by category — Oldest -> Newest)
+  type MemberDetailEntry =
+    | { kind: 'story'; sortDate: string; item: FamilyStory }
+    | { kind: 'event'; sortDate: string; item: FamilyEvent }
+    | { kind: 'post'; sortDate: string; item: SocialPost };
+
+  const unifiedMemberEntries: MemberDetailEntry[] = [
+    ...memberStories.map((item) => ({ kind: 'story' as const, sortDate: item.eraOrDate || '9999-99-99', item })),
+    ...orderedMatchedEvents.map((item) => ({ kind: 'event' as const, sortDate: item.date || '9999-99-99', item })),
+    ...effectivePosts.map((item) => ({ kind: 'post' as const, sortDate: getPostSortDate(item), item })),
+  ].sort((a, b) => compareDateAsc(a.sortDate, b.sortDate));
+
+  if (unifiedMemberEntries.length > 0) {
     y = ensurePageSpace(doc, y, 26);
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(10.5);
     doc.setTextColor(...DEEP_NAVY);
     doc.text(
-      `Publicações & Menções Associadas (Mais Antigo -> Mais Novo · ${effectivePosts.length})`,
+      `Acontecimentos em Ordem Cronológica — Detalhes Completos (Mais Antigo -> Mais Novo · ${unifiedMemberEntries.length})`,
       14,
       y
     );
     y += 6;
 
-    for (let idx = 0; idx < effectivePosts.length; idx++) {
-      const p = effectivePosts[idx];
-      const edEntry = curatedEntriesMap?.get(`post:${p.id}`);
-      const rawComments = memberPostCommentsMap[p.id] || [];
-      const pComments = edEntry
-        ? edEntry.comments.map((c) => ({
-            id: c.id,
-            authorName: c.authorName,
-            text: c.text,
-            dateLabel: c.dateLabel || '',
-          }))
-        : rawComments.map((c) => ({
-            id: c.id,
-            authorName: c.authorName,
-            text: c.text,
-            dateLabel: formatCommentDateLabel(c.createdAt),
-          }));
-      const sortDate = getPostSortDate(p);
-      const dateLabel = edEntry?.date || (sortDate !== '9999-99-99' ? sortDate : 'Sem data');
-
-      const bannerText = `Publicação #${idx + 1} · ${dateLabel} · ${p.authorName}${p.visibility === 'private_mentions' ? ' · Privada (Mencionados)' : p.approvedForOfficialDoc ? ' · Aprovada Dossier Oficial' : ''}`;
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8);
-      const bannerLines = doc.splitTextToSize(bannerText, 174) as string[];
-      const bannerH = Math.max(7.8, bannerLines.length * 4.2 + 3.4);
-
-      y = ensurePageSpace(doc, y, bannerH + 22);
-      doc.setFillColor(...(p.approvedForOfficialDoc ? DEEP_NAVY : ROYAL_BLUE));
-      doc.roundedRect(14, y, 182, bannerH, 1.5, 1.5, 'F');
-      doc.setTextColor(255, 255, 255);
-      bannerLines.forEach((line, lIdx) => {
-        doc.text(line, 17, y + 5 + lIdx * 4.2);
-      });
-      y += bannerH + 4;
-
-      const postTitle = p.title?.trim() || `Publicação de ${p.authorName}`;
-      const titleLines = doc.splitTextToSize(postTitle, 180);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(10.5);
-      doc.setTextColor(...TEXT_DARK);
-      y = writeWrappedParagraphLines(doc, titleLines, 14, y, 4.8);
-      y += 1;
-
-      const formattedPostBody = formatChronologicalSlicesText(
-        p.content?.trim() || 'Sem descrição.',
-        dateLabel !== 'Sem data' ? dateLabel : undefined
-      );
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(...TEXT_DARK);
-      const contentLines = doc.splitTextToSize(formattedPostBody, 178);
-      y = writeWrappedParagraphLines(doc, contentLines, 14, y, 4.4);
-      y += 2;
-
-      y = ensurePageSpace(doc, y, 12);
-      doc.setFillColor(248, 250, 252);
-      doc.setDrawColor(226, 232, 240);
-      doc.roundedRect(14, y, 182, 6.8, 1.2, 1.2, 'FD');
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8);
-      doc.setTextColor(...DEEP_NAVY);
-      doc.text(`Comentários (${pComments.length})`, 17, y + 4.6);
-      y += 10;
-
-      if (pComments.length === 0) {
-        doc.setFont('helvetica', 'italic');
+    for (let uIdx = 0; uIdx < unifiedMemberEntries.length; uIdx++) {
+      const entry = unifiedMemberEntries[uIdx];
+      if (entry.kind === 'story') {
+        const st = entry.item;
+        const edEntry = curatedEntriesMap?.get(`story:${st.id}`);
+        const stBanner = `Registo #${uIdx + 1} · ${st.eraOrDate} · História (${st.category})${st.narrator ? ` · Narr.: ${st.narrator}` : ''}`;
+        doc.setFont('helvetica', 'bold');
         doc.setFontSize(8);
-        doc.setTextColor(...TEXT_MUTED);
-        doc.text('Sem comentários registados nesta publicação.', 17, y);
-        y += 5;
-      } else {
-        for (let cIdx = 0; cIdx < pComments.length; cIdx++) {
-          const c = pComments[cIdx];
-          const prefix = `${cIdx + 1}. ${c.authorName}${c.dateLabel ? ` (${c.dateLabel})` : ''}: `;
-          const commentLines = doc.splitTextToSize(`${prefix}${c.text}`, 174);
-          y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.1 + 3));
-          doc.setFont('helvetica', 'normal');
-          doc.setFontSize(8.2);
-          doc.setTextColor(...TEXT_DARK);
-          y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4);
-          y += 1;
-        }
-        y += 1;
-      }
+        const stBannerLines = doc.splitTextToSize(stBanner, 174) as string[];
+        const stBannerH = Math.max(7.6, stBannerLines.length * 4.1 + 3.2);
+        y = ensurePageSpace(doc, y, stBannerH + 18);
+        doc.setFillColor(88, 28, 135);
+        doc.roundedRect(14, y, 182, stBannerH, 1.5, 1.5, 'F');
+        doc.setTextColor(255, 255, 255);
+        stBannerLines.forEach((line, lIdx) => {
+          doc.text(line, 17, y + 4.9 + lIdx * 4.1);
+        });
+        y += stBannerH + 3.8;
 
-      const rawPostUrls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
-      const rawPostPhotos = edEntry
-        ? edEntry.photos.map((ph) => ({ url: ph.url, caption: ph.caption || postTitle }))
-        : p.approvedForOfficialDoc || p.visibility === 'private_mentions'
-          ? rawPostUrls.map((url, pIdx) => ({
-              url,
-              caption:
-                p.photoCaptions?.[pIdx]?.trim() ||
-                p.title?.trim() ||
-                formatChronologicalSlicesText(p.content) ||
-                `Publicação de ${p.authorName}`,
-            }))
-          : [];
-      const uniquePostPhotos = claimUniquePhotos(rawPostPhotos, seenMemberPdfPhotoKeys);
-      if (uniquePostPhotos.length > 0) {
-        const loadedPoImgs = await Promise.all(
-          uniquePostPhotos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
+        const sTitleLines = doc.splitTextToSize(st.title, 180) as string[];
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(10.2);
+        doc.setTextColor(...TEXT_DARK);
+        y = writeWrappedParagraphLines(doc, sTitleLines, 14, y, 4.7);
+        y += 1;
+
+        const stBody = formatChronologicalSlicesText(st.body, st.eraOrDate);
+        if (stBody) {
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(9);
+          doc.setTextColor(...TEXT_DARK);
+          const bLines = doc.splitTextToSize(stBody, 178) as string[];
+          y = writeWrappedParagraphLines(doc, bLines, 14, y, 4.4);
+          y += 2;
+        }
+
+        const rawStoryPhotos = edEntry
+          ? edEntry.photos.map((ph) => ({ url: ph.url, caption: ph.caption || st.title }))
+          : st.approvedForOfficialDoc !== false
+            ? (st.photos || []).map((ph) => ({ url: ph.url, caption: ph.caption || st.title }))
+            : [];
+        const uniqueStoryPhotos = claimUniquePhotos(rawStoryPhotos, seenMemberPdfPhotoKeys);
+        if (uniqueStoryPhotos.length > 0) {
+          const loadedStImgs = await Promise.all(
+            uniqueStoryPhotos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
+          );
+          const readyStPhotos = loadedStImgs
+            .map((photo, pIdx) => (photo ? { photo, caption: uniqueStoryPhotos[pIdx].caption } : null))
+            .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
+          if (readyStPhotos.length > 0) {
+            y = await renderPhotoGridPairs(doc, readyStPhotos, y);
+          }
+        }
+      } else if (entry.kind === 'event') {
+        const ev = entry.item;
+        const edEntry = curatedEntriesMap?.get(`event:${ev.id}`);
+        const evComments = edEntry
+          ? edEntry.comments.map((c) => ({ authorName: c.authorName, dateLabel: c.dateLabel || '', text: c.text }))
+          : (memberEventCommentsMap[ev.id] || []).map((c) => ({
+              authorName: c.authorName,
+              dateLabel: formatCommentDateLabel(c.createdAt),
+              text: c.text,
+            }));
+
+        const bannerText = `Registo #${uIdx + 1} · ${ev.date} · Evento (${ev.eventType}) · ${ev.location}${ev.visibility === 'private_mentions' ? ' · Privado (Mencionados)' : ''}`;
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8);
+        const bannerLines = doc.splitTextToSize(bannerText, 174) as string[];
+        const bannerH = Math.max(7.8, bannerLines.length * 4.2 + 3.4);
+        y = ensurePageSpace(doc, y, bannerH + 22);
+        doc.setFillColor(...(ev.isHistorical ? DEEP_NAVY : ROYAL_BLUE));
+        doc.roundedRect(14, y, 182, bannerH, 1.5, 1.5, 'F');
+        doc.setTextColor(255, 255, 255);
+        bannerLines.forEach((line, lIdx) => {
+          doc.text(line, 17, y + 5 + lIdx * 4.2);
+        });
+        y += bannerH + 4;
+
+        const titleLines = doc.splitTextToSize(ev.title, 180) as string[];
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(10.5);
+        doc.setTextColor(...TEXT_DARK);
+        y = writeWrappedParagraphLines(doc, titleLines, 14, y, 4.8);
+        y += 1;
+
+        const formattedSummary = formatChronologicalSlicesText(ev.summary, ev.date) || 'Sem descrição registada.';
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9);
+        doc.setTextColor(...TEXT_DARK);
+        const summaryLines = doc.splitTextToSize(formattedSummary, 178) as string[];
+        y = writeWrappedParagraphLines(doc, summaryLines, 14, y, 4.4);
+        y += 2;
+
+        if (evComments.length > 0) {
+          y = ensurePageSpace(doc, y, 12);
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(8);
+          doc.setTextColor(...DEEP_NAVY);
+          doc.text(`Comentários do Evento (${evComments.length}):`, 14, y);
+          y += 4.5;
+          for (let cIdx = 0; cIdx < evComments.length; cIdx++) {
+            const c = evComments[cIdx];
+            const prefix = `${cIdx + 1}. ${c.authorName}${c.dateLabel ? ` (${c.dateLabel})` : ''}: `;
+            const commentLines = doc.splitTextToSize(`${prefix}${c.text}`, 174) as string[];
+            y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.1 + 3));
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(8.2);
+            doc.setTextColor(...TEXT_DARK);
+            y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4);
+            y += 1;
+          }
+        }
+
+        const rawEventPhotos = edEntry
+          ? edEntry.photos.map((ph) => ({ url: ph.url, caption: ph.caption || ev.title }))
+          : (ev.approvedForOfficialDoc !== false || ev.visibility === 'private_mentions') && ev.imageUrls?.length
+            ? ev.imageUrls.map((url, pIdx) => ({ url, caption: ev.photoCaptions?.[pIdx]?.trim() || ev.title }))
+            : [];
+        const uniqueEventPhotos = claimUniquePhotos(rawEventPhotos, seenMemberPdfPhotoKeys);
+        if (uniqueEventPhotos.length > 0) {
+          const loadedEvImgs = await Promise.all(
+            uniqueEventPhotos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
+          );
+          const readyEvPhotos = loadedEvImgs
+            .map((photo, pIdx) => (photo ? { photo, caption: uniqueEventPhotos[pIdx].caption } : null))
+            .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
+          if (readyEvPhotos.length > 0) {
+            y = await renderPhotoGridPairs(doc, readyEvPhotos, y);
+          }
+        }
+      } else {
+        const p = entry.item;
+        const edEntry = curatedEntriesMap?.get(`post:${p.id}`);
+        const rawComments = memberPostCommentsMap[p.id] || [];
+        const pComments = edEntry
+          ? edEntry.comments.map((c) => ({ id: c.id, authorName: c.authorName, text: c.text, dateLabel: c.dateLabel || '' }))
+          : rawComments.map((c) => ({
+              id: c.id,
+              authorName: c.authorName,
+              text: c.text,
+              dateLabel: formatCommentDateLabel(c.createdAt),
+            }));
+        const sortDate = getPostSortDate(p);
+        const dateLabel = edEntry?.date || (sortDate !== '9999-99-99' ? sortDate : 'Sem data');
+
+        const bannerText = `Registo #${uIdx + 1} · ${dateLabel} · Publicação (${p.authorName})${p.visibility === 'private_mentions' ? ' · Privada (Mencionados)' : p.approvedForOfficialDoc ? ' · Aprovada Dossier Oficial' : ''}`;
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8);
+        const bannerLines = doc.splitTextToSize(bannerText, 174) as string[];
+        const bannerH = Math.max(7.8, bannerLines.length * 4.2 + 3.4);
+        y = ensurePageSpace(doc, y, bannerH + 22);
+        doc.setFillColor(...(p.approvedForOfficialDoc ? DEEP_NAVY : ROYAL_BLUE));
+        doc.roundedRect(14, y, 182, bannerH, 1.5, 1.5, 'F');
+        doc.setTextColor(255, 255, 255);
+        bannerLines.forEach((line, lIdx) => {
+          doc.text(line, 17, y + 5 + lIdx * 4.2);
+        });
+        y += bannerH + 4;
+
+        const postTitle = p.title?.trim() || `Publicação de ${p.authorName}`;
+        const titleLines = doc.splitTextToSize(postTitle, 180);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(10.5);
+        doc.setTextColor(...TEXT_DARK);
+        y = writeWrappedParagraphLines(doc, titleLines, 14, y, 4.8);
+        y += 1;
+
+        const formattedPostBody = formatChronologicalSlicesText(
+          p.content?.trim() || 'Sem descrição.',
+          dateLabel !== 'Sem data' ? dateLabel : undefined
         );
-        const readyPoPhotos = loadedPoImgs
-          .map((photo, pIdx) =>
-            photo ? { photo, caption: uniquePostPhotos[pIdx].caption } : null
-          )
-          .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
-        if (readyPoPhotos.length > 0) {
-          y = await renderPhotoGridPairs(doc, readyPoPhotos, y);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9);
+        doc.setTextColor(...TEXT_DARK);
+        const contentLines = doc.splitTextToSize(formattedPostBody, 178);
+        y = writeWrappedParagraphLines(doc, contentLines, 14, y, 4.4);
+        y += 2;
+
+        if (pComments.length > 0) {
+          y = ensurePageSpace(doc, y, 12);
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(8);
+          doc.setTextColor(...DEEP_NAVY);
+          doc.text(`Comentários (${pComments.length}):`, 14, y);
+          y += 4.5;
+          for (let cIdx = 0; cIdx < pComments.length; cIdx++) {
+            const c = pComments[cIdx];
+            const prefix = `${cIdx + 1}. ${c.authorName}${c.dateLabel ? ` (${c.dateLabel})` : ''}: `;
+            const commentLines = doc.splitTextToSize(`${prefix}${c.text}`, 174);
+            y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.1 + 3));
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(8.2);
+            doc.setTextColor(...TEXT_DARK);
+            y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4);
+            y += 1;
+          }
+        }
+
+        const rawPostUrls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
+        const rawPostPhotos = edEntry
+          ? edEntry.photos.map((ph) => ({ url: ph.url, caption: ph.caption || postTitle }))
+          : p.approvedForOfficialDoc || p.visibility === 'private_mentions'
+            ? rawPostUrls.map((url, pIdx) => ({
+                url,
+                caption:
+                  p.photoCaptions?.[pIdx]?.trim() ||
+                  p.title?.trim() ||
+                  formatChronologicalSlicesText(p.content) ||
+                  `Publicação de ${p.authorName}`,
+              }))
+            : [];
+        const uniquePostPhotos = claimUniquePhotos(rawPostPhotos, seenMemberPdfPhotoKeys);
+        if (uniquePostPhotos.length > 0) {
+          const loadedPoImgs = await Promise.all(
+            uniquePostPhotos.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
+          );
+          const readyPoPhotos = loadedPoImgs
+            .map((photo, pIdx) => (photo ? { photo, caption: uniquePostPhotos[pIdx].caption } : null))
+            .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
+          if (readyPoPhotos.length > 0) {
+            y = await renderPhotoGridPairs(doc, readyPoPhotos, y);
+          }
         }
       }
 
@@ -3034,283 +2976,427 @@ async function buildUnifiedHistoricalOfficialPDF(
   });
   y += 22;
 
-  // SECTION 1: Full Chronological Events (Oldest -> Newest) with Title, Description, Comments, Photos
+  // SECTION 1: UNIFIED CHRONOLOGICAL TIMELINE (Events, Stories, Documents, Uploaded Docs & Approved Posts — Oldest -> Newest, NOT grouped by category)
+  type UnifiedDossierEntry =
+    | { kind: 'event'; sortDate: string; item: FamilyEvent }
+    | { kind: 'story'; sortDate: string; item: FamilyStory }
+    | { kind: 'doc'; sortDate: string; item: FamilyDocument }
+    | { kind: 'mdoc'; sortDate: string; item: MemberUploadedDocument }
+    | { kind: 'post'; sortDate: string; item: SocialPost };
+
+  const unifiedDossierEntries: UnifiedDossierEntry[] = [
+    ...sortedEvents.map((item) => ({ kind: 'event' as const, sortDate: item.date || '9999-99-99', item })),
+    ...sortedStories.map((item) => ({ kind: 'story' as const, sortDate: item.eraOrDate || '9999-99-99', item })),
+    ...approvedDocs.map((item) => ({ kind: 'doc' as const, sortDate: item.issueDate || '9999-99-99', item })),
+    ...approvedMemberDocs.map((item) => ({ kind: 'mdoc' as const, sortDate: item.docDate || '9999-99-99', item })),
+    ...approvedPosts.map((item) => ({ kind: 'post' as const, sortDate: getPostSortDate(item), item })),
+  ].sort((a, b) => compareDateAsc(a.sortDate, b.sortDate));
+
   y = ensurePageSpace(doc, y, 22);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11.5);
   doc.setTextColor(...DEEP_NAVY);
   doc.text(
-    `1. Cronologia de Eventos & Acontecimentos (Mais Antigo -> Mais Novo · ${sortedEvents.length})`,
+    `1. Cronologia Unificada de Acontecimentos (Mais Antigo -> Mais Novo · ${unifiedDossierEntries.length})`,
     14,
     y
   );
   y += 6;
 
-  if (sortedEvents.length === 0) {
+  if (unifiedDossierEntries.length === 0) {
     doc.setFont('helvetica', 'italic');
     doc.setFontSize(9);
     doc.setTextColor(...TEXT_MUTED);
-    doc.text('Nenhum evento ou marco histórico registado até ao momento.', 14, y);
+    doc.text('Nenhum acontecimento, história, ata ou publicação registada até ao momento.', 14, y);
     y += 8;
   } else {
-    for (let idx = 0; idx < sortedEvents.length; idx++) {
-      const ev = sortedEvents[idx];
-      const edEntry = curatedEntriesMap?.get(`event:${ev.id}`);
-      const evComments = edEntry
-        ? edEntry.comments.map((c) => ({
-            authorName: c.authorName,
-            dateStr: c.dateLabel || '',
-            text: c.text,
-          }))
-        : (eventCommentsMap[ev.id] || []).map((c) => ({
-            authorName: c.authorName,
-            dateStr: formatCommentDateLabel(c.createdAt),
-            text: c.text,
-          }));
-      const evStatusLabel = ev.isHistorical
-        ? 'Marco Histórico'
-        : ev.eventStatus === 'planned'
-        ? 'Planeado'
-        : 'Realizado';
+    for (let uIdx = 0; uIdx < unifiedDossierEntries.length; uIdx++) {
+      const entry = unifiedDossierEntries[uIdx];
 
-      // Event Banner Header Bar (multi-line safe, no truncation)
-      const bannerColor: [number, number, number] = ev.isHistorical ? DEEP_NAVY : ROYAL_BLUE;
-      const metaBanner = `Evento #${idx + 1} · ${ev.date} · ${evStatusLabel} · ${ev.eventType} · ${ev.location}`;
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.2);
-      const metaBannerLines = doc.splitTextToSize(metaBanner, 174) as string[];
-      const metaBannerH = Math.max(8.2, metaBannerLines.length * 4.3 + 3.6);
+      if (entry.kind === 'event') {
+        const ev = entry.item;
+        const edEntry = curatedEntriesMap?.get(`event:${ev.id}`);
+        const evComments = edEntry
+          ? edEntry.comments.map((c) => ({ authorName: c.authorName, dateStr: c.dateLabel || '', text: c.text }))
+          : (eventCommentsMap[ev.id] || []).map((c) => ({
+              authorName: c.authorName,
+              dateStr: formatCommentDateLabel(c.createdAt),
+              text: c.text,
+            }));
+        const evStatusLabel = ev.isHistorical
+          ? 'Marco Histórico'
+          : ev.eventStatus === 'planned'
+          ? 'Planeado'
+          : 'Realizado';
 
-      y = ensurePageSpace(doc, y, metaBannerH + 26);
-      doc.setFillColor(...bannerColor);
-      doc.roundedRect(14, y, 182, metaBannerH, 1.5, 1.5, 'F');
-      doc.setTextColor(255, 255, 255);
-      metaBannerLines.forEach((line, lIdx) => {
-        doc.text(line, 17, y + 5.2 + lIdx * 4.3);
-      });
-      y += metaBannerH + 4.3;
-
-      // Event Title
-      const titleLines = doc.splitTextToSize(ev.title, 180);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(11);
-      doc.setTextColor(...TEXT_DARK);
-      y = writeWrappedParagraphLines(doc, titleLines, 14, y, 5);
-      y += 1;
-
-      // Full Event Description (formatted chronologically via @data slices, zero abbreviation)
-      const formattedEventSummary =
-        formatChronologicalSlicesText(ev.summary?.trim(), ev.date) ||
-        'Sem descrição adicional registada.';
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(9.2);
-      doc.setTextColor(...TEXT_DARK);
-      const summaryLines = doc.splitTextToSize(formattedEventSummary, 178);
-      y = writeWrappedParagraphLines(doc, summaryLines, 14, y, 4.5);
-      y += 2.5;
-
-      // Event Comments (Oldest -> Newest)
-      y = ensurePageSpace(doc, y, 14);
-      doc.setFillColor(248, 250, 252);
-      doc.setDrawColor(226, 232, 240);
-      doc.roundedRect(14, y, 182, 7, 1.2, 1.2, 'FD');
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.2);
-      doc.setTextColor(...DEEP_NAVY);
-      doc.text(`Comentários do Evento (${evComments.length})`, 17, y + 4.8);
-      y += 10.5;
-
-      if (evComments.length === 0) {
-        doc.setFont('helvetica', 'italic');
+        const bannerColor: [number, number, number] = ev.isHistorical ? DEEP_NAVY : ROYAL_BLUE;
+        const metaBanner = `Acontecimento #${uIdx + 1} · ${ev.date} · ${evStatusLabel} · ${ev.eventType} · ${ev.location}`;
+        doc.setFont('helvetica', 'bold');
         doc.setFontSize(8.2);
-        doc.setTextColor(...TEXT_MUTED);
-        doc.text('Sem comentários registados neste evento.', 17, y);
-        y += 5.5;
-      } else {
-        for (let cIdx = 0; cIdx < evComments.length; cIdx++) {
-          const c = evComments[cIdx];
-          const authorPrefix = `${cIdx + 1}. ${c.authorName}${c.dateStr ? ` (${c.dateStr})` : ''}: `;
-          const commentLines = doc.splitTextToSize(`${authorPrefix}${c.text}`, 174);
-          y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.2 + 3));
-          doc.setFont('helvetica', 'normal');
-          doc.setFontSize(8.4);
-          doc.setTextColor(...TEXT_DARK);
-          y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4.1);
-          y += 1;
-        }
-        y += 1.5;
-      }
+        const metaBannerLines = doc.splitTextToSize(metaBanner, 174) as string[];
+        const metaBannerH = Math.max(8.2, metaBannerLines.length * 4.3 + 3.6);
+        y = ensurePageSpace(doc, y, metaBannerH + 26);
+        doc.setFillColor(...bannerColor);
+        doc.roundedRect(14, y, 182, metaBannerH, 1.5, 1.5, 'F');
+        doc.setTextColor(255, 255, 255);
+        metaBannerLines.forEach((line, lIdx) => {
+          doc.text(line, 17, y + 5.2 + lIdx * 4.3);
+        });
+        y += metaBannerH + 4.3;
 
-      // Event Photographs (Rendered inline once with Captions; never repeated)
-      const rawEventInline = edEntry
-        ? edEntry.photos.map((ph) => ({
-            url: ph.url,
-            caption: ph.caption || `${ev.title} (${ev.date})`,
-          }))
-        : ev.approvedForOfficialDoc !== false
-          ? (ev.imageUrls || []).map((url, pIdx) => ({
+        const titleLines = doc.splitTextToSize(ev.title, 180);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(11);
+        doc.setTextColor(...TEXT_DARK);
+        y = writeWrappedParagraphLines(doc, titleLines, 14, y, 5);
+        y += 1;
+
+        const formattedEventSummary =
+          formatChronologicalSlicesText(ev.summary?.trim(), ev.date) || 'Sem descrição adicional registada.';
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9.2);
+        doc.setTextColor(...TEXT_DARK);
+        const summaryLines = doc.splitTextToSize(formattedEventSummary, 178);
+        y = writeWrappedParagraphLines(doc, summaryLines, 14, y, 4.5);
+        y += 2.5;
+
+        y = ensurePageSpace(doc, y, 14);
+        doc.setFillColor(248, 250, 252);
+        doc.setDrawColor(226, 232, 240);
+        doc.roundedRect(14, y, 182, 7, 1.2, 1.2, 'FD');
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8.2);
+        doc.setTextColor(...DEEP_NAVY);
+        doc.text(`Comentários do Evento (${evComments.length})`, 17, y + 4.8);
+        y += 10.5;
+
+        if (evComments.length === 0) {
+          doc.setFont('helvetica', 'italic');
+          doc.setFontSize(8.2);
+          doc.setTextColor(...TEXT_MUTED);
+          doc.text('Sem comentários registados neste evento.', 17, y);
+          y += 5.5;
+        } else {
+          for (let cIdx = 0; cIdx < evComments.length; cIdx++) {
+            const c = evComments[cIdx];
+            const authorPrefix = `${cIdx + 1}. ${c.authorName}${c.dateStr ? ` (${c.dateStr})` : ''}: `;
+            const commentLines = doc.splitTextToSize(`${authorPrefix}${c.text}`, 174);
+            y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.2 + 3));
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(8.4);
+            doc.setTextColor(...TEXT_DARK);
+            y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4.1);
+            y += 1;
+          }
+          y += 1.5;
+        }
+
+        const rawEventInline = edEntry
+          ? edEntry.photos.map((ph) => ({ url: ph.url, caption: ph.caption || `${ev.title} (${ev.date})` }))
+          : ev.approvedForOfficialDoc !== false
+            ? (ev.imageUrls || []).map((url, pIdx) => ({
+                url,
+                caption: ev.photoCaptions?.[pIdx]?.trim() || `Fotografia ${pIdx + 1} · ${ev.title} (${ev.date})`,
+              }))
+            : [];
+        const uniqueEventInline = claimUniquePhotos(rawEventInline, seenUnifiedPhotoKeys);
+        const selectedEventInline =
+          uniqueEventInline.length > maxPhotosPerItem ? uniqueEventInline.slice(0, maxPhotosPerItem) : uniqueEventInline;
+        const omittedEventPhotos = Math.max(0, uniqueEventInline.length - selectedEventInline.length);
+        if (selectedEventInline.length > 0) {
+          const loadedImgs = await Promise.all(
+            selectedEventInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
+          );
+          const readyPhotos = loadedImgs
+            .map((photo, pIdx) => (photo ? { photo, caption: selectedEventInline[pIdx].caption } : null))
+            .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
+          if (readyPhotos.length > 0) {
+            y = ensurePageSpace(doc, y, 16);
+            doc.setFont('helvetica', 'bold');
+            doc.setFontSize(8.5);
+            doc.setTextColor(...ROYAL_BLUE);
+            doc.text(
+              isOfficialDocument
+                ? `Fotografias Selecionadas (${readyPhotos.length} de ${uniqueEventInline.length} · Documento Oficial):`
+                : `Fotografias do Evento (${readyPhotos.length}):`,
+              14,
+              y
+            );
+            y += 4;
+            y = await renderPhotoGridPairs(doc, readyPhotos, y);
+          }
+          if (omittedEventPhotos > 0) {
+            y = ensurePageSpace(doc, y, 7);
+            doc.setFont('helvetica', 'italic');
+            doc.setFontSize(7.8);
+            doc.setTextColor(...TEXT_MUTED);
+            doc.text(
+              `Nota: Documento Oficial apresenta apenas as 2 primeiras fotografias (+${omittedEventPhotos} disponíveis no Dossiê Histórico Completo).`,
+              14,
+              y
+            );
+            y += 4.5;
+          }
+        }
+      } else if (entry.kind === 'story') {
+        const s = entry.item;
+        const storyMeta = [
+          `Acontecimento #${uIdx + 1}`,
+          s.eraOrDate,
+          `História (${s.category})`,
+          s.narrator ? `Narr.: ${s.narrator}` : null,
+          s.village || s.location,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8.2);
+        const storyMetaLines = doc.splitTextToSize(storyMeta, 174) as string[];
+        const storyBannerH = Math.max(8, storyMetaLines.length * 4.3 + 3.5);
+        y = ensurePageSpace(doc, y, storyBannerH + 22);
+        doc.setFillColor(88, 28, 135);
+        doc.roundedRect(14, y, 182, storyBannerH, 1.5, 1.5, 'F');
+        doc.setTextColor(255, 255, 255);
+        storyMetaLines.forEach((line, lIdx) => {
+          doc.text(line, 17, y + 5.2 + lIdx * 4.3);
+        });
+        y += storyBannerH + 4;
+
+        const sTitleLines = doc.splitTextToSize(s.title, 180);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(10.8);
+        doc.setTextColor(...TEXT_DARK);
+        y = writeWrappedParagraphLines(doc, sTitleLines, 14, y, 5);
+
+        if (s.relatedMemberNames && s.relatedMemberNames.length > 0) {
+          doc.setFont('helvetica', 'italic');
+          doc.setFontSize(8.2);
+          doc.setTextColor(88, 28, 135);
+          const relLines = doc.splitTextToSize(`Membros citados: ${s.relatedMemberNames.join(', ')}`, 178);
+          y = writeWrappedParagraphLines(doc, relLines, 14, y, 4.1);
+        }
+
+        const formattedStoryBody = formatChronologicalSlicesText(s.body || '', s.eraOrDate);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9.2);
+        doc.setTextColor(...TEXT_DARK);
+        const bodyLines = doc.splitTextToSize(formattedStoryBody, 178);
+        y = writeWrappedParagraphLines(doc, bodyLines, 14, y + 1, 4.5);
+        y += 3;
+
+        const edStoryEntry = curatedEntriesMap?.get(`story:${s.id}`);
+        const rawStoryInline = edStoryEntry
+          ? edStoryEntry.photos.map((ph) => ({ url: ph.url, caption: ph.caption?.trim() || `${s.title} (${s.eraOrDate})` }))
+          : s.approvedForOfficialDoc !== false
+            ? (s.photos || []).map((ph) => ({ url: ph.url, caption: ph.caption?.trim() || `${s.title} (${s.eraOrDate})` }))
+            : [];
+        const uniqueStoryInline = claimUniquePhotos(rawStoryInline, seenUnifiedPhotoKeys);
+        const selectedStoryInline =
+          uniqueStoryInline.length > maxPhotosPerItem ? uniqueStoryInline.slice(0, maxPhotosPerItem) : uniqueStoryInline;
+        const omittedStoryPhotos = Math.max(0, uniqueStoryInline.length - selectedStoryInline.length);
+        if (selectedStoryInline.length > 0) {
+          const loadedStoryImgs = await Promise.all(
+            selectedStoryInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
+          );
+          const readyStoryPhotos = loadedStoryImgs
+            .map((photo, pIdx) => (photo ? { photo, caption: selectedStoryInline[pIdx].caption } : null))
+            .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
+          if (readyStoryPhotos.length > 0) {
+            y = await renderPhotoGridPairs(doc, readyStoryPhotos, y);
+          }
+          if (omittedStoryPhotos > 0) {
+            y = ensurePageSpace(doc, y, 7);
+            doc.setFont('helvetica', 'italic');
+            doc.setFontSize(7.8);
+            doc.setTextColor(...TEXT_MUTED);
+            doc.text(
+              `Nota: Documento Oficial apresenta apenas as 2 primeiras fotografias (+${omittedStoryPhotos} disponíveis no Dossiê Histórico Completo).`,
+              14,
+              y
+            );
+            y += 4.5;
+          }
+        }
+      } else if (entry.kind === 'doc') {
+        const d = entry.item;
+        const docBanner = `Acontecimento #${uIdx + 1} · ${d.issueDate} · ${d.category}${d.referenceCode ? ` · Ref. ${d.referenceCode}` : ''} · Por ${d.authorName}`;
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8.2);
+        const docBannerLines = doc.splitTextToSize(docBanner, 174) as string[];
+        const docBannerH = Math.max(8, docBannerLines.length * 4.3 + 3.5);
+        y = ensurePageSpace(doc, y, docBannerH + 16);
+        doc.setFillColor(15, 76, 92);
+        doc.roundedRect(14, y, 182, docBannerH, 1.5, 1.5, 'F');
+        doc.setTextColor(255, 255, 255);
+        docBannerLines.forEach((line, lIdx) => {
+          doc.text(line, 17, y + 5.2 + lIdx * 4.3);
+        });
+        y += docBannerH + 4;
+
+        const dTitleLines = doc.splitTextToSize(d.title, 180);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(10.6);
+        doc.setTextColor(...TEXT_DARK);
+        y = writeWrappedParagraphLines(doc, dTitleLines, 14, y, 4.8);
+
+        if (d.summary) {
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(9);
+          doc.setTextColor(...TEXT_DARK);
+          const dBodyLines = doc.splitTextToSize(formatChronologicalSlicesText(d.summary, d.issueDate), 178);
+          y = writeWrappedParagraphLines(doc, dBodyLines, 14, y + 1, 4.4);
+          y += 2;
+        }
+      } else if (entry.kind === 'mdoc') {
+        const d = entry.item;
+        const mBanner = `Acontecimento #${uIdx + 1} · ${d.docDate} · Anexo (${d.category}) · ${d.uploadedByName}`;
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8.2);
+        const mBannerLines = doc.splitTextToSize(mBanner, 174) as string[];
+        const mBannerH = Math.max(8, mBannerLines.length * 4.3 + 3.5);
+        y = ensurePageSpace(doc, y, mBannerH + 16);
+        doc.setFillColor(51, 65, 85);
+        doc.roundedRect(14, y, 182, mBannerH, 1.5, 1.5, 'F');
+        doc.setTextColor(255, 255, 255);
+        mBannerLines.forEach((line, lIdx) => {
+          doc.text(line, 17, y + 5.2 + lIdx * 4.3);
+        });
+        y += mBannerH + 4;
+
+        const mTitleLines = doc.splitTextToSize(d.title, 180);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(10.4);
+        doc.setTextColor(...TEXT_DARK);
+        y = writeWrappedParagraphLines(doc, mTitleLines, 14, y, 4.8);
+
+        const mDesc = d.summary || (d.scope === 'family' ? 'Arquivo documental da família.' : `Associado a ${d.targetMemberName || 'membro'}.`);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9);
+        doc.setTextColor(...TEXT_DARK);
+        const mLines = doc.splitTextToSize(mDesc, 178);
+        y = writeWrappedParagraphLines(doc, mLines, 14, y + 1, 4.4);
+        y += 2;
+      } else {
+        const p = entry.item;
+        const edEntry = curatedEntriesMap?.get(`post:${p.id}`);
+        const pComments = edEntry
+          ? edEntry.comments.map((c) => ({ authorName: c.authorName, dateStr: c.dateLabel || '', text: c.text }))
+          : (postCommentsMap[p.id] || []).map((c) => ({
+              authorName: c.authorName,
+              dateStr: formatCommentDateLabel(c.createdAt),
+              text: c.text,
+            }));
+        const sortDate = getPostSortDate(p);
+        const dateLabel = edEntry?.date || (sortDate !== '9999-99-99' ? sortDate : 'Sem data');
+
+        const metaBanner = `Acontecimento #${uIdx + 1} · ${dateLabel} · Publicação (${p.authorName})${p.authorLocation ? ` · ${p.authorLocation}` : ''}`;
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8.2);
+        const postBannerLines = doc.splitTextToSize(metaBanner, 174) as string[];
+        const postBannerH = Math.max(8.2, postBannerLines.length * 4.3 + 3.6);
+        y = ensurePageSpace(doc, y, postBannerH + 26);
+        doc.setFillColor(15, 58, 128);
+        doc.roundedRect(14, y, 182, postBannerH, 1.5, 1.5, 'F');
+        doc.setTextColor(255, 255, 255);
+        postBannerLines.forEach((line, lIdx) => {
+          doc.text(line, 17, y + 5.2 + lIdx * 4.3);
+        });
+        y += postBannerH + 4.3;
+
+        const postTitle = p.title?.trim() || `Publicação de ${p.authorName}`;
+        const titleLines = doc.splitTextToSize(postTitle, 180);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(11);
+        doc.setTextColor(...TEXT_DARK);
+        y = writeWrappedParagraphLines(doc, titleLines, 14, y, 5);
+        y += 1;
+
+        const formattedPostBody =
+          formatChronologicalSlicesText(p.content?.trim(), dateLabel !== 'Sem data' ? dateLabel : undefined) ||
+          'Sem descrição adicional registada.';
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9.2);
+        doc.setTextColor(...TEXT_DARK);
+        const contentLines = doc.splitTextToSize(formattedPostBody, 178);
+        y = writeWrappedParagraphLines(doc, contentLines, 14, y, 4.5);
+        y += 2.5;
+
+        y = ensurePageSpace(doc, y, 14);
+        doc.setFillColor(248, 250, 252);
+        doc.setDrawColor(226, 232, 240);
+        doc.roundedRect(14, y, 182, 7, 1.2, 1.2, 'FD');
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8.2);
+        doc.setTextColor(...DEEP_NAVY);
+        doc.text(`Comentários da Publicação (${pComments.length})`, 17, y + 4.8);
+        y += 10.5;
+
+        if (pComments.length === 0) {
+          doc.setFont('helvetica', 'italic');
+          doc.setFontSize(8.2);
+          doc.setTextColor(...TEXT_MUTED);
+          doc.text('Sem comentários registados nesta publicação.', 17, y);
+          y += 5.5;
+        } else {
+          for (let cIdx = 0; cIdx < pComments.length; cIdx++) {
+            const c = pComments[cIdx];
+            const authorPrefix = `${cIdx + 1}. ${c.authorName}${c.dateStr ? ` (${c.dateStr})` : ''}: `;
+            const commentLines = doc.splitTextToSize(`${authorPrefix}${c.text}`, 174);
+            y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.2 + 3));
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(8.4);
+            doc.setTextColor(...TEXT_DARK);
+            y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4.1);
+            y += 1;
+          }
+          y += 1.5;
+        }
+
+        const postUrls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
+        const rawPostInline = edEntry
+          ? edEntry.photos.map((ph) => ({ url: ph.url, caption: ph.caption?.trim() || `${postTitle} (${dateLabel})` }))
+          : postUrls.map((url, pIdx) => ({
               url,
-              caption:
-                ev.photoCaptions?.[pIdx]?.trim() ||
-                `Fotografia ${pIdx + 1} · ${ev.title} (${ev.date})`,
-            }))
-          : [];
-      const uniqueEventInline = claimUniquePhotos(rawEventInline, seenUnifiedPhotoKeys);
-      const selectedEventInline =
-        uniqueEventInline.length > maxPhotosPerItem
-          ? uniqueEventInline.slice(0, maxPhotosPerItem)
-          : uniqueEventInline;
-      const omittedEventPhotos = Math.max(0, uniqueEventInline.length - selectedEventInline.length);
-      if (selectedEventInline.length > 0) {
-        const loadedImgs = await Promise.all(
-          selectedEventInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
-        );
-        const readyPhotos = loadedImgs
-          .map((photo, pIdx) =>
-            photo ? { photo, caption: selectedEventInline[pIdx].caption } : null
-          )
-          .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
-
-        if (readyPhotos.length > 0) {
-          y = ensurePageSpace(doc, y, 16);
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(8.5);
-          doc.setTextColor(...ROYAL_BLUE);
-          doc.text(
-            isOfficialDocument
-              ? `Fotografias Selecionadas (${readyPhotos.length} de ${uniqueEventInline.length} · Documento Oficial):`
-              : `Fotografias do Evento (${readyPhotos.length}):`,
-            14,
-            y
+              caption: p.photoCaptions?.[pIdx]?.trim() || `Fotografia ${pIdx + 1} · ${postTitle} (${dateLabel})`,
+            }));
+        const uniquePostInline = claimUniquePhotos(rawPostInline, seenUnifiedPhotoKeys);
+        const selectedPostInline =
+          uniquePostInline.length > maxPhotosPerItem ? uniquePostInline.slice(0, maxPhotosPerItem) : uniquePostInline;
+        const omittedPostPhotos = Math.max(0, uniquePostInline.length - selectedPostInline.length);
+        if (selectedPostInline.length > 0) {
+          const loadedImgs = await Promise.all(
+            selectedPostInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
           );
-          y += 4;
-          y = await renderPhotoGridPairs(doc, readyPhotos, y);
-        }
-        if (omittedEventPhotos > 0) {
-          y = ensurePageSpace(doc, y, 7);
-          doc.setFont('helvetica', 'italic');
-          doc.setFontSize(7.8);
-          doc.setTextColor(...TEXT_MUTED);
-          doc.text(
-            `Nota: Documento Oficial apresenta apenas as 2 primeiras fotografias (+${omittedEventPhotos} disponíveis no Dossiê Histórico Completo).`,
-            14,
-            y
-          );
-          y += 4.5;
-        }
-      }
-
-      // Subtle Divider Between Chronological Events
-      doc.setDrawColor(226, 232, 240);
-      doc.line(14, y, 196, y);
-      y += 6;
-    }
-  }
-
-  // SECTION 2: Family Stories & Oral Memory (Oldest -> Newest) with Narrative & Photos
-  if (sortedStories.length > 0) {
-    y = ensurePageSpace(doc, y, 26);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(11.5);
-    doc.setTextColor(...DEEP_NAVY);
-    doc.text(
-      `2. Histórias & Memória Oral da Família (Mais Antigo -> Mais Novo · ${sortedStories.length})`,
-      14,
-      y
-    );
-    y += 6;
-
-    for (let sIdx = 0; sIdx < sortedStories.length; sIdx++) {
-      const s = sortedStories[sIdx];
-      const storyMeta = [
-        `História #${sIdx + 1}`,
-        s.eraOrDate,
-        s.category,
-        s.narrator ? `Narr.: ${s.narrator}` : null,
-        s.village || s.location,
-      ]
-        .filter(Boolean)
-        .join(' · ');
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.2);
-      const storyMetaLines = doc.splitTextToSize(storyMeta, 174) as string[];
-      const storyBannerH = Math.max(8, storyMetaLines.length * 4.3 + 3.5);
-
-      y = ensurePageSpace(doc, y, storyBannerH + 22);
-      doc.setFillColor(88, 28, 135);
-      doc.roundedRect(14, y, 182, storyBannerH, 1.5, 1.5, 'F');
-      doc.setTextColor(255, 255, 255);
-      storyMetaLines.forEach((line, lIdx) => {
-        doc.text(line, 17, y + 5.2 + lIdx * 4.3);
-      });
-      y += storyBannerH + 4;
-
-      const sTitleLines = doc.splitTextToSize(s.title, 180);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(10.8);
-      doc.setTextColor(...TEXT_DARK);
-      y = writeWrappedParagraphLines(doc, sTitleLines, 14, y, 5);
-
-      if (s.relatedMemberNames && s.relatedMemberNames.length > 0) {
-        doc.setFont('helvetica', 'italic');
-        doc.setFontSize(8.2);
-        doc.setTextColor(88, 28, 135);
-        const relLines = doc.splitTextToSize(
-          `Membros citados: ${s.relatedMemberNames.join(', ')}`,
-          178
-        );
-        y = writeWrappedParagraphLines(doc, relLines, 14, y, 4.1);
-      }
-
-      const formattedStoryBody = formatChronologicalSlicesText(s.body || '', s.eraOrDate);
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(9.2);
-      doc.setTextColor(...TEXT_DARK);
-      const bodyLines = doc.splitTextToSize(formattedStoryBody, 178);
-      y = writeWrappedParagraphLines(doc, bodyLines, 14, y + 1, 4.5);
-      y += 3;
-
-      const edStoryEntry = curatedEntriesMap?.get(`story:${s.id}`);
-      const rawStoryInline = edStoryEntry
-        ? edStoryEntry.photos.map((ph) => ({
-            url: ph.url,
-            caption: ph.caption?.trim() || `${s.title} (${s.eraOrDate})`,
-          }))
-        : s.approvedForOfficialDoc !== false
-          ? (s.photos || []).map((ph) => ({
-              url: ph.url,
-              caption: ph.caption?.trim() || `${s.title} (${s.eraOrDate})`,
-            }))
-          : [];
-      const uniqueStoryInline = claimUniquePhotos(rawStoryInline, seenUnifiedPhotoKeys);
-      const selectedStoryInline =
-        uniqueStoryInline.length > maxPhotosPerItem
-          ? uniqueStoryInline.slice(0, maxPhotosPerItem)
-          : uniqueStoryInline;
-      const omittedStoryPhotos = Math.max(0, uniqueStoryInline.length - selectedStoryInline.length);
-      if (selectedStoryInline.length > 0) {
-        const loadedStoryImgs = await Promise.all(
-          selectedStoryInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
-        );
-        const readyStoryPhotos = loadedStoryImgs
-          .map((photo, pIdx) =>
-            photo ? { photo, caption: selectedStoryInline[pIdx].caption } : null
-          )
-          .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
-        if (readyStoryPhotos.length > 0) {
-          y = await renderPhotoGridPairs(doc, readyStoryPhotos, y);
-        }
-        if (omittedStoryPhotos > 0) {
-          y = ensurePageSpace(doc, y, 7);
-          doc.setFont('helvetica', 'italic');
-          doc.setFontSize(7.8);
-          doc.setTextColor(...TEXT_MUTED);
-          doc.text(
-            `Nota: Documento Oficial apresenta apenas as 2 primeiras fotografias (+${omittedStoryPhotos} disponíveis no Dossiê Histórico Completo).`,
-            14,
-            y
-          );
-          y += 4.5;
+          const readyPhotos = loadedImgs
+            .map((photo, pIdx) => (photo ? { photo, caption: selectedPostInline[pIdx].caption } : null))
+            .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
+          if (readyPhotos.length > 0) {
+            y = ensurePageSpace(doc, y, 16);
+            doc.setFont('helvetica', 'bold');
+            doc.setFontSize(8.5);
+            doc.setTextColor(...ROYAL_BLUE);
+            doc.text(
+              isOfficialDocument
+                ? `Fotografias Selecionadas (${readyPhotos.length} de ${uniquePostInline.length} · Documento Oficial):`
+                : `Fotografias da Publicação (${readyPhotos.length}):`,
+              14,
+              y
+            );
+            y += 4;
+            y = await renderPhotoGridPairs(doc, readyPhotos, y);
+          }
+          if (omittedPostPhotos > 0) {
+            y = ensurePageSpace(doc, y, 7);
+            doc.setFont('helvetica', 'italic');
+            doc.setFontSize(7.8);
+            doc.setTextColor(...TEXT_MUTED);
+            doc.text(
+              `Nota: Documento Oficial apresenta apenas as 2 primeiras fotografias (+${omittedPostPhotos} disponíveis no Dossiê Histórico Completo).`,
+              14,
+              y
+            );
+            y += 4.5;
+          }
         }
       }
 
@@ -3320,222 +3406,9 @@ async function buildUnifiedHistoricalOfficialPDF(
     }
   }
 
-  // SECTION 3: Official Minutes & Family Uploaded Documents (Oldest -> Newest)
-  if (approvedDocs.length > 0 || approvedMemberDocs.length > 0) {
-    y = ensurePageSpace(doc, y, 26);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(11.5);
-    doc.setTextColor(...DEEP_NAVY);
-    doc.text('3. Atas, Estatutos & Documentos Familiares (Mais Antigo -> Mais Novo)', 14, y);
-    y += 5;
-
-    if (approvedDocs.length > 0) {
-      autoTable(doc, {
-        startY: y,
-        head: [['Emissão', 'Ref.', 'Documento / Ata', 'Categoria', 'Resumo', 'Autor']],
-        body: approvedDocs.map((d) => [
-          d.issueDate,
-          d.referenceCode || '—',
-          d.title,
-          d.category,
-          d.summary || '—',
-          d.authorName,
-        ]),
-        styles: { fontSize: 8.2, cellPadding: 2.5 },
-        columnStyles: { 4: { cellWidth: 60 } },
-        headStyles: { fillColor: DEEP_NAVY, textColor: [255, 255, 255] },
-        margin: { left: 14, right: 14, bottom: 20 },
-      });
-      y = getLastTableY(doc, y);
-    }
-
-    if (approvedMemberDocs.length > 0) {
-      autoTable(doc, {
-        startY: y,
-        head: [['Data', 'Documento / Comprovativo', 'Categoria', 'Resumo / Notas', 'Carregado Por']],
-        body: approvedMemberDocs.map((d) => [
-          d.docDate,
-          d.title,
-          d.category,
-          d.summary || (d.scope === 'family' ? 'Arquivo da Família' : d.targetMemberName || 'Pessoal'),
-          d.uploadedByName,
-        ]),
-        styles: { fontSize: 8.2, cellPadding: 2.5 },
-        columnStyles: { 3: { cellWidth: 58 } },
-        headStyles: { fillColor: ROYAL_BLUE, textColor: [255, 255, 255] },
-        margin: { left: 14, right: 14, bottom: 20 },
-      });
-      y = getLastTableY(doc, y);
-    }
-  }
-
-  // SECTION 4: Approved Official Posts (Oldest -> Newest by referenceDate) with Title, Description, Comments, Photos
-  if (approvedPosts.length > 0) {
-    y = ensurePageSpace(doc, y, 26);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(11.5);
-    doc.setTextColor(...DEEP_NAVY);
-    doc.text(
-      `4. Publicações Aprovadas para Registo Oficial (Mais Antigo -> Mais Novo · ${approvedPosts.length})`,
-      14,
-      y
-    );
-    y += 6;
-
-    for (let idx = 0; idx < approvedPosts.length; idx++) {
-      const p = approvedPosts[idx];
-      const edEntry = curatedEntriesMap?.get(`post:${p.id}`);
-      const pComments = edEntry
-        ? edEntry.comments.map((c) => ({
-            authorName: c.authorName,
-            dateStr: c.dateLabel || '',
-            text: c.text,
-          }))
-        : (postCommentsMap[p.id] || []).map((c) => ({
-            authorName: c.authorName,
-            dateStr: formatCommentDateLabel(c.createdAt),
-            text: c.text,
-          }));
-      const sortDate = getPostSortDate(p);
-      const dateLabel = edEntry?.date || (sortDate !== '9999-99-99' ? sortDate : 'Sem data');
-
-      // Post Banner Header Bar (multi-line safe, no truncation)
-      const metaBanner = `Publicação #${idx + 1} · ${dateLabel} · ${p.authorName}${p.authorLocation ? ` · ${p.authorLocation}` : ''}`;
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.2);
-      const postBannerLines = doc.splitTextToSize(metaBanner, 174) as string[];
-      const postBannerH = Math.max(8.2, postBannerLines.length * 4.3 + 3.6);
-
-      y = ensurePageSpace(doc, y, postBannerH + 26);
-      doc.setFillColor(15, 58, 128);
-      doc.roundedRect(14, y, 182, postBannerH, 1.5, 1.5, 'F');
-      doc.setTextColor(255, 255, 255);
-      postBannerLines.forEach((line, lIdx) => {
-        doc.text(line, 17, y + 5.2 + lIdx * 4.3);
-      });
-      y += postBannerH + 4.3;
-
-      // Post Title
-      const postTitle = p.title?.trim() || `Publicação de ${p.authorName}`;
-      const titleLines = doc.splitTextToSize(postTitle, 180);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(11);
-      doc.setTextColor(...TEXT_DARK);
-      y = writeWrappedParagraphLines(doc, titleLines, 14, y, 5);
-      y += 1;
-
-      // Full Post Description (formatted chronologically via @data slices, zero abbreviation)
-      const formattedPostBody =
-        formatChronologicalSlicesText(
-          p.content?.trim(),
-          dateLabel !== 'Sem data' ? dateLabel : undefined
-        ) || 'Sem descrição adicional registada.';
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(9.2);
-      doc.setTextColor(...TEXT_DARK);
-      const contentLines = doc.splitTextToSize(formattedPostBody, 178);
-      y = writeWrappedParagraphLines(doc, contentLines, 14, y, 4.5);
-      y += 2.5;
-
-      // Post Comments (Oldest -> Newest)
-      y = ensurePageSpace(doc, y, 14);
-      doc.setFillColor(248, 250, 252);
-      doc.setDrawColor(226, 232, 240);
-      doc.roundedRect(14, y, 182, 7, 1.2, 1.2, 'FD');
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.2);
-      doc.setTextColor(...DEEP_NAVY);
-      doc.text(`Comentários da Publicação (${pComments.length})`, 17, y + 4.8);
-      y += 10.5;
-
-      if (pComments.length === 0) {
-        doc.setFont('helvetica', 'italic');
-        doc.setFontSize(8.2);
-        doc.setTextColor(...TEXT_MUTED);
-        doc.text('Sem comentários registados nesta publicação.', 17, y);
-        y += 5.5;
-      } else {
-        for (let cIdx = 0; cIdx < pComments.length; cIdx++) {
-          const c = pComments[cIdx];
-          const authorPrefix = `${cIdx + 1}. ${c.authorName}${c.dateStr ? ` (${c.dateStr})` : ''}: `;
-          const commentLines = doc.splitTextToSize(`${authorPrefix}${c.text}`, 174);
-          y = ensurePageSpace(doc, y, Math.min(20, commentLines.length * 4.2 + 3));
-          doc.setFont('helvetica', 'normal');
-          doc.setFontSize(8.4);
-          doc.setTextColor(...TEXT_DARK);
-          y = writeWrappedParagraphLines(doc, commentLines, 17, y, 4.1);
-          y += 1;
-        }
-        y += 1.5;
-      }
-
-      // Inline Photographs & Captions (deduplicated globally across dossier)
-      const postUrls = p.imageUrls?.length ? p.imageUrls : p.imageUrl ? [p.imageUrl] : [];
-      const rawPostInline = edEntry
-        ? edEntry.photos.map((ph) => ({
-            url: ph.url,
-            caption: ph.caption?.trim() || `${postTitle} (${dateLabel})`,
-          }))
-        : postUrls.map((url, pIdx) => ({
-            url,
-            caption:
-              p.photoCaptions?.[pIdx]?.trim() ||
-              `Fotografia ${pIdx + 1} · ${postTitle} (${dateLabel})`,
-          }));
-      const uniquePostInline = claimUniquePhotos(rawPostInline, seenUnifiedPhotoKeys);
-      const selectedPostInline =
-        uniquePostInline.length > maxPhotosPerItem
-          ? uniquePostInline.slice(0, maxPhotosPerItem)
-          : uniquePostInline;
-      const omittedPostPhotos = Math.max(0, uniquePostInline.length - selectedPostInline.length);
-      if (selectedPostInline.length > 0) {
-        const loadedImgs = await Promise.all(
-          selectedPostInline.map((ph) => fetchImageAsJpegDataUrl(ph.url).catch(() => null))
-        );
-        const readyPhotos = loadedImgs
-          .map((photo, pIdx) =>
-            photo ? { photo, caption: selectedPostInline[pIdx].caption } : null
-          )
-          .filter((item): item is { photo: LoadedPdfImage; caption: string } => item !== null);
-
-        if (readyPhotos.length > 0) {
-          y = ensurePageSpace(doc, y, 16);
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(8.5);
-          doc.setTextColor(...ROYAL_BLUE);
-          doc.text(
-            isOfficialDocument
-              ? `Fotografias Selecionadas (${readyPhotos.length} de ${uniquePostInline.length} · Documento Oficial):`
-              : `Fotografias da Publicação (${readyPhotos.length}):`,
-            14,
-            y
-          );
-          y += 4;
-          y = await renderPhotoGridPairs(doc, readyPhotos, y);
-        }
-        if (omittedPostPhotos > 0) {
-          y = ensurePageSpace(doc, y, 7);
-          doc.setFont('helvetica', 'italic');
-          doc.setFontSize(7.8);
-          doc.setTextColor(...TEXT_MUTED);
-          doc.text(
-            `Nota: Documento Oficial apresenta apenas as 2 primeiras fotografias (+${omittedPostPhotos} disponíveis no Dossiê Histórico Completo).`,
-            14,
-            y
-          );
-          y += 4.5;
-        }
-      }
-
-      doc.setDrawColor(226, 232, 240);
-      doc.line(14, y, 196, y);
-      y += 6;
-    }
-  }
-
-  // SECTION 5: Family Members, Genealogical Tree & Direct Relations (Parents, Siblings, Children & Grandchildren)
+  // SECTION 2: Family Members, Genealogical Tree & Direct Relations (Parents, Siblings, Children & Grandchildren)
   const uniqueMembers = deduplicateFamilyMembers(options.members || []);
-  let nextSectionNumber = 5;
+  let nextSectionNumber = 2;
   if (uniqueMembers.length > 0) {
     const memberAvatars = await preloadMemberAvatarMap(uniqueMembers);
     const generationGroups = organizeMembersByGeneration(uniqueMembers);
@@ -3545,7 +3418,7 @@ async function buildUnifiedHistoricalOfficialPDF(
     doc.setFontSize(11.5);
     doc.setTextColor(...DEEP_NAVY);
     doc.text(
-      `5. Árvore Genealógica, Membros & Relações Familiares (${uniqueMembers.length} membros · ${generationGroups.length} gerações)`,
+      `${nextSectionNumber}. Árvore Genealógica, Membros & Relações Familiares (${uniqueMembers.length} membros · ${generationGroups.length} gerações)`,
       14,
       y
     );
@@ -3611,7 +3484,7 @@ async function buildUnifiedHistoricalOfficialPDF(
       });
       y = getLastTableY(doc, y);
     }
-    nextSectionNumber = 6;
+    nextSectionNumber += 1;
   }
 
   // Standalone Approved Photo Documents not already shown inside Events, Stories, or Posts

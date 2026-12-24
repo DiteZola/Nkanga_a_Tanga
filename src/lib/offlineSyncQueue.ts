@@ -781,10 +781,10 @@ async function confirmOpOnServer(op: OfflineReplayOperation): Promise<boolean> {
       return !snap.exists();
     }
     if (!snap.exists()) return false;
-    if (op.opType === 'set') {
+    if (op.opType === 'set' && !op.merge) {
       return true;
     }
-    // For update ops, verify all scalar payload fields match server state before confirming
+    // For update or merge:true set ops, verify scalar payload fields match server state before confirming
     const remoteData = snap.data() || {};
     const entries = Object.entries(op.payload || {});
     if (entries.length === 0) return false;
@@ -1044,6 +1044,19 @@ export async function replayOfflineMutationsNow(): Promise<number> {
 
   const activeRemaining = replayOps.filter((op) => !op.failedPermanent).length;
 
+  if (typeof window !== 'undefined' && (syncedCount > 0 || errorCount > 0)) {
+    window.dispatchEvent(
+      new CustomEvent('nkanga-sync-completed', {
+        detail: {
+          syncedCount,
+          errorCount,
+          remaining: activeRemaining,
+          lastError: lastErrorMsg ? lastErrorMsg.slice(0, 160) : undefined,
+        },
+      })
+    );
+  }
+
   if (syncedCount > 0) {
     lastSyncedAtValue = recordLastSyncedNow();
     emitSyncToast(
@@ -1053,11 +1066,6 @@ export async function replayOfflineMutationsNow(): Promise<number> {
         : `${syncedCount} registo(s) guardado(s) no Firebase. ${activeRemaining} ainda protegido(s) na fila.`,
       activeRemaining === 0 ? 'synced' : 'queued'
     );
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('nkanga-sync-completed', { detail: { syncedCount, remaining: activeRemaining } })
-      );
-    }
   } else if (isWeakNetworkValue && activeRemaining > 0) {
     emitSyncToast(
       'Rede fraca — dados protegidos na fila',
@@ -1325,17 +1333,20 @@ function ensureGlobalSyncListeners() {
     if (document.visibilityState === 'visible') {
       tryAutoSync();
     } else {
-      // Flush compact backup mirror synchronously & kick off IDB flush before backgrounding
+      // Flush compact backup mirror synchronously & kick off IDB + snapshot flushes before backgrounding
       writeReplayBackupSync(replayOps);
       void flushOfflineReplayPersistence();
+      void flushOfflineSnapshotWrites();
     }
   });
   window.addEventListener('pagehide', () => {
     writeReplayBackupSync(replayOps);
     void flushOfflineReplayPersistence();
+    void flushOfflineSnapshotWrites();
   });
   window.addEventListener('beforeunload', () => {
     writeReplayBackupSync(replayOps);
+    void flushOfflineSnapshotWrites();
   });
   window.addEventListener('focus', tryAutoSync);
 
@@ -1407,6 +1418,7 @@ export async function fastCommit<T>(
     silentToast?: boolean;
     toastOnSuccess?: boolean;
     fallbackReplay?: Omit<OfflineReplayOperation, 'id' | 'createdAt'>;
+    fallbackReplays?: Array<Omit<OfflineReplayOperation, 'id' | 'createdAt'>>;
   }
 ): Promise<void> {
   ensureGlobalSyncListeners();
@@ -1428,42 +1440,66 @@ export async function fastCommit<T>(
   queueItems = pruneQueueItems([newItem, ...queueItems]);
   persistQueue();
 
-  // Immediately enroll fallbackReplay with the SAME ID before touching the network
-  // so even closing the tab 100ms after Save on weak internet never loses data.
-  let enrolledReplayId: string | null = null;
-  if (options?.fallbackReplay) {
-    enrolledReplayId = enqueueOfflineReplay(options.fallbackReplay, {
+  // Immediately enroll ALL fallback replay ops (single or batch) BEFORE touching the network
+  // so closing the tab or losing signal 50ms after Save NEVER loses any record.
+  const allFallbackOps: Array<Omit<OfflineReplayOperation, 'id' | 'createdAt'>> = [];
+  if (options?.fallbackReplays && options.fallbackReplays.length > 0) {
+    allFallbackOps.push(...options.fallbackReplays);
+  } else if (options?.fallbackReplay) {
+    allFallbackOps.push(options.fallbackReplay);
+  }
+
+  const enrolledReplayIds: string[] = [];
+  allFallbackOps.forEach((op, idx) => {
+    const enrolledId = enqueueOfflineReplay(op, {
       silentToast: true,
-      existingItemId: itemId,
+      ...(idx === 0 ? { existingItemId: itemId } : {}),
       skipAutoSync: online,
     });
-  }
+    enrolledReplayIds.push(enrolledId);
+    if (idx > 0) {
+      inFlightFastCommitIds.add(enrolledId);
+    }
+  });
 
   inFlightFastCommitIds.add(itemId);
   notify();
 
-  const confirmSettledSuccess = () => {
+  const clearEnrolledInFlight = () => {
     inFlightFastCommitIds.delete(itemId);
-    if (enrolledReplayId) {
-      removeReplayOpConfirmed(enrolledReplayId);
-      enrolledReplayId = null;
+    for (const rId of enrolledReplayIds) {
+      inFlightFastCommitIds.delete(rId);
     }
+  };
+
+  const confirmSettledSuccess = () => {
+    clearEnrolledInFlight();
+    for (const rId of enrolledReplayIds) {
+      removeReplayOpConfirmed(rId);
+      if (rId !== itemId) {
+        updateItemStatus(rId, 'synced');
+      }
+    }
+    enrolledReplayIds.length = 0;
     lastSyncedAtValue = recordLastSyncedNow();
     updateItemStatus(itemId, 'synced');
   };
 
   const handleSettledError = (err: unknown, wasOfflineOrTimedOut: boolean) => {
-    inFlightFastCommitIds.delete(itemId);
+    clearEnrolledInFlight();
     const msg = err instanceof Error ? err.message : String(err);
     const isTransient = isTransientNetworkError(err) || (typeof navigator !== 'undefined' && !navigator.onLine);
     if (isTransient) {
       isWeakNetworkValue = true;
       updateItemStatus(itemId, 'pending');
-      if (enrolledReplayId) {
-        updateReplayOpMetadata(enrolledReplayId, {
+      for (const rId of enrolledReplayIds) {
+        updateReplayOpMetadata(rId, {
           failedPermanent: false,
           lastError: msg.slice(0, 160),
         });
+        if (rId !== itemId) {
+          updateItemStatus(rId, 'pending');
+        }
       }
       scheduleAutoSync(2000);
       return { treatedAsPending: true, msg };
@@ -1472,11 +1508,14 @@ export async function fastCommit<T>(
       /permission|insufficient/i.test(msg) && !auth.currentUser
         ? 'Sessão offline precisa de autenticação online para gravar no servidor.'
         : msg.slice(0, 140);
-    if (enrolledReplayId) {
-      updateReplayOpMetadata(enrolledReplayId, {
+    for (const rId of enrolledReplayIds) {
+      updateReplayOpMetadata(rId, {
         failedPermanent: true,
         lastError: friendlyMsg.slice(0, 160),
       });
+      if (rId !== itemId) {
+        updateItemStatus(rId, 'error', friendlyMsg.slice(0, 180));
+      }
     }
     updateItemStatus(itemId, 'error', friendlyMsg.slice(0, 180));
     if (wasOfflineOrTimedOut) {

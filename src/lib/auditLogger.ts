@@ -319,13 +319,28 @@ export async function recordAuditLog(
   }
 
   try {
-    await setDoc(doc(db, 'securityAuditLogs', auditId), {
-      ...payload,
-      createdAt: serverTimestamp(),
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    await Promise.race([
+      setDoc(doc(db, 'securityAuditLogs', auditId), {
+        ...payload,
+        createdAt: serverTimestamp(),
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('audit_write_timeout')), 8000);
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
     });
-  } catch {
-    // Non-blocking audit logging; if transient network drop occurred, queue for auto-sync
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isPermDenied =
+      /permission[-_ ]denied|insufficient permissions/i.test(msg) ||
+      (typeof err === 'object' &&
+        err !== null &&
+        'code' in err &&
+        String((err as { code?: unknown }).code || '') === 'permission-denied');
+    // Queue on ANY transient / weak-network / timeout failure (even if navigator.onLine is true)
+    if (!isPermDenied) {
       enqueueOfflineReplay(
         {
           label: `Auditoria: ${cleanAction}`,
@@ -340,3 +355,32 @@ export async function recordAuditLog(
     }
   }
 }
+
+/**
+ * Emits a durable audit entry when an offline sync batch finishes or hits permanent failures.
+ */
+export function recordSyncBatchAudit(
+  actor: AuditActor | null | undefined,
+  syncedCount: number,
+  errorCount: number,
+  remainingCount: number,
+  lastError?: string
+): void {
+  if (!actor?.uid || (syncedCount <= 0 && errorCount <= 0)) return;
+  const action = errorCount > 0 ? 'OFFLINE_SYNC_ERRO' : 'OFFLINE_SYNC_CONCLUIDA';
+  const details =
+    errorCount > 0
+      ? `Sincronização offline: ${syncedCount} guardado(s), ${errorCount} falha(s), ${remainingCount} pendente(s).${lastError ? ` Erro: ${lastError.slice(0, 140)}` : ''}`
+      : `Sincronização offline concluída: ${syncedCount} registo(s) confirmado(s) no Firebase.${remainingCount > 0 ? ` (${remainingCount} ainda na fila)` : ''}`;
+  void recordAuditLog(actor, action, details, undefined, {
+    category: 'sincronizacao',
+    severity: errorCount > 0 ? 'critical' : 'info',
+    targetType: 'sync_queue',
+    metadata: {
+      syncedCount,
+      errorCount,
+      remainingCount,
+    },
+  });
+}
+

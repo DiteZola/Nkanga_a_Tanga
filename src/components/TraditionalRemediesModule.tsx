@@ -223,30 +223,6 @@ export const TraditionalRemediesModule: React.FC<TraditionalRemediesModuleProps>
         createdByName: safeAuthor,
       };
 
-      const isLiveOnline =
-        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
-      if (!isLiveOnline) {
-        enqueueOfflineReplay({
-          label: `Nova doença "${cleanName}"`,
-          collectionName: 'traditionalDiseases',
-          docId: diseaseId,
-          opType: 'set',
-          payload: plainPayload,
-          timestampFields: ['createdAt', 'updatedAt'],
-        });
-      } else {
-        const now = serverTimestamp();
-        await fastCommit(
-          `Registo da doença "${cleanName}"`,
-          `traditionalDiseases/${diseaseId}`,
-          setDoc(doc(db, 'traditionalDiseases', diseaseId), {
-            ...plainPayload,
-            createdAt: now,
-            updatedAt: now,
-          })
-        );
-      }
-
       applyOptimisticCollectionCache<TraditionalDisease>('traditionalDiseases', (prev) => [
         {
           id: diseaseId,
@@ -262,6 +238,33 @@ export const TraditionalRemediesModule: React.FC<TraditionalRemediesModuleProps>
         ...prev.filter((d) => d.id !== diseaseId),
       ]);
 
+      const diseaseReplay = {
+        label: `Nova doença "${cleanName}"`,
+        collectionName: 'traditionalDiseases' as const,
+        docId: diseaseId,
+        opType: 'set' as const,
+        payload: plainPayload,
+        timestampFields: ['createdAt', 'updatedAt'],
+      };
+
+      const isLiveOnline =
+        typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
+      if (!isLiveOnline) {
+        enqueueOfflineReplay(diseaseReplay);
+      } else {
+        const now = serverTimestamp();
+        await fastCommit(
+          `Registo da doença "${cleanName}"`,
+          `traditionalDiseases/${diseaseId}`,
+          setDoc(doc(db, 'traditionalDiseases', diseaseId), {
+            ...plainPayload,
+            createdAt: now,
+            updatedAt: now,
+          }),
+          { fallbackReplay: diseaseReplay }
+        );
+      }
+
       void recordAuditLog(
         { uid: currentUid, displayName: safeAuthor, role: userRole },
         'CRIAR_DOENCA_TRADICIONAL',
@@ -276,8 +279,13 @@ export const TraditionalRemediesModule: React.FC<TraditionalRemediesModuleProps>
       setNewDiseaseDesc('');
       setSuccessMsg(`Doença "${cleanName}" adicionada e selecionada.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Não foi possível registar a doença.');
-      handleFirestoreError(err, OperationType.CREATE, 'traditionalDiseases');
+      console.error('Erro ao registar doença:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      setErrorMsg(
+        /permission|insufficient/i.test(errMsg)
+          ? 'Permissão recusada ao registar a doença.'
+          : 'Não foi possível registar a doença.'
+      );
     } finally {
       setSavingDisease(false);
     }
@@ -348,40 +356,6 @@ export const TraditionalRemediesModule: React.FC<TraditionalRemediesModuleProps>
           photoUrl: finalPhotoUrl || '',
         };
 
-        if (!isLiveOnline) {
-          enqueueOfflineReplay({
-            label: `Edição da receita "${cleanTitle}"`,
-            collectionName: 'traditionalRemedies',
-            docId: editingRemedy.id,
-            opType: 'update',
-            payload: {
-              ...plainUpdate,
-              diseaseId: rDiseaseId ? rDiseaseId : '__deleteField__',
-              originOrSource: cleanOrigin ? cleanOrigin : '__deleteField__',
-              notes: cleanNotes ? cleanNotes : '__deleteField__',
-              photoUrl: finalPhotoUrl ? finalPhotoUrl : '__deleteField__',
-            },
-            timestampFields: ['updatedAt'],
-          });
-        } else {
-          await fastCommit(
-            `Atualização da receita "${cleanTitle}"`,
-            `traditionalRemedies/${editingRemedy.id}`,
-            updateDoc(doc(db, 'traditionalRemedies', editingRemedy.id), {
-              title: cleanTitle,
-              diseaseId: rDiseaseId ? rDiseaseId : deleteField(),
-              diseaseName: resolvedDiseaseName,
-              ingredients: cleanIngredients,
-              preparation: cleanPreparation,
-              dosage: cleanDosage,
-              originOrSource: cleanOrigin ? cleanOrigin : deleteField(),
-              notes: cleanNotes ? cleanNotes : deleteField(),
-              photoUrl: finalPhotoUrl ? finalPhotoUrl : deleteField(),
-              updatedAt: serverTimestamp(),
-            })
-          );
-        }
-
         applyOptimisticCollectionCache<TraditionalRemedy>('traditionalRemedies', (prev) =>
           prev.map((item) =>
             item.id === editingRemedy.id
@@ -401,6 +375,43 @@ export const TraditionalRemediesModule: React.FC<TraditionalRemediesModuleProps>
               : item
           )
         );
+
+        const remedyUpdateReplay = {
+          label: `Edição da receita "${cleanTitle}"`,
+          collectionName: 'traditionalRemedies' as const,
+          docId: editingRemedy.id,
+          opType: 'update' as const,
+          payload: {
+            ...plainUpdate,
+            diseaseId: rDiseaseId ? rDiseaseId : '__deleteField__',
+            originOrSource: cleanOrigin ? cleanOrigin : '__deleteField__',
+            notes: cleanNotes ? cleanNotes : '__deleteField__',
+            photoUrl: finalPhotoUrl ? finalPhotoUrl : '__deleteField__',
+          },
+          timestampFields: ['updatedAt'],
+        };
+
+        if (!isLiveOnline) {
+          enqueueOfflineReplay(remedyUpdateReplay);
+        } else {
+          await fastCommit(
+            `Atualização da receita "${cleanTitle}"`,
+            `traditionalRemedies/${editingRemedy.id}`,
+            updateDoc(doc(db, 'traditionalRemedies', editingRemedy.id), {
+              title: cleanTitle,
+              diseaseId: rDiseaseId ? rDiseaseId : deleteField(),
+              diseaseName: resolvedDiseaseName,
+              ingredients: cleanIngredients,
+              preparation: cleanPreparation,
+              dosage: cleanDosage,
+              originOrSource: cleanOrigin ? cleanOrigin : deleteField(),
+              notes: cleanNotes ? cleanNotes : deleteField(),
+              photoUrl: finalPhotoUrl ? finalPhotoUrl : deleteField(),
+              updatedAt: serverTimestamp(),
+            }),
+            { fallbackReplay: remedyUpdateReplay }
+          );
+        }
 
         if (viewingRemedy?.id === editingRemedy.id) {
           setViewingRemedy({
@@ -441,28 +452,6 @@ export const TraditionalRemediesModule: React.FC<TraditionalRemediesModuleProps>
           authorName: safeAuthor,
         };
 
-        if (!isLiveOnline) {
-          enqueueOfflineReplay({
-            label: `Nova receita "${cleanTitle}"`,
-            collectionName: 'traditionalRemedies',
-            docId: remedyId,
-            opType: 'set',
-            payload: createPayload,
-            timestampFields: ['createdAt', 'updatedAt'],
-          });
-        } else {
-          const now = serverTimestamp();
-          await fastCommit(
-            `Registo da receita "${cleanTitle}"`,
-            `traditionalRemedies/${remedyId}`,
-            setDoc(doc(db, 'traditionalRemedies', remedyId), {
-              ...createPayload,
-              createdAt: now,
-              updatedAt: now,
-            })
-          );
-        }
-
         applyOptimisticCollectionCache<TraditionalRemedy>('traditionalRemedies', (prev) => [
           {
             id: remedyId,
@@ -484,6 +473,31 @@ export const TraditionalRemediesModule: React.FC<TraditionalRemediesModuleProps>
           ...prev.filter((item) => item.id !== remedyId),
         ]);
 
+        const remedyCreateReplay = {
+          label: `Nova receita "${cleanTitle}"`,
+          collectionName: 'traditionalRemedies' as const,
+          docId: remedyId,
+          opType: 'set' as const,
+          payload: createPayload,
+          timestampFields: ['createdAt', 'updatedAt'],
+        };
+
+        if (!isLiveOnline) {
+          enqueueOfflineReplay(remedyCreateReplay);
+        } else {
+          const now = serverTimestamp();
+          await fastCommit(
+            `Registo da receita "${cleanTitle}"`,
+            `traditionalRemedies/${remedyId}`,
+            setDoc(doc(db, 'traditionalRemedies', remedyId), {
+              ...createPayload,
+              createdAt: now,
+              updatedAt: now,
+            }),
+            { fallbackReplay: remedyCreateReplay }
+          );
+        }
+
         void recordAuditLog(
           { uid: currentUid, displayName: safeAuthor, role: userRole },
           'CRIAR_RECEITA_TRADICIONAL',
@@ -495,8 +509,13 @@ export const TraditionalRemediesModule: React.FC<TraditionalRemediesModuleProps>
 
       setModalOpen(false);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Não foi possível guardar a receita.');
-      handleFirestoreError(err, OperationType.WRITE, 'traditionalRemedies');
+      console.error('Erro ao guardar receita:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      setErrorMsg(
+        /permission|insufficient/i.test(errMsg)
+          ? 'Permissão recusada ao guardar a receita.'
+          : 'Não foi possível guardar a receita.'
+      );
     } finally {
       setSaving(false);
     }
@@ -508,26 +527,28 @@ export const TraditionalRemediesModule: React.FC<TraditionalRemediesModuleProps>
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
+      applyOptimisticCollectionCache<TraditionalRemedy>('traditionalRemedies', (prev) =>
+        prev.filter((item) => item.id !== remedy.id)
+      );
+      const delReplay = {
+        label: `Remoção da receita "${remedy.title}"`,
+        collectionName: 'traditionalRemedies' as const,
+        docId: remedy.id,
+        opType: 'delete' as const,
+        payload: {},
+      };
       const isLiveOnline =
         typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
       if (!isLiveOnline) {
-        enqueueOfflineReplay({
-          label: `Remoção da receita "${remedy.title}"`,
-          collectionName: 'traditionalRemedies',
-          docId: remedy.id,
-          opType: 'delete',
-          payload: {},
-        });
+        enqueueOfflineReplay(delReplay);
       } else {
         await fastCommit(
           `Remoção da receita "${remedy.title}"`,
           `traditionalRemedies/${remedy.id}`,
-          deleteDoc(doc(db, 'traditionalRemedies', remedy.id))
+          deleteDoc(doc(db, 'traditionalRemedies', remedy.id)),
+          { fallbackReplay: delReplay }
         );
       }
-      applyOptimisticCollectionCache<TraditionalRemedy>('traditionalRemedies', (prev) =>
-        prev.filter((item) => item.id !== remedy.id)
-      );
       if (viewingRemedy?.id === remedy.id) {
         setViewingRemedy(null);
       }
@@ -539,8 +560,8 @@ export const TraditionalRemediesModule: React.FC<TraditionalRemediesModuleProps>
       );
       setSuccessMsg(`Receita "${remedy.title}" removida.`);
     } catch (err) {
+      console.error('Erro ao remover receita:', err);
       setErrorMsg('Não foi possível remover esta receita tradicional.');
-      handleFirestoreError(err, OperationType.DELETE, `traditionalRemedies/${remedy.id}`);
     }
   };
 

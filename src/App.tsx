@@ -97,7 +97,7 @@ import {
   overlayPendingReplayOps,
   syncPendingWritesNow,
 } from './lib/offlineSyncQueue';
-import { recordAuditLog } from './lib/auditLogger';
+import { recordAuditLog, recordSyncBatchAudit } from './lib/auditLogger';
 import {
   claimOrUpdateUsernameIndex,
   isUsernameAvailable,
@@ -927,94 +927,94 @@ function FamilyPlatformApp() {
         case 'members': {
           const next = readOfflineSnapshot<FamilyMember[]>('members');
           if (next) {
-            setMembers(deduplicateFamilyMembers(next));
+            setMembers(deduplicateFamilyMembers(overlayPendingReplayOps('members', next)));
             setMembersLoaded(true);
           }
           break;
         }
         case 'posts': {
           const next = readOfflineSnapshot<SocialPost[]>('posts');
-          if (next) setPosts(next);
+          if (next) setPosts(overlayPendingReplayOps('posts', next));
           break;
         }
         case 'pendingPosts': {
           const next = readOfflineSnapshot<PendingPost[]>('pendingPosts');
-          if (next) setPendingPosts(next);
+          if (next) setPendingPosts(overlayPendingReplayOps('pendingPosts', next));
           break;
         }
         case 'contributions': {
           const next = readOfflineSnapshot<Contribution[]>('contributions');
-          if (next) setContributions(next);
+          if (next) setContributions(overlayPendingReplayOps('contributions', next));
           break;
         }
         case 'expenses': {
           const next = readOfflineSnapshot<Expense[]>('expenses');
-          if (next) setExpenses(next);
+          if (next) setExpenses(overlayPendingReplayOps('expenses', next));
           break;
         }
         case 'loans': {
           const next = readOfflineSnapshot<FamilyLoan[]>('loans');
-          if (next) setLoans(next);
+          if (next) setLoans(overlayPendingReplayOps('loans', next));
           break;
         }
         case 'enterprises': {
           const next = readOfflineSnapshot<FamilyEnterprise[]>('enterprises');
-          if (next) setEnterprises(next);
+          if (next) setEnterprises(overlayPendingReplayOps('enterprises', next));
           break;
         }
         case 'events': {
           const next = readOfflineSnapshot<FamilyEvent[]>('events');
-          if (next) setEvents(next);
+          if (next) setEvents(overlayPendingReplayOps('events', next));
           break;
         }
         case 'stories': {
           const next = readOfflineSnapshot<FamilyStory[]>('stories');
-          if (next) setStories(next);
+          if (next) setStories(overlayPendingReplayOps('stories', next));
           break;
         }
         case 'documents': {
           const next = readOfflineSnapshot<FamilyDocument[]>('documents');
-          if (next) setDocuments(next);
+          if (next) setDocuments(overlayPendingReplayOps('documents', next));
           break;
         }
         case 'memberDocuments': {
           const next = readOfflineSnapshot<MemberUploadedDocument[]>('memberDocuments');
-          if (next) setMemberDocuments(next);
+          if (next) setMemberDocuments(overlayPendingReplayOps('memberDocuments', next));
           break;
         }
         case 'kinshipAssertions': {
           const next = readOfflineSnapshot<KinshipAssertion[]>('kinshipAssertions');
-          if (next) setKinshipAssertions(next);
+          if (next) setKinshipAssertions(overlayPendingReplayOps('kinshipAssertions', next));
           break;
         }
         case 'communications': {
           const next = readOfflineSnapshot<FamilyCommunication[]>('communications');
-          if (next) setCommunications(next);
+          if (next) setCommunications(overlayPendingReplayOps('communications', next));
           break;
         }
         case 'fileDownloadRequests': {
           const next = readOfflineSnapshot<FileDownloadRequest[]>('fileDownloadRequests');
-          if (next) setFileRequests(next);
+          if (next) setFileRequests(overlayPendingReplayOps('fileDownloadRequests', next));
           break;
         }
         case 'deathReports': {
           const next = readOfflineSnapshot<DeathReport[]>('deathReports');
-          if (next) setDeathReports(next);
+          if (next) setDeathReports(overlayPendingReplayOps('deathReports', next));
           break;
         }
         case 'passwordSupportRequests': {
           const next = readOfflineSnapshot<PasswordSupportRequest[]>('passwordSupportRequests');
-          if (next) setPasswordRequests(next);
+          if (next) setPasswordRequests(overlayPendingReplayOps('passwordSupportRequests', next));
           break;
         }
         case 'traditionalDiseases': {
           const next = readOfflineSnapshot<TraditionalDisease[]>('traditionalDiseases');
-          if (next) setTraditionalDiseases(next);
+          if (next) setTraditionalDiseases(overlayPendingReplayOps('traditionalDiseases', next));
           break;
         }
         case 'traditionalRemedies': {
           const next = readOfflineSnapshot<TraditionalRemedy[]>('traditionalRemedies');
-          if (next) setTraditionalRemedies(next);
+          if (next) setTraditionalRemedies(overlayPendingReplayOps('traditionalRemedies', next));
           break;
         }
         case 'familySettings': {
@@ -1120,6 +1120,32 @@ function FamilyPlatformApp() {
       clearTimeout(timer);
     };
   }, [authReady, firebaseUser, isDeviceOnline]);
+
+  // Capture permanent offline sync batch errors in the system audit trail
+  useEffect(() => {
+    const onSyncDone = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          syncedCount?: number;
+          errorCount?: number;
+          remaining?: number;
+          lastError?: string;
+        }>
+      ).detail;
+      if (!detail || !detail.errorCount) return;
+      const actor = userAccount || offlineAccount;
+      if (!actor || actor.status !== 'active') return;
+      recordSyncBatchAudit(
+        { uid: actor.uid, displayName: actor.displayName, role: actor.role },
+        detail.syncedCount || 0,
+        detail.errorCount,
+        detail.remaining || 0,
+        detail.lastError
+      );
+    };
+    window.addEventListener('nkanga-sync-completed', onSyncDone);
+    return () => window.removeEventListener('nkanga-sync-completed', onSyncDone);
+  }, [userAccount, offlineAccount]);
 
   // Log authenticated session start (online or offline vault) once per active user
   useEffect(() => {
@@ -1502,7 +1528,7 @@ function FamilyPlatformApp() {
         query(
           collection(db, 'contributions'),
           where('familyId', '==', FAMILY_ID),
-          limit(200)
+          limit(1000)
         ),
         (snap) => {
           const list = overlayPendingReplayOps(
@@ -1522,7 +1548,7 @@ function FamilyPlatformApp() {
       );
 
       unsubExpenses = onSnapshot(
-        query(collection(db, 'expenses'), where('familyId', '==', FAMILY_ID), limit(200)),
+        query(collection(db, 'expenses'), where('familyId', '==', FAMILY_ID), limit(1000)),
         (snap) => {
           const list = overlayPendingReplayOps(
             'expenses',
@@ -1541,7 +1567,7 @@ function FamilyPlatformApp() {
       );
 
       unsubLoans = onSnapshot(
-        query(collection(db, 'loans'), where('familyId', '==', FAMILY_ID), limit(200)),
+        query(collection(db, 'loans'), where('familyId', '==', FAMILY_ID), limit(1000)),
         (snap) => {
           const list = overlayPendingReplayOps(
             'loans',
@@ -1560,7 +1586,7 @@ function FamilyPlatformApp() {
       );
 
       unsubEnts = onSnapshot(
-        query(collection(db, 'enterprises'), where('familyId', '==', FAMILY_ID), limit(100)),
+        query(collection(db, 'enterprises'), where('familyId', '==', FAMILY_ID), limit(300)),
         (snap) => {
           const list = overlayPendingReplayOps(
             'enterprises',
@@ -1579,7 +1605,7 @@ function FamilyPlatformApp() {
       );
 
       unsubDocs = onSnapshot(
-        query(collection(db, 'documents'), where('familyId', '==', FAMILY_ID), limit(150)),
+        query(collection(db, 'documents'), where('familyId', '==', FAMILY_ID), limit(300)),
         (snap) => {
           const list = overlayPendingReplayOps(
             'documents',
@@ -1598,7 +1624,7 @@ function FamilyPlatformApp() {
       );
 
       unsubStories = onSnapshot(
-        query(collection(db, 'stories'), where('familyId', '==', FAMILY_ID), limit(150)),
+        query(collection(db, 'stories'), where('familyId', '==', FAMILY_ID), limit(300)),
         (snap) => {
           const list = overlayPendingReplayOps(
             'stories',
@@ -2416,6 +2442,8 @@ function FamilyPlatformApp() {
               enterprises={enterprises}
               events={events}
               posts={posts}
+              stories={stories}
+              remedies={traditionalRemedies}
               directory={directory}
               currentUser={activeAccount}
               canEditSettings={isPrivilegedManager}
