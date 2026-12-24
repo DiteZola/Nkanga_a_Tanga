@@ -64,6 +64,11 @@ export const OfflineIndicator: React.FC = () => {
     syncState,
     lastSyncedAt,
     pendingCount,
+    batchTotal,
+    batchDone,
+    progressPercent,
+    currentItemLabel,
+    isWeakNetwork,
     toast,
     dismissToast,
   } = useSyncQueue();
@@ -470,9 +475,12 @@ export const OfflineIndicator: React.FC = () => {
               ) : (
                 <>
                   <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-blue-300" />
-                  <span className="leading-snug">
-                    A sincronizar automaticamente{' '}
-                    {pendingCount > 0 ? `${pendingCount} registo(s)` : 'dados'} em segundo plano...
+                  <span className="leading-snug tabular-nums">
+                    {isWeakNetwork && pendingCount > 0
+                      ? `Rede fraca · ${pendingCount} protegido(s) na fila`
+                      : batchTotal > 0
+                      ? `A guardar no Firebase: ${batchDone}/${batchTotal} · faltam ${pendingCount}`
+                      : `A sincronizar ${pendingCount > 0 ? `${pendingCount} registo(s)` : 'dados'}...`}
                   </span>
                 </>
               )}
@@ -501,6 +509,40 @@ export const OfflineIndicator: React.FC = () => {
               </button>
             </div>
           </div>
+
+          {(pendingCount > 0 || batchTotal > 0 || syncState === 'syncing') && (
+            <div className="mt-2 space-y-1">
+              {isOnline && currentItemLabel && (
+                <p className="text-[10px] text-blue-200/90 truncate pl-6">
+                  {currentItemLabel}
+                </p>
+              )}
+              <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
+                <div
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={batchTotal > 0 ? progressPercent : pendingCount === 0 ? 100 : 8}
+                  className={`h-full rounded-full transition-[width] duration-300 ease-out ${
+                    !isOnline || isWeakNetwork
+                      ? 'bg-amber-400'
+                      : pendingCount === 0 && batchTotal > 0
+                      ? 'bg-emerald-400'
+                      : 'bg-cyan-400'
+                  }`}
+                  style={{
+                    width: `${
+                      batchTotal > 0
+                        ? Math.max(pendingCount === 0 ? 100 : 6, progressPercent)
+                        : syncState === 'syncing'
+                        ? 30
+                        : 8
+                    }%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
         </div>
       )}
         </div>

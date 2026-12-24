@@ -72,6 +72,7 @@ import {
   buildTreasuryKpiSparklines,
 } from '../lib/treasuryChartUtils';
 import { ComparativeWaveSparkline } from './TreasuryWaveCharts';
+import { buildAlternatingEventSequence } from '../lib/eventShowcase';
 
 interface DashboardHomeProps {
   settings: FamilySettings;
@@ -154,6 +155,10 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
     .reduce((sum, e) => sum + e.amountAOA, 0);
   const treasuryBalance = confirmedIn - totalOut;
   const activeEnterprises = enterprises.filter((e) => e.status === 'active').length;
+  const uniqueCountries = useMemo(
+    () => new Set(members.map((m) => (m.country || '').trim()).filter(Boolean)).size,
+    [members]
+  );
 
   const memberWaveSeries = useMemo(
     () => buildMemberGrowthWaveSeries(members),
@@ -289,18 +294,65 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
       ? familyShowcaseMembers[showcaseIdx % familyShowcaseMembers.length]
       : null;
 
-  // Upcoming & Planned Future Events for "Nossos Eventos"
-  const plannedFutureEvents = useMemo(() => {
+  // Alternating Institutional Block: Informações da Família <-> Nossa Missão
+  const [infoSlide, setInfoSlide] = useState<'info' | 'mission'>('info');
+  const [infoPaused, setInfoPaused] = useState(false);
+
+  useEffect(() => {
+    if (infoPaused) return;
+    const timer = window.setInterval(() => {
+      setInfoSlide((prev) => (prev === 'info' ? 'mission' : 'info'));
+    }, 5500);
+    return () => window.clearInterval(timer);
+  }, [infoPaused]);
+
+  // Visible Future & Past Events for alternating "Nossos Eventos" showcase
+  const { plannedFutureEvents, pastVisibleEvents } = useMemo(() => {
     const todayIso = new Date().toISOString().slice(0, 10);
-    return events
-      .filter((ev) => isEventVisibleToViewer(ev, privacyViewer))
-      .filter(
-        (ev) =>
-          ev.eventStatus === 'planned' ||
-          (!ev.isHistorical && ev.date >= todayIso && ev.eventStatus !== 'cancelled')
-      )
-      .sort((a, b) => a.date.localeCompare(b.date));
+    const visible = events.filter((ev) => isEventVisibleToViewer(ev, privacyViewer));
+    const future: FamilyEvent[] = [];
+    const past: FamilyEvent[] = [];
+
+    for (const ev of visible) {
+      if (ev.eventStatus === 'cancelled') continue;
+      const isFuture =
+        ev.eventStatus === 'planned' || (!ev.isHistorical && ev.date >= todayIso);
+      if (isFuture) {
+        future.push(ev);
+      } else {
+        past.push(ev);
+      }
+    }
+
+    future.sort((a, b) => a.date.localeCompare(b.date));
+    past.sort((a, b) => b.date.localeCompare(a.date));
+    return { plannedFutureEvents: future, pastVisibleEvents: past };
   }, [events, privacyViewer]);
+
+  const alternatingEventsSequence = useMemo(
+    () => buildAlternatingEventSequence(plannedFutureEvents, pastVisibleEvents),
+    [plannedFutureEvents, pastVisibleEvents]
+  );
+
+  const [eventShowcaseIdx, setEventShowcaseIdx] = useState(0);
+  const [eventShowcasePaused, setEventShowcasePaused] = useState(false);
+
+  useEffect(() => {
+    if (alternatingEventsSequence.length <= 1) {
+      setEventShowcaseIdx(0);
+      return;
+    }
+    if (eventShowcasePaused) return;
+    const timer = window.setInterval(() => {
+      setEventShowcaseIdx((prev) => (prev + 1) % alternatingEventsSequence.length);
+    }, 4200);
+    return () => window.clearInterval(timer);
+  }, [alternatingEventsSequence.length, eventShowcasePaused]);
+
+  const activeEventShowcase =
+    alternatingEventsSequence.length > 0
+      ? alternatingEventsSequence[eventShowcaseIdx % alternatingEventsSequence.length]
+      : null;
 
   // Check current user's reaction state on visible feed posts
   useEffect(() => {
@@ -569,10 +621,14 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
           </div>
         </HeroCarousel>
 
-        {/* Right Institutional Info & Mission */}
-        <div className="xl:col-span-4 flex flex-col gap-5">
-          <div className="bg-white border border-[#DCE6F5] rounded-2xl p-6 flex-1">
-            <div className="flex items-center justify-between gap-2 mb-4">
+        {/* Right Institutional Info & Mission — Single Compact Animated Alternating Card */}
+        <div
+          className="xl:col-span-4 flex flex-col"
+          onMouseEnter={() => setInfoPaused(true)}
+          onMouseLeave={() => setInfoPaused(false)}
+        >
+          <div className="bg-white border border-[#DCE6F5] rounded-2xl p-5 flex-1 flex flex-col justify-between relative overflow-hidden min-h-[210px]">
+            <div className="flex items-center justify-between gap-2 mb-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="w-9 h-9 rounded-full overflow-hidden border border-[#F4B400] bg-white shrink-0">
                   <FamilyImage
@@ -582,44 +638,111 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                     className="w-full h-full object-cover"
                   />
                 </div>
-                <h2 className="text-base font-bold text-[#0A2E6E] truncate">
-                  Informações da Família
-                </h2>
+                <div className="min-w-0">
+                  <h2
+                    key={`title_${infoSlide}`}
+                    className="animate-family-swap text-base font-bold text-[#0A2E6E] truncate"
+                  >
+                    {infoSlide === 'info' ? 'Informações da Família' : 'Nossa Missão'}
+                  </h2>
+                  <p className="text-[10.5px] font-medium text-slate-500 truncate">
+                    {infoSlide === 'info'
+                      ? 'Identidade & origem institucional'
+                      : 'Propósito & valores comuns'}
+                  </p>
+                </div>
               </div>
-              {canEditSettings && (
-                <button
-                  type="button"
-                  onClick={() => onNavigate('definicoes')}
-                  aria-label="Editar informações da família"
-                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-[#155EEF] transition-colors shrink-0"
+              <div className="flex items-center gap-1 shrink-0">
+                {canEditSettings && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('definicoes')}
+                    aria-label="Editar informações da família"
+                    className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-[#155EEF] transition-colors shrink-0"
+                  >
+                    <Pencil className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex-1 flex flex-col justify-center">
+              {infoSlide === 'info' ? (
+                <dl key="slide_info" className="animate-family-swap space-y-2.5 text-sm">
+                  <div className="flex items-center justify-between py-1 border-b border-slate-100 gap-2">
+                    <dt className="text-slate-500">Nome da Família</dt>
+                    <dd className="font-semibold text-slate-900 text-right">{settings.familyName}</dd>
+                  </div>
+                  <div className="flex items-center justify-between py-1 border-b border-slate-100 gap-2">
+                    <dt className="text-slate-500">Aldeia</dt>
+                    <dd className="font-semibold text-slate-900 text-right">{settings.village}</dd>
+                  </div>
+                  <div className="flex items-center justify-between py-1 border-b border-slate-100 gap-2">
+                    <dt className="text-slate-500">Região</dt>
+                    <dd className="font-semibold text-slate-900 text-right">{settings.region}</dd>
+                  </div>
+                  <div className="flex items-center justify-between py-1 gap-2">
+                    <dt className="text-slate-500">País</dt>
+                    <dd className="font-semibold text-slate-900 text-right">{settings.country}</dd>
+                  </div>
+                </dl>
+              ) : (
+                <div
+                  key="slide_mission"
+                  className="animate-family-swap rounded-xl bg-[#F8FAFF] border border-[#DCE6F5] p-4 space-y-2"
                 >
-                  <Pencil className="w-4 h-4" />
-                </button>
+                  <p className="text-sm text-slate-700 leading-relaxed">{settings.mission}</p>
+                  {settings.motto && (
+                    <p className="text-xs font-semibold text-[#155EEF] italic">
+                      “{settings.motto}”
+                    </p>
+                  )}
+                </div>
               )}
             </div>
-            <dl className="space-y-3 text-sm">
-              <div className="flex items-center justify-between py-1.5 border-b border-slate-100 gap-2">
-                <dt className="text-slate-500">Nome da Família</dt>
-                <dd className="font-semibold text-slate-900 text-right">{settings.familyName}</dd>
-              </div>
-              <div className="flex items-center justify-between py-1.5 border-b border-slate-100 gap-2">
-                <dt className="text-slate-500">Aldeia</dt>
-                <dd className="font-semibold text-slate-900 text-right">{settings.village}</dd>
-              </div>
-              <div className="flex items-center justify-between py-1.5 border-b border-slate-100 gap-2">
-                <dt className="text-slate-500">Região</dt>
-                <dd className="font-semibold text-slate-900 text-right">{settings.region}</dd>
-              </div>
-              <div className="flex items-center justify-between py-1.5 gap-2">
-                <dt className="text-slate-500">País</dt>
-                <dd className="font-semibold text-slate-900 text-right">{settings.country}</dd>
-              </div>
-            </dl>
-          </div>
 
-          <div className="bg-white border border-[#DCE6F5] rounded-2xl p-6 relative overflow-hidden">
-            <h2 className="text-base font-bold text-[#0A2E6E] mb-2">Nossa Missão</h2>
-            <p className="text-sm text-slate-600 leading-relaxed">{settings.mission}</p>
+            <div className="mt-4 pt-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5" role="tablist" aria-label="Alternar informações da família e missão">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={infoSlide === 'info'}
+                  onClick={() => setInfoSlide('info')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${
+                    infoSlide === 'info'
+                      ? 'bg-[#0A2E6E] text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  Informações
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={infoSlide === 'mission'}
+                  onClick={() => setInfoSlide('mission')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${
+                    infoSlide === 'mission'
+                      ? 'bg-[#0A2E6E] text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  Missão
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span
+                  className={`h-1.5 rounded-full transition-all duration-300 ${
+                    infoSlide === 'info' ? 'w-5 bg-[#155EEF]' : 'w-1.5 bg-slate-300'
+                  }`}
+                />
+                <span
+                  className={`h-1.5 rounded-full transition-all duration-300 ${
+                    infoSlide === 'mission' ? 'w-5 bg-[#F4B400]' : 'w-1.5 bg-slate-300'
+                  }`}
+                />
+              </div>
+            </div>
             <div className="absolute inset-x-0 bottom-0 h-1.5 bg-gradient-to-r from-[#0A2E6E] via-[#F4B400] to-[#155EEF]" />
           </div>
         </div>
@@ -627,116 +750,165 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
 
       {/* Live Family KPI Summary Strip (Core Family Members Only) */}
       {isCoreFamilyMember && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-          <div className="bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow">
-            <div className="p-3.5 pb-2">
-              <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-                <span>Membros Registados</span>
-                <Users className="w-4 h-4 text-[#155EEF]" />
-              </div>
-              <p className="mt-1.5 text-2xl font-bold text-[#0A2E6E] tabular-nums">
-                {members.length}
-              </p>
-              <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
-                {angolaCount} em Angola · {diasporaCount} na Diáspora
-              </p>
-            </div>
-            <ComparativeWaveSparkline
-              series={[
-                { label: 'Total', values: memberWaveSeries.total, color: '#00E5FF' },
-                { label: 'Angola', values: memberWaveSeries.angola, color: '#00F5A0' },
-                { label: 'Diáspora', values: memberWaveSeries.diaspora, color: '#FFD000', dashed: true },
-              ]}
-              height={74}
-              ariaLabel="Comparação de membros: Total, Angola e Diáspora"
-            />
-          </div>
-
-          <div className="bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow">
-            <div className="p-3.5 pb-2">
-              <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-                <span>Presença Global</span>
-                <Globe className="w-4 h-4 text-emerald-600" />
-              </div>
-              <p className="mt-1.5 text-2xl font-bold text-[#0A2E6E] tabular-nums">
-                {new Set(members.map((m) => m.country)).size} Países
-              </p>
-              <p className="mt-0.5 text-[11px] text-slate-500">
-                Angola & Comunidade Exterior
-              </p>
-            </div>
-            <ComparativeWaveSparkline
-              series={[
-                { label: 'Países', values: memberWaveSeries.countries, color: '#00F5A0' },
-                { label: 'Diáspora', values: memberWaveSeries.diaspora, color: '#FFD000' },
-                { label: 'Angola', values: memberWaveSeries.angola, color: '#00E5FF', dashed: true },
-              ]}
-              height={74}
-              ariaLabel="Comparação de presença global: Países, Diáspora e Angola"
-            />
-          </div>
-
-          <div className="bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow">
-            <div className="p-3.5 pb-2">
-              <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-                <span>Saldo Caixa Familiar</span>
-                <Landmark className="w-4 h-4 text-[#F4B400]" />
-              </div>
-              {currentUser?.treasuryAccessRevoked && currentUser.role !== 'super_admin' ? (
-                <>
-                  <p className="mt-1.5 text-sm font-bold text-amber-800">
-                    Visualização Revogada
-                  </p>
-                  <p className="mt-0.5 text-[11px] text-slate-500">
-                    Restaurada ao retomar contribuições na Caixa.
-                  </p>
-                </>
-              ) : (
-                <>
-                  <p className="mt-1.5 text-xl sm:text-2xl font-bold text-[#0A2E6E] tabular-nums break-words">
-                    {formatAOA(treasuryBalance)}
-                  </p>
-                  <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
-                    Entradas: {formatAOA(confirmedIn)} · Gastos: {formatAOA(totalOut)}
-                  </p>
-                </>
-              )}
-            </div>
-            {!(currentUser?.treasuryAccessRevoked && currentUser.role !== 'super_admin') && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5">
+          {/* Consolidated Card: Membros Registados + Presença Global + Empresas & Eventos (Wave Chart as Background) */}
+          <div className="lg:col-span-8 relative bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow">
+            {/* Full-bleed transparent comparative wave chart behind metrics */}
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 pointer-events-none opacity-90"
+            >
               <ComparativeWaveSparkline
                 series={[
-                  { label: 'Saldo', values: treasuryWaveSeries.balance, color: '#00E5FF' },
-                  { label: 'Entradas', values: treasuryWaveSeries.totalIn, color: '#00F5A0' },
-                  { label: 'Despesas', values: treasuryWaveSeries.totalOut, color: '#FF3D71' },
+                  { label: 'Membros', values: memberWaveSeries.total, color: '#155EEF' },
+                  { label: 'Países', values: memberWaveSeries.countries, color: '#059669' },
+                  { label: 'Empresas', values: activityWaveSeries.enterprises, color: '#D97706', dashed: true },
+                  { label: 'Eventos', values: activityWaveSeries.events, color: '#7C3AED' },
                 ]}
-                height={74}
-                ariaLabel="Comparação financeira: Saldo, Entradas e Despesas"
+                height={148}
+                fillContainer
+                showLegend={false}
+                ariaLabel="Fundo comparativo: Membros Registados, Presença Global, Empresas e Eventos"
               />
-            )}
+            </div>
+
+            <div className="relative z-10 p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-extrabold uppercase tracking-wide text-[#0A2E6E] [text-shadow:0_1px_4px_rgba(255,255,255,0.95)]">
+                  Panorama da Família
+                </h3>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] font-bold bg-transparent px-2 py-0.5 rounded-md border border-slate-300/75 [text-shadow:0_1px_3px_rgba(255,255,255,0.95)]">
+                  <span className="inline-flex items-center gap-1 text-[#155EEF]">
+                    <span className="w-2 h-2 rounded-full bg-[#155EEF]" />
+                    Membros
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-emerald-700">
+                    <span className="w-2 h-2 rounded-full bg-[#059669]" />
+                    Países
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-amber-700">
+                    <span className="w-2 h-2 rounded-full bg-[#D97706]" />
+                    Empresas
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-purple-700">
+                    <span className="w-2 h-2 rounded-full bg-[#7C3AED]" />
+                    Eventos
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                {/* 1. Membros Registados — Transparente com borda Azul Real */}
+                <div className="rounded-xl border border-blue-400/75 hover:border-blue-500 bg-transparent px-3 py-2 flex flex-col justify-between transition-colors [text-shadow:0_1px_4px_rgba(255,255,255,0.95)]">
+                  <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-[#155EEF]">
+                    <span>Membros Registados</span>
+                    <Users className="w-3.5 h-3.5 text-[#155EEF] shrink-0" />
+                  </div>
+                  <p className="mt-0.5 text-xl font-extrabold text-[#0A2E6E] tabular-nums">
+                    {members.length}
+                  </p>
+                  <p className="text-[10.5px] font-semibold text-blue-950/90 tabular-nums truncate">
+                    {angolaCount} Angola · {diasporaCount} Diáspora
+                  </p>
+                </div>
+
+                {/* 2. Presença Global — Transparente com borda Verde Esmeralda */}
+                <div className="rounded-xl border border-emerald-400/75 hover:border-emerald-500 bg-transparent px-3 py-2 flex flex-col justify-between transition-colors [text-shadow:0_1px_4px_rgba(255,255,255,0.95)]">
+                  <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-emerald-700">
+                    <span>Presença Global</span>
+                    <Globe className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+                  </div>
+                  <p className="mt-0.5 text-xl font-extrabold text-emerald-950 tabular-nums">
+                    {uniqueCountries} {uniqueCountries === 1 ? 'País' : 'Países'}
+                  </p>
+                  <p className="text-[10.5px] font-semibold text-emerald-950/90 truncate">
+                    Angola & Comunidade Exterior
+                  </p>
+                </div>
+
+                {/* 3. Empresas & Eventos — Transparente com borda Roxo Violeta */}
+                <div className="rounded-xl border border-purple-400/75 hover:border-purple-500 bg-transparent px-3 py-2 flex flex-col justify-between transition-colors [text-shadow:0_1px_4px_rgba(255,255,255,0.95)]">
+                  <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-purple-700">
+                    <span>Empresas & Eventos</span>
+                    <Building2 className="w-3.5 h-3.5 text-[#7C3AED] shrink-0" />
+                  </div>
+                  <div className="mt-0.5 flex items-baseline gap-2 flex-wrap">
+                    <span className="text-xl font-extrabold text-amber-700 tabular-nums">
+                      {activeEnterprises}
+                    </span>
+                    <span className="text-[11px] font-bold text-amber-800">
+                      {activeEnterprises === 1 ? 'emp.' : 'emps.'}
+                    </span>
+                    <span className="text-slate-500">·</span>
+                    <span className="text-xl font-extrabold text-purple-950 tabular-nums">
+                      {events.length}
+                    </span>
+                    <span className="text-[11px] font-bold text-purple-700">
+                      {events.length === 1 ? 'ev.' : 'evs.'}
+                    </span>
+                  </div>
+                  <p className="text-[10.5px] font-semibold text-purple-950/90 truncate">
+                    Iniciativas & registos históricos
+                  </p>
+                </div>
+              </div>
+            </div>
           </div>
 
-          <div className="bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow">
-            <div className="p-3.5 pb-2">
-              <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-                <span>Empresas & Eventos</span>
-                <Building2 className="w-4 h-4 text-[#155EEF]" />
+          {/* Standalone Financial KPI Card: Saldo Caixa Familiar (Wave Chart as Background) */}
+          <div className="lg:col-span-4 relative bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow">
+            {!(currentUser?.treasuryAccessRevoked && currentUser.role !== 'super_admin') && (
+              <div
+                aria-hidden="true"
+                className="absolute inset-0 pointer-events-none opacity-90"
+              >
+                <ComparativeWaveSparkline
+                  series={[
+                    { label: 'Saldo', values: treasuryWaveSeries.balance, color: '#0099EE' },
+                    { label: 'Entradas', values: treasuryWaveSeries.totalIn, color: '#00B871' },
+                    { label: 'Despesas', values: treasuryWaveSeries.totalOut, color: '#E11D48' },
+                  ]}
+                  height={148}
+                  fillContainer
+                  showLegend={false}
+                  ariaLabel="Fundo comparativo financeiro: Saldo, Entradas e Despesas"
+                />
               </div>
-              <p className="mt-1.5 text-2xl font-bold text-[#0A2E6E] tabular-nums">
-                {activeEnterprises} Empresas
-              </p>
-              <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
-                {events.length} registos históricos e eventos
-              </p>
+            )}
+
+            <div className="relative z-10 p-3.5 h-full flex flex-col justify-between gap-2 [text-shadow:0_1px_4px_rgba(255,255,255,0.95)]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-extrabold uppercase tracking-wide text-[#0A2E6E]">
+                  Saldo Caixa Familiar
+                </span>
+                <Landmark className="w-4 h-4 text-[#0099EE] shrink-0" />
+              </div>
+              {currentUser?.treasuryAccessRevoked && currentUser.role !== 'super_admin' ? (
+                <div className="bg-amber-50/90 border border-amber-200 rounded-xl p-2.5 [text-shadow:none]">
+                  <p className="text-sm font-bold text-amber-800">
+                    Visualização Revogada
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-600">
+                    Restaurada ao retomar contribuições na Caixa.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <p className="text-2xl font-extrabold text-[#0A2E6E] tabular-nums break-words">
+                    {formatAOA(treasuryBalance)}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-bold bg-transparent px-2 py-0.5 rounded-md border border-slate-300/75 w-fit tabular-nums">
+                    <span className="text-emerald-700">
+                      Entr.: {formatAOA(confirmedIn)}
+                    </span>
+                    <span className="text-slate-400">·</span>
+                    <span className="text-rose-600">
+                      Gastos: {formatAOA(totalOut)}
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
-            <ComparativeWaveSparkline
-              series={[
-                { label: 'Total', values: activityWaveSeries.combined, color: '#00E5FF' },
-                { label: 'Eventos', values: activityWaveSeries.events, color: '#C06CFF' },
-                { label: 'Empresas', values: activityWaveSeries.enterprises, color: '#FFD000', dashed: true },
-              ]}
-              height={74}
-              ariaLabel="Comparação de empresas, eventos e total"
-            />
           </div>
         </div>
       )}
@@ -851,79 +1023,152 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
           </div>
         </div>
 
-        {/* Card 2: Nossos Eventos (Planned Future Events with Dates & Locations) */}
-        <div className="bg-white border border-[#DCE6F5] rounded-2xl p-5 flex flex-col justify-between gap-4">
+        {/* Card 2: Nossos Eventos (Smooth Alternating Showcase: 2–4 Past Events -> 1 Future Event) */}
+        <div
+          className="bg-white border border-[#DCE6F5] rounded-2xl p-5 flex flex-col justify-between gap-4"
+          onMouseEnter={() => setEventShowcasePaused(true)}
+          onMouseLeave={() => setEventShowcasePaused(false)}
+        >
           <div className="flex items-start justify-between gap-3">
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-3 min-w-0">
               <div className="w-10 h-10 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
                 <Calendar className="w-5 h-5" />
               </div>
-              <div>
+              <div className="min-w-0">
                 <h3 className="font-bold text-[#0A2E6E] text-base">Nossos Eventos</h3>
-                <p className="text-xs text-slate-500 tabular-nums">
-                  {plannedFutureEvents.length === 0
-                    ? 'Agenda de eventos futuros'
-                    : `${plannedFutureEvents.length} ${
-                        plannedFutureEvents.length === 1
-                          ? 'evento planeado / futuro'
-                          : 'eventos planeados / futuros'
-                      }`}
+                <p className="text-xs text-slate-500 tabular-nums truncate">
+                  {pastVisibleEvents.length} {pastVisibleEvents.length === 1 ? 'passado' : 'passados'} ·{' '}
+                  {plannedFutureEvents.length} {plannedFutureEvents.length === 1 ? 'futuro' : 'futuros'}
                 </p>
               </div>
             </div>
 
-            {isCoreFamilyMember && (
-              <button
-                type="button"
-                onClick={() =>
-                  onPlanFutureEvent ? onPlanFutureEvent() : onNavigate('eventos')
-                }
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs font-bold hover:bg-[#E0A300] transition-colors shrink-0 whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Planear Evento</span>
-              </button>
-            )}
+            <div className="flex items-center gap-1.5 shrink-0">
+              {alternatingEventsSequence.length > 1 && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEventShowcaseIdx(
+                        (prev) =>
+                          (prev - 1 + alternatingEventsSequence.length) %
+                          alternatingEventsSequence.length
+                      )
+                    }
+                    aria-label="Evento anterior"
+                    className="p-1.5 rounded-lg border border-[#DCE6F5] text-[#0A2E6E] hover:bg-[#F2F6FC] transition-colors"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEventShowcaseIdx((prev) => (prev + 1) % alternatingEventsSequence.length)
+                    }
+                    aria-label="Próximo evento"
+                    className="p-1.5 rounded-lg border border-[#DCE6F5] text-[#0A2E6E] hover:bg-[#F2F6FC] transition-colors"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+              {isCoreFamilyMember && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onPlanFutureEvent ? onPlanFutureEvent() : onNavigate('eventos')
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs font-bold hover:bg-[#E0A300] transition-colors shrink-0 whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Planear</span>
+                </button>
+              )}
+            </div>
           </div>
 
-          {plannedFutureEvents.length === 0 ? (
-            <div className="p-4 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] text-xs text-slate-600 leading-relaxed">
-              Ainda não há eventos futuros planeados. Clique em{' '}
-              <strong>Planear Evento</strong> para definir data, hora e local do próximo encontro familiar.
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {plannedFutureEvents.slice(0, 3).map((ev) => (
+          {activeEventShowcase ? (() => {
+            const ev = activeEventShowcase.event;
+            const isFuture = activeEventShowcase.kind === 'future';
+            const thumb = ev.imageUrls && ev.imageUrls.length > 0 ? ev.imageUrls[0] : '';
+            return (
+              <div
+                key={`${eventShowcaseIdx}_${ev.id}`}
+                className={`animate-family-swap p-3.5 rounded-xl border flex items-center gap-3.5 ${
+                  isFuture
+                    ? 'bg-emerald-50/65 border-emerald-200/90'
+                    : 'bg-[#F2F6FC] border-[#DCE6F5]'
+                }`}
+              >
                 <div
-                  key={ev.id}
-                  className="p-3 rounded-xl bg-emerald-50/50 border border-emerald-200/80 flex items-start justify-between gap-3"
+                  className={`w-14 h-14 rounded-xl overflow-hidden flex items-center justify-center shrink-0 border-2 ${
+                    isFuture
+                      ? 'bg-emerald-100/80 border-emerald-400 text-emerald-700'
+                      : 'bg-white border-[#155EEF]/35 text-[#0A2E6E]'
+                  }`}
                 >
-                  <div className="min-w-0">
-                    <p className="text-xs font-bold text-[#0A2E6E] truncate">{ev.title}</p>
-                    <p className="text-[11px] text-slate-600 flex items-center gap-1 truncate mt-0.5">
-                      <MapPin className="w-3 h-3 text-emerald-700 shrink-0" />
-                      <span className="truncate">{ev.location}</span>
-                    </p>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <span className="inline-block font-mono text-[11px] font-bold text-emerald-800 bg-white border border-emerald-200 px-2 py-0.5 rounded tabular-nums">
-                      {ev.date}
-                    </span>
-                    {ev.plannedTime && (
-                      <span className="block text-[10px] font-mono text-slate-500 mt-0.5 tabular-nums">
-                        {ev.plannedTime}
-                      </span>
-                    )}
-                  </div>
+                  {thumb ? (
+                    <FamilyImage
+                      src={thumb}
+                      alt={ev.title}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <Calendar className="w-6 h-6" />
+                  )}
                 </div>
-              ))}
+
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wide ${
+                        isFuture
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-[#0A2E6E] text-white'
+                      }`}
+                    >
+                      {isFuture ? 'Evento Futuro' : 'Evento Passado'}
+                    </span>
+                    <span
+                      className={`font-mono text-[10.5px] font-bold tabular-nums px-1.5 py-0.5 rounded bg-white border ${
+                        isFuture
+                          ? 'text-emerald-800 border-emerald-200'
+                          : 'text-[#0A2E6E] border-[#DCE6F5]'
+                      }`}
+                    >
+                      {ev.date}
+                      {ev.plannedTime ? ` · ${ev.plannedTime}` : ''}
+                    </span>
+                  </div>
+                  <p className="text-sm font-bold text-[#0A2E6E] truncate">{ev.title}</p>
+                  <p className="text-[11px] text-slate-600 flex items-center gap-1 truncate">
+                    <MapPin
+                      className={`w-3 h-3 shrink-0 ${
+                        isFuture ? 'text-emerald-700' : 'text-[#155EEF]'
+                      }`}
+                    />
+                    <span className="truncate">{ev.location || settings.village}</span>
+                  </p>
+                </div>
+              </div>
+            );
+          })() : (
+            <div className="p-4 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] text-xs text-slate-600 leading-relaxed">
+              Ainda não há eventos registados. Clique em <strong>Planear</strong> para agendar o próximo encontro familiar.
             </div>
           )}
 
           <div className="flex items-center justify-between gap-2 pt-1">
-            <span className="text-[11px] text-slate-500 tabular-nums">
-              {events.length} registos totais
-            </span>
+            {alternatingEventsSequence.length > 1 ? (
+              <span className="text-[11px] text-slate-500 tabular-nums">
+                {(eventShowcaseIdx % alternatingEventsSequence.length) + 1} de{' '}
+                {alternatingEventsSequence.length}
+              </span>
+            ) : (
+              <span className="text-[11px] text-slate-500 tabular-nums">
+                {events.length} registos totais
+              </span>
+            )}
             <button
               type="button"
               onClick={() => onNavigate('eventos')}

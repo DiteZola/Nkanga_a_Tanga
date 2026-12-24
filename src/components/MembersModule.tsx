@@ -977,7 +977,17 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
           setDoc(doc(db, 'kinshipAssertions', kinId), {
             ...kinPayload,
             createdAt: serverTimestamp(),
-          })
+          }),
+          {
+            fallbackReplay: {
+              label: `Parentesco: ${target.fullName}`,
+              collectionName: 'kinshipAssertions',
+              docId: kinId,
+              opType: 'set',
+              payload: kinPayload,
+              timestampFields: ['createdAt'],
+            },
+          }
         );
       }
       applyOptimisticCollectionCache<KinshipAssertion>('kinshipAssertions', (prev) => [
@@ -1028,7 +1038,15 @@ export const MembersModule: React.FC<MembersModuleProps> = ({
         await fastCommit(
           'Remover parentesco',
           `kinshipAssertions/${kin.id}`,
-          deleteDoc(doc(db, 'kinshipAssertions', kin.id))
+          deleteDoc(doc(db, 'kinshipAssertions', kin.id)),
+          {
+            fallbackReplay: {
+              label: 'Remover parentesco',
+              collectionName: 'kinshipAssertions',
+              docId: kin.id,
+              opType: 'delete',
+            },
+          }
         );
       }
       applyOptimisticCollectionCache<KinshipAssertion>('kinshipAssertions', (prev) =>

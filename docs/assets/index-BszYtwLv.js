@@ -57725,9 +57725,12 @@ var STORAGE_KEY = "nkanga_sync_queue_v1";
 var LEGACY_REPLAY_STORAGE_KEY = "nkanga_offline_replay_v1";
 var REPLAY_BACKUP_STORAGE_KEY = "nkanga_offline_replay_backup_v1";
 var MAX_REPLAY_BACKUP_CHARS = 22e4;
-var MAX_STORED_ITEMS = 60;
+var MAX_STORED_ITEMS = 80;
 var MAX_REPLAY_ITEMS = 500;
 var FAMILY_ID_CONST = "ne-nkanga";
+var OP_CONFIRM_TIMEOUT_MS = 14e3;
+var SERVER_CHECK_TIMEOUT_MS = 5500;
+var MAX_CONSECUTIVE_TIMEOUTS = 2;
 var OWNER_UID_FIELDS_ON_SET = [
 	"createdBy",
 	"createdByUid",
@@ -57760,13 +57763,35 @@ var autoSyncAttempt = 0;
 var initializedListeners = false;
 var replayingInFlight = false;
 var replayQueuedAfterCurrent = false;
+var batchTotalValue = 0;
+var batchDoneValue = 0;
+var batchFailedValue = 0;
+var currentItemLabelValue = null;
+var isWeakNetworkValue = false;
+var progressResetTimer = null;
+var inFlightFastCommitIds = /* @__PURE__ */ new Set();
 var AUTO_SYNC_RETRY_DELAYS_MS = [
 	1800,
 	3500,
-	7e3,
-	15e3
+	6500,
+	12e3
 ];
 var listeners$1 = /* @__PURE__ */ new Set();
+/**
+* Pure helper computing bounded sync progress percentage (0..100) for slim progress bars.
+*/
+function computeSyncProgress(batchTotal, batchDone, batchFailed, activePending) {
+	const safeTotal = Math.max(0, Number.isFinite(batchTotal) ? Math.floor(batchTotal) : 0);
+	const safeDone = Math.max(0, Number.isFinite(batchDone) ? Math.floor(batchDone) : 0);
+	const safeFailed = Math.max(0, Number.isFinite(batchFailed) ? Math.floor(batchFailed) : 0);
+	const safePending = Math.max(0, Number.isFinite(activePending) ? Math.floor(activePending) : 0);
+	if (safeTotal > 0) {
+		const completed = Math.min(safeTotal, safeDone + safeFailed);
+		return Math.min(100, Math.max(0, Math.round(completed / safeTotal * 100)));
+	}
+	if (safePending === 0) return 100;
+	return 0;
+}
 function loadStoredQueue() {
 	if (typeof window === "undefined" || typeof localStorage === "undefined") return [];
 	try {
@@ -57804,6 +57829,41 @@ function persistQueue() {
 	} catch {}
 }
 /**
+* Ensures every persisted OfflineReplayOperation has a matching visible entry in `queueItems`,
+* even after reloads where localStorage was pruned or cleared.
+*/
+function syncQueueItemsFromReplayOps() {
+	if (replayOps.length === 0) return;
+	const existingById = /* @__PURE__ */ new Map();
+	for (const item of queueItems) existingById.set(item.id, item);
+	const missing = [];
+	for (const op of replayOps) {
+		const existing = existingById.get(op.id);
+		const desiredStatus = op.failedPermanent ? "error" : "pending";
+		if (!existing) missing.push({
+			id: op.id,
+			label: op.label,
+			target: `${op.collectionName}/${op.docId}`,
+			status: desiredStatus,
+			createdAt: op.createdAt,
+			updatedAt: Date.now(),
+			...op.lastError ? { error: op.lastError.slice(0, 140) } : {}
+		});
+		else if (existing.status === "synced" && !op.failedPermanent) {
+			existing.status = "pending";
+			existing.updatedAt = Date.now();
+		} else if (op.failedPermanent && existing.status !== "error") {
+			existing.status = "error";
+			existing.error = (op.lastError || existing.error || "").slice(0, 140) || void 0;
+		}
+	}
+	if (missing.length > 0) {
+		missing.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+		queueItems = pruneQueueItems([...missing, ...queueItems]);
+	}
+	persistQueue();
+}
+/**
 * Prunes replay operations ONLY when exceeding maxItems, dropping permanently-failed
 * oldest ops first so active unsynced user operations are never silently discarded.
 */
@@ -57817,14 +57877,6 @@ function pruneReplayOpsSafe(ops, maxItems = MAX_REPLAY_ITEMS) {
 	const allowedFailed = Math.max(0, maxItems - active.length);
 	const keepFailed = failed.slice(failed.length - allowedFailed);
 	return [...active, ...keepFailed].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-}
-/**
-* Pure merge helper used after an async replay pass finishes so operations
-* enqueued while replay was in-flight are never overwritten or lost.
-*/
-function mergeReplayResultsWithConcurrentOps(processedIds, remainingFromBatch, currentLiveOps) {
-	const concurrentAdded = currentLiveOps.filter((op) => !processedIds.has(op.id));
-	return pruneReplayOpsSafe([...remainingFromBatch, ...concurrentAdded]);
 }
 var replayPersistChain = Promise.resolve();
 function writeReplayBackupSync(ops) {
@@ -57864,11 +57916,11 @@ function readReplayBackupSync() {
 	}
 }
 async function commitReplayOpsToIDB(opsSnapshot, retry = true) {
-	const db = await openOfflineIDB();
-	if (!db) return;
+	const idb = await openOfflineIDB();
+	if (!idb) return;
 	try {
 		await new Promise((resolve, reject) => {
-			const tx = db.transaction(REPLAY_STORE, "readwrite");
+			const tx = idb.transaction(REPLAY_STORE, "readwrite");
 			const store = tx.objectStore(REPLAY_STORE);
 			const keepIds = new Set(opsSnapshot.map((op) => op.id));
 			const keysReq = store.getAllKeys();
@@ -57905,6 +57957,7 @@ async function hydrateReplayQueueFromIDB() {
 	if (replayHydrated) return;
 	if (replayHydrationPromise) return replayHydrationPromise;
 	replayHydrationPromise = (async () => {
+		requestPersistentOfflineStorage();
 		let legacyOps = [];
 		if (typeof window !== "undefined" && typeof localStorage !== "undefined") try {
 			const raw = localStorage.getItem(LEGACY_REPLAY_STORAGE_KEY);
@@ -57943,17 +57996,31 @@ async function hydrateReplayQueueFromIDB() {
 		}
 		replayOps = pruneReplayOpsSafe(Array.from(mergedById.values()));
 		replayHydrated = true;
+		syncQueueItemsFromReplayOps();
 		if (legacyOps.length > 0 || backupOps.length > storedOps.length) {
 			persistReplayOps();
 			await replayPersistChain.catch(() => void 0);
 		}
 		notify();
-		if (typeof navigator !== "undefined" && navigator.onLine && (replayOps.some((op) => !op.failedPermanent) || queueItems.some((i) => i.status === "pending" || i.status === "syncing"))) scheduleAutoSync(250);
+		if (typeof navigator !== "undefined" && navigator.onLine && replayOps.some((op) => !op.failedPermanent)) scheduleAutoSync(250);
 	})();
 	return replayHydrationPromise;
 }
 function notify() {
 	for (const fn of listeners$1) fn();
+}
+function scheduleProgressReset(delayMs = 2800) {
+	if (progressResetTimer) clearTimeout(progressResetTimer);
+	progressResetTimer = setTimeout(() => {
+		progressResetTimer = null;
+		if (!replayingInFlight && !hasPendingSyncWork()) {
+			batchTotalValue = 0;
+			batchDoneValue = 0;
+			batchFailedValue = 0;
+			currentItemLabelValue = null;
+			notify();
+		}
+	}, delayMs);
 }
 /**
 * Pure helper applying queued offline set/update/delete operations onto a server snapshot list.
@@ -58025,28 +58092,39 @@ function applyOptimisticCollectionCache(cacheKey, updater) {
 }
 function enqueueOfflineReplay(op, options) {
 	ensureGlobalSyncListeners();
-	const id = `rep_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+	const id = options?.existingItemId || `rep_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 	const now = Date.now();
-	const fullOp = {
-		...op,
-		id,
-		createdAt: now
-	};
-	replayOps = pruneReplayOpsSafe([...replayOps, fullOp]);
-	persistReplayOps();
-	queueItems = pruneQueueItems([{
-		id,
-		label: op.label,
-		target: `${op.collectionName}/${op.docId}`,
-		status: "pending",
-		createdAt: now,
-		updatedAt: now
-	}, ...queueItems]);
-	persistQueue();
+	const alreadyHas = replayOps.some((r) => r.id === id);
+	if (!alreadyHas) {
+		const fullOp = {
+			...op,
+			id,
+			createdAt: now
+		};
+		replayOps = pruneReplayOpsSafe([...replayOps, fullOp]);
+		persistReplayOps();
+	}
+	if (!queueItems.find((item) => item.id === id)) {
+		queueItems = pruneQueueItems([{
+			id,
+			label: op.label,
+			target: `${op.collectionName}/${op.docId}`,
+			status: "pending",
+			createdAt: now,
+			updatedAt: now
+		}, ...queueItems]);
+		persistQueue();
+	}
+	if (replayingInFlight && !alreadyHas) batchTotalValue += 1;
 	notify();
-	if (!options?.silentToast) emitSyncToast("Guardado offline no dispositivo", `"${op.label}" será sincronizado automaticamente em segundo plano assim que houver internet.`, "queued");
-	if (typeof navigator === "undefined" || navigator.onLine) scheduleAutoSync(250);
+	if (!options?.silentToast) emitSyncToast("Guardado offline no dispositivo", `"${op.label}" só sairá da fila após confirmação no Firebase.`, "queued");
+	if (!options?.skipAutoSync && (typeof navigator === "undefined" || navigator.onLine)) scheduleAutoSync(250);
 	return id;
+}
+function removeReplayOpConfirmed(opId) {
+	const before = replayOps.length;
+	replayOps = replayOps.filter((op) => op.id !== opId);
+	if (replayOps.length !== before) persistReplayOps();
 }
 function materializePayloadForReplay(op) {
 	const base = {};
@@ -58083,17 +58161,76 @@ function buildNormalizedReplayData(op, currentUid) {
 	}
 	return data;
 }
+function withTimeout(promise, ms, label) {
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => {
+			const err = /* @__PURE__ */ new Error(`Tempo esgotado (${Math.round(ms / 1e3)}s) ao ligar ao Firebase: ${label}`);
+			err.code = "deadline-exceeded";
+			reject(err);
+		}, ms);
+		promise.then((val) => {
+			clearTimeout(timer);
+			resolve(val);
+		}, (err) => {
+			clearTimeout(timer);
+			reject(err);
+		});
+	});
+}
 async function executeReplayOp(op, currentUid) {
 	const targetRef = doc(db, `${op.collectionName}/${op.docId}`);
 	if (op.opType === "delete") {
-		await deleteDoc(targetRef);
+		await withTimeout(deleteDoc(targetRef), OP_CONFIRM_TIMEOUT_MS, op.label);
 		return;
 	}
 	const data = buildNormalizedReplayData(op, currentUid);
 	if (op.opType === "set") {
-		if (op.merge) await setDoc(targetRef, data, { merge: true });
-		else await setDoc(targetRef, data);
-	} else await updateDoc(targetRef, data);
+		if (op.merge) await withTimeout(setDoc(targetRef, data, { merge: true }), OP_CONFIRM_TIMEOUT_MS, op.label);
+		else await withTimeout(setDoc(targetRef, data), OP_CONFIRM_TIMEOUT_MS, op.label);
+	} else await withTimeout(updateDoc(targetRef, data), OP_CONFIRM_TIMEOUT_MS, op.label);
+}
+/**
+* Verifies directly against the Firestore server (never cache) whether an ambiguous write
+* was already committed before a weak-network timeout or dropped ACK.
+* Returns true ONLY when the server confirms the document state with certainty.
+*/
+async function confirmOpOnServer(op) {
+	try {
+		const snap = await withTimeout(getDocFromServer(doc(db, `${op.collectionName}/${op.docId}`)), SERVER_CHECK_TIMEOUT_MS, op.label);
+		if (snap.metadata.fromCache || snap.metadata.hasPendingWrites) return false;
+		if (op.opType === "delete") return !snap.exists();
+		if (!snap.exists()) return false;
+		if (op.opType === "set") return true;
+		const remoteData = snap.data() || {};
+		const entries = Object.entries(op.payload || {});
+		if (entries.length === 0) return false;
+		for (const [k, v] of entries) if (v === "__deleteField__") {
+			if (k in remoteData && remoteData[k] !== void 0 && remoteData[k] !== null) return false;
+		} else if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+			if (remoteData[k] !== v) return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+function isTransientNetworkError(err) {
+	const msg = err instanceof Error ? err.message : String(err);
+	const code = typeof err === "object" && err !== null && "code" in err ? String(err.code || "").toLowerCase() : "";
+	const lower = msg.toLowerCase();
+	return code === "unavailable" || code === "deadline-exceeded" || code === "aborted" || code === "internal" || code === "unknown" || code === "resource-exhausted" || code === "failed-precondition" || lower.includes("offline") || lower.includes("unavailable") || lower.includes("network") || lower.includes("timeout") || lower.includes("timed out") || lower.includes("tempo esgotado") || lower.includes("failed to fetch");
+}
+function updateReplayOpMetadata(opId, patch) {
+	let changed = false;
+	replayOps = replayOps.map((op) => {
+		if (op.id !== opId) return op;
+		changed = true;
+		return {
+			...op,
+			...patch
+		};
+	});
+	if (changed) persistReplayOps();
 }
 async function replayOfflineMutationsNow() {
 	await hydrateReplayQueueFromIDB();
@@ -58101,17 +58238,25 @@ async function replayOfflineMutationsNow() {
 		replayQueuedAfterCurrent = true;
 		return 0;
 	}
-	if (replayOps.length === 0) return 0;
+	const activeBatch = replayOps.filter((op) => !op.failedPermanent).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)).map((op) => ({ ...op }));
+	if (activeBatch.length === 0) return 0;
 	if (typeof navigator !== "undefined" && !navigator.onLine) return 0;
+	if (progressResetTimer) {
+		clearTimeout(progressResetTimer);
+		progressResetTimer = null;
+	}
 	replayingInFlight = true;
 	syncStateValue = "syncing";
+	batchTotalValue = activeBatch.length;
+	batchDoneValue = 0;
+	batchFailedValue = 0;
+	currentItemLabelValue = activeBatch[0]?.label || null;
 	notify();
 	let syncedCount = 0;
 	let errorCount = 0;
 	let lastErrorMsg = "";
-	const remaining = [];
-	const batchSnapshot = replayOps.map((op) => ({ ...op }));
-	const processedIds = new Set(batchSnapshot.map((op) => op.id));
+	let consecutiveTimeouts = 0;
+	const blockedDocKeys = /* @__PURE__ */ new Set();
 	try {
 		const initialToken = await ensureFreshAuthToken(false);
 		const liveUser = auth.currentUser;
@@ -58122,19 +58267,45 @@ async function replayOfflineMutationsNow() {
 			await ensureFreshAuthToken(true);
 			forcedTokenRefreshDone = true;
 		}
-		for (const op of batchSnapshot) {
-			if (op.failedPermanent) {
-				remaining.push(op);
-				continue;
+		for (const op of activeBatch) {
+			if (typeof navigator !== "undefined" && !navigator.onLine) {
+				isOnlineState = false;
+				isWeakNetworkValue = true;
+				break;
 			}
+			const docKey = `${op.collectionName}/${op.docId}`;
+			if (blockedDocKeys.has(docKey)) continue;
+			if (inFlightFastCommitIds.has(op.id)) continue;
+			if (consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS) {
+				isWeakNetworkValue = true;
+				break;
+			}
+			currentItemLabelValue = op.label;
+			updateItemStatus(op.id, "syncing");
 			try {
 				await executeReplayOp(op, currentUid);
+				consecutiveTimeouts = 0;
+				isWeakNetworkValue = false;
 				syncedCount += 1;
+				batchDoneValue += 1;
+				lastSyncedAtValue = recordLastSyncedNow();
+				removeReplayOpConfirmed(op.id);
 				updateItemStatus(op.id, "synced");
 			} catch (firstErr) {
 				let finalErr = firstErr;
 				let recovered = false;
-				if (isPermissionDeniedError(firstErr)) {
+				if (isTransientNetworkError(firstErr)) {
+					if (await confirmOpOnServer(op)) {
+						recovered = true;
+						consecutiveTimeouts = 0;
+						isWeakNetworkValue = false;
+						syncedCount += 1;
+						batchDoneValue += 1;
+						lastSyncedAtValue = recordLastSyncedNow();
+						removeReplayOpConfirmed(op.id);
+						updateItemStatus(op.id, "synced");
+					}
+				} else if (isPermissionDeniedError(firstErr)) {
 					if (!forcedTokenRefreshDone) {
 						forcedTokenRefreshDone = true;
 						await ensureFreshAuthToken(true);
@@ -58143,28 +58314,38 @@ async function replayOfflineMutationsNow() {
 					try {
 						await executeReplayOp(op, currentUid);
 						recovered = true;
+						consecutiveTimeouts = 0;
+						isWeakNetworkValue = false;
 						syncedCount += 1;
+						batchDoneValue += 1;
+						lastSyncedAtValue = recordLastSyncedNow();
+						removeReplayOpConfirmed(op.id);
 						updateItemStatus(op.id, "synced");
 					} catch (retryErr) {
 						finalErr = retryErr;
-						if (op.opType === "set" && !op.merge && isPermissionDeniedError(retryErr)) {
-							if ((await getDocFromServer(doc(db, `${op.collectionName}/${op.docId}`)).catch(() => null))?.exists()) {
-								recovered = true;
-								syncedCount += 1;
-								updateItemStatus(op.id, "synced");
-							}
+						if (op.opType === "set" && !op.merge && isPermissionDeniedError(retryErr) && await confirmOpOnServer(op)) {
+							recovered = true;
+							consecutiveTimeouts = 0;
+							syncedCount += 1;
+							batchDoneValue += 1;
+							lastSyncedAtValue = recordLastSyncedNow();
+							removeReplayOpConfirmed(op.id);
+							updateItemStatus(op.id, "synced");
 						}
 					}
 				}
 				if (recovered) continue;
 				const msg = finalErr instanceof Error ? finalErr.message : String(finalErr);
 				const code = typeof finalErr === "object" && finalErr !== null && "code" in finalErr ? String(finalErr.code || "").toLowerCase() : "";
-				const lower = msg.toLowerCase();
-				const isTransient = code === "unavailable" || code === "deadline-exceeded" || code === "aborted" || code === "internal" || code === "unknown" || code === "resource-exhausted" || code === "failed-precondition" || lower.includes("offline") || lower.includes("unavailable") || lower.includes("network") || lower.includes("timeout") || lower.includes("timed out") || lower.includes("failed to fetch");
+				const isTransient = isTransientNetworkError(finalErr);
 				const retries = op.retryCount ?? 0;
 				if (isTransient || isPermissionDeniedError(finalErr) && retries < 3 || code === "not-found" && op.opType === "update" && retries < 2) {
-					remaining.push({
-						...op,
+					if (isTransient) {
+						consecutiveTimeouts += 1;
+						isWeakNetworkValue = true;
+					}
+					blockedDocKeys.add(docKey);
+					updateReplayOpMetadata(op.id, {
 						retryCount: retries + 1,
 						failedPermanent: false,
 						lastError: msg.slice(0, 160)
@@ -58172,9 +58353,10 @@ async function replayOfflineMutationsNow() {
 					updateItemStatus(op.id, "pending");
 				} else {
 					errorCount += 1;
+					batchFailedValue += 1;
 					lastErrorMsg = msg;
-					remaining.push({
-						...op,
+					blockedDocKeys.add(docKey);
+					updateReplayOpMetadata(op.id, {
 						retryCount: retries + 1,
 						failedPermanent: true,
 						lastError: msg.slice(0, 160)
@@ -58183,22 +58365,26 @@ async function replayOfflineMutationsNow() {
 				}
 			}
 		}
-		replayOps = mergeReplayResultsWithConcurrentOps(processedIds, remaining, replayOps);
-		persistReplayOps();
 	} finally {
 		replayingInFlight = false;
+		currentItemLabelValue = null;
 	}
 	if (errorCount > 0) emitSyncToast("Erro ao sincronizar com o Firebase", /permission|insufficient/i.test(lastErrorMsg) ? `${errorCount} registo(s) recusado(s) pelas regras do Firebase (PERMISSION_DENIED). Verifique o estado da sua conta e as regras do firestore.rules.` : `${errorCount} registo(s) falharam ao sincronizar: ${lastErrorMsg.slice(0, 120)}`, "error", 7e3);
+	const activeRemaining = replayOps.filter((op) => !op.failedPermanent).length;
 	if (syncedCount > 0) {
 		lastSyncedAtValue = recordLastSyncedNow();
-		emitSyncToast("Alterações offline sincronizadas", `${syncedCount} registo(s) guardado(s) offline foram sincronizados com o Firebase.`, "synced");
-		if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("nkanga-sync-completed", { detail: { syncedCount } }));
-	}
-	syncStateValue = replayOps.filter((op) => !op.failedPermanent).length === 0 ? "synced" : "idle";
+		emitSyncToast(activeRemaining === 0 ? "Sincronização concluída no Firebase" : "Sincronização parcial concluída", activeRemaining === 0 ? `${syncedCount} registo(s) confirmado(s) e guardado(s) no Firebase.` : `${syncedCount} registo(s) guardado(s) no Firebase. ${activeRemaining} ainda protegido(s) na fila.`, activeRemaining === 0 ? "synced" : "queued");
+		if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("nkanga-sync-completed", { detail: {
+			syncedCount,
+			remaining: activeRemaining
+		} }));
+	} else if (isWeakNetworkValue && activeRemaining > 0) emitSyncToast("Rede fraca — dados protegidos na fila", `${activeRemaining} registo(s) continuam guardados offline e serão reenviados automaticamente.`, "offline", 4500);
+	syncStateValue = activeRemaining === 0 ? "synced" : "idle";
 	notify();
+	if (activeRemaining === 0 && batchTotalValue > 0) scheduleProgressReset(2600);
 	if (replayQueuedAfterCurrent) {
 		replayQueuedAfterCurrent = false;
-		if (hasPendingSyncWork() && (typeof navigator === "undefined" || navigator.onLine)) scheduleAutoSync(250);
+		if (hasPendingSyncWork() && (typeof navigator === "undefined" || navigator.onLine)) scheduleAutoSync(400);
 	}
 	return syncedCount;
 }
@@ -58239,6 +58425,7 @@ async function runAutoSyncCycle() {
 	await hydrateReplayQueueFromIDB();
 	if (!hasPendingSyncWork()) {
 		autoSyncAttempt = 0;
+		isWeakNetworkValue = false;
 		return;
 	}
 	if (!auth.currentUser) {
@@ -58253,13 +58440,18 @@ async function runAutoSyncCycle() {
 		const delay = AUTO_SYNC_RETRY_DELAYS_MS[Math.min(autoSyncAttempt, AUTO_SYNC_RETRY_DELAYS_MS.length - 1)];
 		autoSyncAttempt += 1;
 		scheduleAutoSync(delay);
-	} else autoSyncAttempt = 0;
+	} else {
+		autoSyncAttempt = 0;
+		isWeakNetworkValue = false;
+	}
 }
-function markAllPendingAsSyncedIfOnline() {
-	if (replayOps.some((op) => !op.failedPermanent)) {
+function markConfirmedIdleIfClean() {
+	const hasReplayPending = replayOps.some((op) => !op.failedPermanent);
+	const hasInFlightFast = inFlightFastCommitIds.size > 0;
+	if (hasReplayPending || hasInFlightFast) {
 		syncStateValue = "idle";
 		notify();
-		scheduleAutoSync(1800);
+		if (hasReplayPending) scheduleAutoSync(2e3);
 		return;
 	}
 	const hasPending = queueItems.some((i) => i.status === "pending" || i.status === "syncing");
@@ -58272,7 +58464,7 @@ function markAllPendingAsSyncedIfOnline() {
 			updatedAt: now
 		} : item);
 		persistQueue();
-		emitSyncToast("Dados sincronizados automaticamente", "As alterações guardadas offline foram enviadas para o servidor sem precisar de ação.", "synced");
+		emitSyncToast("Dados sincronizados automaticamente", "Todos os registos da fila foram confirmados no Firebase.", "synced");
 	}
 	syncStateValue = "synced";
 	if (syncResetTimer) clearTimeout(syncResetTimer);
@@ -58306,14 +58498,17 @@ async function syncPendingWritesNow() {
 		let pendingWritesFinished = false;
 		await Promise.race([waitForPendingWrites(db).then(() => {
 			pendingWritesFinished = true;
-		}), new Promise((resolve) => setTimeout(resolve, 6e3))]);
-		if (replayOps.some((op) => !op.failedPermanent) || !pendingWritesFinished) {
+		}), new Promise((resolve) => setTimeout(resolve, 6500))]);
+		const stillHasReplay = replayOps.some((op) => !op.failedPermanent);
+		const stillInFlight = inFlightFastCommitIds.size > 0;
+		if (stillHasReplay || stillInFlight || !pendingWritesFinished) {
+			if (!pendingWritesFinished) isWeakNetworkValue = true;
 			syncStateValue = "idle";
 			notify();
-			scheduleAutoSync(2500);
+			scheduleAutoSync(3e3);
 			return false;
 		}
-		markAllPendingAsSyncedIfOnline();
+		markConfirmedIdleIfClean();
 		return true;
 	} catch {
 		syncStateValue = "idle";
@@ -58325,6 +58520,7 @@ async function syncPendingWritesNow() {
 function ensureGlobalSyncListeners() {
 	if (initializedListeners || typeof window === "undefined") return;
 	initializedListeners = true;
+	requestPersistentOfflineStorage();
 	hydrateReplayQueueFromIDB();
 	onAuthStateChanged(auth, (user) => {
 		if (user && (typeof navigator === "undefined" || navigator.onLine)) {
@@ -58334,20 +58530,13 @@ function ensureGlobalSyncListeners() {
 	});
 	onSnapshotsInSync(db, () => {
 		if (typeof navigator !== "undefined" && !navigator.onLine) return;
+		if (replayOps.some((op) => !op.failedPermanent) || inFlightFastCommitIds.size > 0) return;
 		lastSyncedAtValue = recordLastSyncedNow();
-		if (queueItems.some((i) => i.status === "pending") && !replayOps.some((op) => !op.failedPermanent)) {
-			queueItems = queueItems.map((i) => i.status === "pending" ? {
-				...i,
-				status: "synced",
-				updatedAt: Date.now()
-			} : i);
-			persistQueue();
-			emitSyncToast("Sincronização automática concluída", "A fila offline foi sincronizada com o Firebase.", "synced");
-		}
 		notify();
 	});
 	window.addEventListener("online", () => {
 		isOnlineState = true;
+		isWeakNetworkValue = false;
 		autoSyncAttempt = 0;
 		emitSyncToast("Internet restabelecida", "Sincronização automática iniciada em segundo plano...", "queued", 3500);
 		if (onlineDebounceTimer) clearTimeout(onlineDebounceTimer);
@@ -58362,11 +58551,12 @@ function ensureGlobalSyncListeners() {
 	window.addEventListener("offline", () => {
 		isOnlineState = false;
 		syncStateValue = "idle";
+		currentItemLabelValue = null;
 		if (autoSyncTimer) {
 			clearTimeout(autoSyncTimer);
 			autoSyncTimer = null;
 		}
-		emitSyncToast("Modo offline ativo", "Pode continuar a trabalhar; tudo será guardado no dispositivo e sincronizado automaticamente.", "offline", 5e3);
+		emitSyncToast("Modo offline ativo", "Pode continuar a trabalhar; tudo fica guardado no dispositivo até confirmação no Firebase.", "offline", 5e3);
 		notify();
 	});
 	const tryAutoSync = () => {
@@ -58393,7 +58583,7 @@ function ensureGlobalSyncListeners() {
 	if (navConnection?.addEventListener) navConnection.addEventListener("change", tryAutoSync);
 	setInterval(() => {
 		if (typeof navigator !== "undefined" && navigator.onLine && auth.currentUser && hasPendingSyncWork()) runAutoSyncCycle();
-	}, 12e3);
+	}, 1e4);
 }
 if (typeof window !== "undefined") ensureGlobalSyncListeners();
 function updateItemStatus(id, status, error) {
@@ -58408,10 +58598,13 @@ function updateItemStatus(id, status, error) {
 	notify();
 }
 /**
-* Executes a Firestore write with offline-first speed:
-* - Writes go straight into Firestore local IndexedDB persistence.
-* - If offline or slow (> timeoutMs), queues the operation visibly in `offlineSyncQueue`
-*   and resolves immediately so the UI never freezes on loading spinners.
+* Executes a Firestore write with offline-first zero-loss guarantees:
+* - When `fallbackReplay` is provided, immediately writes the durable replay op to IndexedDB
+*   + sync backup mirror using the SAME ID (so no duplicate queue counts!).
+* - Removes the op from the durable queue and marks it `'synced'` ONLY when the Firebase
+*   backend confirms the write succeeded.
+* - If offline or slow (> timeoutMs), resolves smoothly so the UI stays fast while keeping
+*   the operation safely persisted for automatic retry until confirmed.
 */
 async function fastCommit(label, target, writePromise, options) {
 	ensureGlobalSyncListeners();
@@ -58428,35 +58621,58 @@ async function fastCommit(label, target, writePromise, options) {
 		updatedAt: now
 	}, ...queueItems]);
 	persistQueue();
-	notify();
 	let enrolledReplayId = null;
-	const ensureFallbackEnrolled = () => {
-		if (!options?.fallbackReplay || enrolledReplayId) return;
-		enrolledReplayId = enqueueOfflineReplay(options.fallbackReplay, { silentToast: true });
+	if (options?.fallbackReplay) enrolledReplayId = enqueueOfflineReplay(options.fallbackReplay, {
+		silentToast: true,
+		existingItemId: itemId,
+		skipAutoSync: online
+	});
+	inFlightFastCommitIds.add(itemId);
+	notify();
+	const confirmSettledSuccess = () => {
+		inFlightFastCommitIds.delete(itemId);
+		if (enrolledReplayId) {
+			removeReplayOpConfirmed(enrolledReplayId);
+			enrolledReplayId = null;
+		}
+		lastSyncedAtValue = recordLastSyncedNow();
+		updateItemStatus(itemId, "synced");
 	};
-	const clearFallbackIfEnrolled = () => {
-		if (!enrolledReplayId) return;
-		const rid = enrolledReplayId;
-		enrolledReplayId = null;
-		replayOps = replayOps.filter((op) => op.id !== rid);
-		queueItems = queueItems.filter((item) => item.id !== rid);
-		persistReplayOps();
-		persistQueue();
-		notify();
+	const handleSettledError = (err, wasOfflineOrTimedOut) => {
+		inFlightFastCommitIds.delete(itemId);
+		const msg = err instanceof Error ? err.message : String(err);
+		if (isTransientNetworkError(err) || typeof navigator !== "undefined" && !navigator.onLine) {
+			isWeakNetworkValue = true;
+			updateItemStatus(itemId, "pending");
+			if (enrolledReplayId) updateReplayOpMetadata(enrolledReplayId, {
+				failedPermanent: false,
+				lastError: msg.slice(0, 160)
+			});
+			scheduleAutoSync(2e3);
+			return {
+				treatedAsPending: true,
+				msg
+			};
+		}
+		const friendlyMsg = /permission|insufficient/i.test(msg) && !auth.currentUser ? "Sessão offline precisa de autenticação online para gravar no servidor." : msg.slice(0, 140);
+		if (enrolledReplayId) updateReplayOpMetadata(enrolledReplayId, {
+			failedPermanent: true,
+			lastError: friendlyMsg.slice(0, 160)
+		});
+		updateItemStatus(itemId, "error", friendlyMsg.slice(0, 180));
+		if (wasOfflineOrTimedOut) emitSyncToast("Erro ao sincronizar", `${label}: ${friendlyMsg}`, "error", 7e3);
+		return {
+			treatedAsPending: false,
+			msg: friendlyMsg
+		};
 	};
 	if (!online) {
-		ensureFallbackEnrolled();
 		updateItemStatus(itemId, "pending");
-		if (!options?.silentToast) emitSyncToast("Guardado no dispositivo (Offline)", `"${label}" adicionado à fila de sincronização.`, "queued");
+		if (!options?.silentToast) emitSyncToast("Guardado no dispositivo (Offline)", `"${label}" só sairá da fila após confirmação no Firebase.`, "queued");
 		writePromise.then(() => {
-			clearFallbackIfEnrolled();
-			lastSyncedAtValue = recordLastSyncedNow();
-			updateItemStatus(itemId, "synced");
+			confirmSettledSuccess();
 		}).catch((err) => {
-			const msg = err instanceof Error ? err.message : String(err);
-			const lower = msg.toLowerCase();
-			if (typeof navigator !== "undefined" && !navigator.onLine || lower.includes("offline") || lower.includes("unavailable") || lower.includes("network")) updateItemStatus(itemId, "pending");
-			else updateItemStatus(itemId, "error", msg.slice(0, 180));
+			handleSettledError(err, true);
 		});
 		return;
 	}
@@ -58471,10 +58687,8 @@ async function fastCommit(label, target, writePromise, options) {
 				clearTimeout(timeoutHandle);
 				timeoutHandle = null;
 			}
-			clearFallbackIfEnrolled();
-			lastSyncedAtValue = recordLastSyncedNow();
-			updateItemStatus(itemId, "synced");
-			if ((timedOut || options?.toastOnSuccess) && !options?.silentToast) emitSyncToast("Sincronizado com o servidor", `"${label}" foi guardado no Firebase.`, "synced");
+			confirmSettledSuccess();
+			if ((timedOut || options?.toastOnSuccess) && !options?.silentToast) emitSyncToast("Guardado no Firebase", `"${label}" foi confirmado no servidor.`, "synced");
 		}), new Promise((resolve) => {
 			timeoutHandle = setTimeout(() => {
 				timeoutHandle = null;
@@ -58483,30 +58697,20 @@ async function fastCommit(label, target, writePromise, options) {
 					return;
 				}
 				timedOut = true;
-				ensureFallbackEnrolled();
+				isWeakNetworkValue = true;
 				updateItemStatus(itemId, "pending");
-				if (!options?.silentToast) emitSyncToast("A sincronizar em segundo plano", `"${label}" foi guardado localmente e continua a sincronizar.`, "queued", 3600);
+				if (!options?.silentToast) emitSyncToast("Rede fraca — guardado na fila", `"${label}" ficou protegido offline e sairá da fila após confirmação.`, "queued", 3800);
 				scheduleAutoSync(2500);
 				resolve();
 			}, timeoutMs);
 		})]);
 		if (timedOut && !settled) writePromise.then(() => {
 			settled = true;
-			clearFallbackIfEnrolled();
-			lastSyncedAtValue = recordLastSyncedNow();
-			updateItemStatus(itemId, "synced");
+			confirmSettledSuccess();
+			emitSyncToast("Confirmado no Firebase", `"${label}" foi sincronizado com sucesso.`, "synced");
 		}).catch((err) => {
 			settled = true;
-			const msg = err instanceof Error ? err.message : String(err);
-			const lower = msg.toLowerCase();
-			if (typeof navigator !== "undefined" && !navigator.onLine || lower.includes("offline") || lower.includes("unavailable") || lower.includes("network") || lower.includes("timeout")) {
-				ensureFallbackEnrolled();
-				updateItemStatus(itemId, "pending");
-				scheduleAutoSync(1500);
-			} else {
-				updateItemStatus(itemId, "error", msg.slice(0, 180));
-				emitSyncToast("Erro ao sincronizar", `${label}: ${msg.slice(0, 140)}`, "error", 7e3);
-			}
+			handleSettledError(err, true);
 		});
 	} catch (err) {
 		settled = true;
@@ -58514,21 +58718,29 @@ async function fastCommit(label, target, writePromise, options) {
 			clearTimeout(timeoutHandle);
 			timeoutHandle = null;
 		}
-		const msg = err instanceof Error ? err.message : String(err);
-		const lower = msg.toLowerCase();
-		if (typeof navigator !== "undefined" && !navigator.onLine || lower.includes("offline") || lower.includes("unavailable") || lower.includes("network")) {
-			updateItemStatus(itemId, "pending");
+		const result = handleSettledError(err, false);
+		if (result.treatedAsPending) {
 			if (!options?.silentToast) emitSyncToast("Guardado no dispositivo (Offline)", `"${label}" ficou na fila para sincronização automática.`, "queued");
 			return;
 		}
-		const friendlyMsg = /permission|insufficient/i.test(msg) && !auth.currentUser ? "Sessão offline precisa de autenticação online para gravar no servidor." : msg.slice(0, 140);
-		updateItemStatus(itemId, "error", friendlyMsg.slice(0, 180));
-		emitSyncToast("Erro ao gravar no servidor", `${label}: ${friendlyMsg}`, "error", 7e3);
+		emitSyncToast("Erro ao gravar no servidor", `${label}: ${result.msg}`, "error", 7e3);
 		throw err;
 	}
 }
 function clearSyncedQueueItems() {
 	queueItems = queueItems.filter((item) => item.status === "pending" || item.status === "syncing" || item.status === "error");
+	persistQueue();
+	notify();
+}
+function discardFailedReplayItem(id) {
+	const target = queueItems.find((item) => item.id === id);
+	if (target && target.status !== "error") {
+		const replay = replayOps.find((op) => op.id === id);
+		if (replay && !replay.failedPermanent) return;
+	}
+	replayOps = replayOps.filter((op) => op.id !== id);
+	queueItems = queueItems.filter((item) => item.id !== id);
+	persistReplayOps();
 	persistQueue();
 	notify();
 }
@@ -58557,18 +58769,28 @@ async function retryFailedSyncItems() {
 		} : i);
 		persistQueue();
 	}
+	isWeakNetworkValue = false;
 	autoSyncAttempt = 0;
 	notify();
 	return syncPendingWritesNow();
 }
 function getSyncSnapshot() {
+	const activeReplayCount = replayOps.filter((op) => !op.failedPermanent).length;
+	const activeQueueCount = queueItems.filter((i) => i.status === "pending" || i.status === "syncing").length;
+	const progressPercent = computeSyncProgress(batchTotalValue, batchDoneValue, batchFailedValue, Math.max(activeQueueCount, activeReplayCount));
 	return {
 		items: queueItems,
 		isOnline: isOnlineState,
 		syncState: syncStateValue,
 		lastSyncedAt: lastSyncedAtValue,
 		toast: activeToast,
-		replayCount: replayOps.filter((op) => !op.failedPermanent).length
+		replayCount: activeReplayCount,
+		batchTotal: batchTotalValue,
+		batchDone: batchDoneValue,
+		batchFailed: batchFailedValue,
+		progressPercent,
+		currentItemLabel: currentItemLabelValue,
+		isWeakNetwork: isWeakNetworkValue
 	};
 }
 function useSyncQueue() {
@@ -58598,6 +58820,7 @@ function useSyncQueue() {
 		syncNow,
 		retryFailed,
 		clearCompleted: clearSyncedQueueItems,
+		discardFailed: discardFailedReplayItem,
 		dismissToast: dismissSyncToast
 	};
 }
@@ -81557,7 +81780,7 @@ function le() {
 	}, t.allowFsRead = void 0, t.loadImageFile = t.loadFile;
 }(E.API), function(e) {
 	function r() {
-		return (i.html2canvas ? Promise.resolve(i.html2canvas) : __vitePreload(() => import("./html2canvas-DG2MogzY.js").then((m) => /* @__PURE__ */ __toESM(m.default)), [], import.meta.url)).catch(function(t) {
+		return (i.html2canvas ? Promise.resolve(i.html2canvas) : __vitePreload(() => import("./html2canvas-Gm1CZlis.js").then((m) => /* @__PURE__ */ __toESM(m.default)), [], import.meta.url)).catch(function(t) {
 			return Promise.reject(/* @__PURE__ */ new Error("Could not load html2canvas: " + t));
 		}).then(function(t) {
 			return t.default ? t.default : t;
@@ -82724,7 +82947,7 @@ function le() {
 		ignoreAnimation: !0,
 		ignoreDimensions: !0
 	}, d = this;
-	return (i.canvg ? Promise.resolve(i.canvg) : __vitePreload(() => import("./index.es-Bug75efH.js"), [], import.meta.url)).catch(function(t) {
+	return (i.canvg ? Promise.resolve(i.canvg) : __vitePreload(() => import("./index.es-Cbk2cypi.js"), [], import.meta.url)).catch(function(t) {
 		return Promise.reject(/* @__PURE__ */ new Error("Could not load canvg: " + t));
 	}).then(function(t) {
 		return t.default ? t.default : t;
@@ -92943,7 +93166,7 @@ function adaptColorForTone(hex, tone) {
 * Transparent multi-series comparative animated neon wave chart that stretches
 * generously across the full width and height of its parent card area.
 */
-var ComparativeWaveSparkline = ({ series, height = 68, tone = "light", className = "", showLegend = true, ariaLabel = "Gráfico ondulado comparativo em néon" }) => {
+var ComparativeWaveSparkline = ({ series, height = 68, tone = "light", className = "", showLegend = true, fillContainer = false, ariaLabel = "Gráfico ondulado comparativo em néon" }) => {
 	const uid = (0, import_react.useId)().replace(/[^a-zA-Z0-9_-]/g, "");
 	const normalized = (0, import_react.useMemo)(() => {
 		const maxLen = Math.max(2, ...series.map((s) => s.values.length === 1 ? 2 : s.values.length));
@@ -92982,7 +93205,7 @@ var ComparativeWaveSparkline = ({ series, height = 68, tone = "light", className
 	const innerH = h - padT - padB;
 	const isDark = tone === "dark";
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-		className: `relative w-full bg-transparent overflow-hidden ${className}`,
+		className: `relative w-full bg-transparent overflow-hidden ${fillContainer ? "h-full" : ""} ${className}`,
 		children: [showLegend && normalized.prepared.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 			className: "px-3.5 pb-1 flex flex-wrap items-center gap-x-3 gap-y-0.5",
 			children: normalized.prepared.map((s) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
@@ -92998,8 +93221,8 @@ var ComparativeWaveSparkline = ({ series, height = 68, tone = "light", className
 		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("svg", {
 			viewBox: `0 0 ${w} ${h}`,
 			preserveAspectRatio: "none",
-			className: "w-full block select-none",
-			style: { height: `${h}px` },
+			className: `w-full block select-none ${fillContainer ? "h-full" : ""}`,
+			style: fillContainer ? void 0 : { height: `${h}px` },
 			role: "img",
 			"aria-label": ariaLabel,
 			children: [
@@ -93468,6 +93691,53 @@ var MemberTreasuryWaveCard = ({ target, contributions, loans, events = [], atten
 		]
 	});
 };
+// src/lib/eventShowcase.ts
+/**
+* Builds an alternating showcase sequence where each upcoming/future event
+* appears ONLY after a random run of 2 to 4 past events has been shown.
+*
+* Edge cases:
+* - No future events -> cycles through past events cleanly.
+* - No past events -> cycles through future events cleanly.
+* - Fewer than 2 past events -> shows all available past events, then a future event.
+*/
+function buildAlternatingEventSequence(futureEvents, pastEvents, rng = Math.random) {
+	if (futureEvents.length === 0 && pastEvents.length === 0) return [];
+	if (futureEvents.length === 0) return pastEvents.map((event) => ({
+		event,
+		kind: "past"
+	}));
+	if (pastEvents.length === 0) return futureEvents.map((event) => ({
+		event,
+		kind: "future"
+	}));
+	const out = [];
+	let pastCursor = 0;
+	let futureCursor = 0;
+	let shownPastCount = 0;
+	const minCycles = Math.max(futureEvents.length, Math.ceil(pastEvents.length / 3));
+	for (let cycle = 0; cycle < minCycles; cycle++) {
+		const rawRand = rng();
+		const clampedRand = Number.isFinite(rawRand) ? Math.min(.9999, Math.max(0, rawRand)) : .5;
+		const runLength = pastEvents.length < 2 ? pastEvents.length : 2 + Math.floor(clampedRand * 3);
+		for (let i = 0; i < runLength; i++) {
+			out.push({
+				event: pastEvents[pastCursor % pastEvents.length],
+				kind: "past"
+			});
+			pastCursor += 1;
+			shownPastCount += 1;
+		}
+		out.push({
+			event: futureEvents[futureCursor % futureEvents.length],
+			kind: "future",
+			pastRunLength: runLength
+		});
+		futureCursor += 1;
+		if (futureCursor >= futureEvents.length && shownPastCount >= pastEvents.length) break;
+	}
+	return out;
+}
 // src/components/DashboardHome.tsx
 var ROLE_DISPLAY$2 = {
 	super_admin: "Administrador Geral",
@@ -93505,6 +93775,7 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 	const totalOut = expenses.filter((e) => e.status === "paid" || e.status === "approved").reduce((sum, e) => sum + e.amountAOA, 0);
 	const treasuryBalance = confirmedIn - totalOut;
 	const activeEnterprises = enterprises.filter((e) => e.status === "active").length;
+	const uniqueCountries = (0, import_react.useMemo)(() => new Set(members.map((m) => (m.country || "").trim()).filter(Boolean)).size, [members]);
 	const memberWaveSeries = (0, import_react.useMemo)(() => buildMemberGrowthWaveSeries(members), [members]);
 	const treasuryWaveSeries = (0, import_react.useMemo)(() => buildTreasuryKpiSparklines(contributions, expenses, loans, enterprises), [
 		contributions,
@@ -93596,10 +93867,47 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 		return () => window.clearInterval(timer);
 	}, [familyShowcaseMembers.length]);
 	const activeShowcaseMember = familyShowcaseMembers.length > 0 ? familyShowcaseMembers[showcaseIdx % familyShowcaseMembers.length] : null;
-	const plannedFutureEvents = (0, import_react.useMemo)(() => {
+	const [infoSlide, setInfoSlide] = (0, import_react.useState)("info");
+	const [infoPaused, setInfoPaused] = (0, import_react.useState)(false);
+	(0, import_react.useEffect)(() => {
+		if (infoPaused) return;
+		const timer = window.setInterval(() => {
+			setInfoSlide((prev) => prev === "info" ? "mission" : "info");
+		}, 5500);
+		return () => window.clearInterval(timer);
+	}, [infoPaused]);
+	const { plannedFutureEvents, pastVisibleEvents } = (0, import_react.useMemo)(() => {
 		const todayIso = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-		return events.filter((ev) => isEventVisibleToViewer(ev, privacyViewer)).filter((ev) => ev.eventStatus === "planned" || !ev.isHistorical && ev.date >= todayIso && ev.eventStatus !== "cancelled").sort((a, b) => a.date.localeCompare(b.date));
+		const visible = events.filter((ev) => isEventVisibleToViewer(ev, privacyViewer));
+		const future = [];
+		const past = [];
+		for (const ev of visible) {
+			if (ev.eventStatus === "cancelled") continue;
+			if (ev.eventStatus === "planned" || !ev.isHistorical && ev.date >= todayIso) future.push(ev);
+			else past.push(ev);
+		}
+		future.sort((a, b) => a.date.localeCompare(b.date));
+		past.sort((a, b) => b.date.localeCompare(a.date));
+		return {
+			plannedFutureEvents: future,
+			pastVisibleEvents: past
+		};
 	}, [events, privacyViewer]);
+	const alternatingEventsSequence = (0, import_react.useMemo)(() => buildAlternatingEventSequence(plannedFutureEvents, pastVisibleEvents), [plannedFutureEvents, pastVisibleEvents]);
+	const [eventShowcaseIdx, setEventShowcaseIdx] = (0, import_react.useState)(0);
+	const [eventShowcasePaused, setEventShowcasePaused] = (0, import_react.useState)(false);
+	(0, import_react.useEffect)(() => {
+		if (alternatingEventsSequence.length <= 1) {
+			setEventShowcaseIdx(0);
+			return;
+		}
+		if (eventShowcasePaused) return;
+		const timer = window.setInterval(() => {
+			setEventShowcaseIdx((prev) => (prev + 1) % alternatingEventsSequence.length);
+		}, 4200);
+		return () => window.clearInterval(timer);
+	}, [alternatingEventsSequence.length, eventShowcasePaused]);
+	const activeEventShowcase = alternatingEventsSequence.length > 0 ? alternatingEventsSequence[eventShowcaseIdx % alternatingEventsSequence.length] : null;
 	(0, import_react.useEffect)(() => {
 		if (!currentUser?.uid || sortedPosts.length === 0) return;
 		let cancelled = false;
@@ -93824,273 +94132,359 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 							})]
 						})
 					]
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "xl:col-span-4 flex flex-col gap-5",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-[#DCE6F5] rounded-2xl p-6 flex-1",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "flex items-center justify-between gap-2 mb-4",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex items-center gap-2.5 min-w-0",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-									className: "w-9 h-9 rounded-full overflow-hidden border border-[#F4B400] bg-white shrink-0",
-									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FamilyImage, {
-										src: settings.logoImageUrl || defaultEmblemImg,
-										fallbackSrc: defaultEmblemImg,
-										alt: `Logótipo Família ${settings.familyName}`,
-										className: "w-full h-full object-cover"
-									})
-								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
-									className: "text-base font-bold text-[#0A2E6E] truncate",
-									children: "Informações da Família"
-								})]
-							}), canEditSettings && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-								type: "button",
-								onClick: () => onNavigate("definicoes"),
-								"aria-label": "Editar informações da família",
-								className: "p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-[#155EEF] transition-colors shrink-0",
-								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Pencil, { className: "w-4 h-4" })
-							})]
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("dl", {
-							className: "space-y-3 text-sm",
-							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "flex items-center justify-between py-1.5 border-b border-slate-100 gap-2",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
-										className: "text-slate-500",
-										children: "Nome da Família"
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
-										className: "font-semibold text-slate-900 text-right",
-										children: settings.familyName
-									})]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "flex items-center justify-between py-1.5 border-b border-slate-100 gap-2",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
-										className: "text-slate-500",
-										children: "Aldeia"
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
-										className: "font-semibold text-slate-900 text-right",
-										children: settings.village
-									})]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "flex items-center justify-between py-1.5 border-b border-slate-100 gap-2",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
-										className: "text-slate-500",
-										children: "Região"
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
-										className: "font-semibold text-slate-900 text-right",
-										children: settings.region
-									})]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "flex items-center justify-between py-1.5 gap-2",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
-										className: "text-slate-500",
-										children: "País"
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
-										className: "font-semibold text-slate-900 text-right",
-										children: settings.country
-									})]
-								})
-							]
-						})]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-[#DCE6F5] rounded-2xl p-6 relative overflow-hidden",
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "xl:col-span-4 flex flex-col",
+					onMouseEnter: () => setInfoPaused(true),
+					onMouseLeave: () => setInfoPaused(false),
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "bg-white border border-[#DCE6F5] rounded-2xl p-5 flex-1 flex flex-col justify-between relative overflow-hidden min-h-[210px]",
 						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
-								className: "text-base font-bold text-[#0A2E6E] mb-2",
-								children: "Nossa Missão"
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center justify-between gap-2 mb-3",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center gap-2.5 min-w-0",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+										className: "w-9 h-9 rounded-full overflow-hidden border border-[#F4B400] bg-white shrink-0",
+										children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FamilyImage, {
+											src: settings.logoImageUrl || defaultEmblemImg,
+											fallbackSrc: defaultEmblemImg,
+											alt: `Logótipo Família ${settings.familyName}`,
+											className: "w-full h-full object-cover"
+										})
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: "min-w-0",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+											className: "animate-family-swap text-base font-bold text-[#0A2E6E] truncate",
+											children: infoSlide === "info" ? "Informações da Família" : "Nossa Missão"
+										}, `title_${infoSlide}`), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+											className: "text-[10.5px] font-medium text-slate-500 truncate",
+											children: infoSlide === "info" ? "Identidade & origem institucional" : "Propósito & valores comuns"
+										})]
+									})]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+									className: "flex items-center gap-1 shrink-0",
+									children: canEditSettings && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										onClick: () => onNavigate("definicoes"),
+										"aria-label": "Editar informações da família",
+										className: "p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-[#155EEF] transition-colors shrink-0",
+										children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Pencil, { className: "w-4 h-4" })
+									})
+								})]
 							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-								className: "text-sm text-slate-600 leading-relaxed",
-								children: settings.mission
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "flex-1 flex flex-col justify-center",
+								children: infoSlide === "info" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("dl", {
+									className: "animate-family-swap space-y-2.5 text-sm",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center justify-between py-1 border-b border-slate-100 gap-2",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
+												className: "text-slate-500",
+												children: "Nome da Família"
+											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
+												className: "font-semibold text-slate-900 text-right",
+												children: settings.familyName
+											})]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center justify-between py-1 border-b border-slate-100 gap-2",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
+												className: "text-slate-500",
+												children: "Aldeia"
+											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
+												className: "font-semibold text-slate-900 text-right",
+												children: settings.village
+											})]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center justify-between py-1 border-b border-slate-100 gap-2",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
+												className: "text-slate-500",
+												children: "Região"
+											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
+												className: "font-semibold text-slate-900 text-right",
+												children: settings.region
+											})]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center justify-between py-1 gap-2",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
+												className: "text-slate-500",
+												children: "País"
+											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
+												className: "font-semibold text-slate-900 text-right",
+												children: settings.country
+											})]
+										})
+									]
+								}, "slide_info") : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "animate-family-swap rounded-xl bg-[#F8FAFF] border border-[#DCE6F5] p-4 space-y-2",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+										className: "text-sm text-slate-700 leading-relaxed",
+										children: settings.mission
+									}), settings.motto && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+										className: "text-xs font-semibold text-[#155EEF] italic",
+										children: [
+											"“",
+											settings.motto,
+											"”"
+										]
+									})]
+								}, "slide_mission")
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "mt-4 pt-2 flex items-center justify-between gap-2",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center gap-1.5",
+									role: "tablist",
+									"aria-label": "Alternar informações da família e missão",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										role: "tab",
+										"aria-selected": infoSlide === "info",
+										onClick: () => setInfoSlide("info"),
+										className: `px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${infoSlide === "info" ? "bg-[#0A2E6E] text-white" : "bg-slate-100 text-slate-600 hover:bg-slate-200"}`,
+										children: "Informações"
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										role: "tab",
+										"aria-selected": infoSlide === "mission",
+										onClick: () => setInfoSlide("mission"),
+										className: `px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${infoSlide === "mission" ? "bg-[#0A2E6E] text-white" : "bg-slate-100 text-slate-600 hover:bg-slate-200"}`,
+										children: "Missão"
+									})]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center gap-1.5",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `h-1.5 rounded-full transition-all duration-300 ${infoSlide === "info" ? "w-5 bg-[#155EEF]" : "w-1.5 bg-slate-300"}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `h-1.5 rounded-full transition-all duration-300 ${infoSlide === "mission" ? "w-5 bg-[#F4B400]" : "w-1.5 bg-slate-300"}` })]
+								})]
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "absolute inset-x-0 bottom-0 h-1.5 bg-gradient-to-r from-[#0A2E6E] via-[#F4B400] to-[#155EEF]" })
 						]
-					})]
+					})
 				})]
 			}),
 			isCoreFamilyMember && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5",
-				children: [
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "p-3.5 pb-2",
-							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "flex items-center justify-between text-xs font-medium text-slate-500",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Membros Registados" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Users, { className: "w-4 h-4 text-[#155EEF]" })]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-									className: "mt-1.5 text-2xl font-bold text-[#0A2E6E] tabular-nums",
-									children: members.length
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-									className: "mt-0.5 text-[11px] text-slate-500 tabular-nums",
-									children: [
-										angolaCount,
-										" em Angola · ",
-										diasporaCount,
-										" na Diáspora"
-									]
-								})
-							]
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
+				className: "grid grid-cols-1 lg:grid-cols-12 gap-3.5",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "lg:col-span-8 relative bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						"aria-hidden": "true",
+						className: "absolute inset-0 pointer-events-none opacity-45",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
 							series: [
 								{
-									label: "Total",
+									label: "Membros",
 									values: memberWaveSeries.total,
-									color: "#00E5FF"
+									color: "#155EEF"
 								},
-								{
-									label: "Angola",
-									values: memberWaveSeries.angola,
-									color: "#00F5A0"
-								},
-								{
-									label: "Diáspora",
-									values: memberWaveSeries.diaspora,
-									color: "#FFD000",
-									dashed: true
-								}
-							],
-							height: 74,
-							ariaLabel: "Comparação de membros: Total, Angola e Diáspora"
-						})]
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "p-3.5 pb-2",
-							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "flex items-center justify-between text-xs font-medium text-slate-500",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Presença Global" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Globe, { className: "w-4 h-4 text-emerald-600" })]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-									className: "mt-1.5 text-2xl font-bold text-[#0A2E6E] tabular-nums",
-									children: [new Set(members.map((m) => m.country)).size, " Países"]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-									className: "mt-0.5 text-[11px] text-slate-500",
-									children: "Angola & Comunidade Exterior"
-								})
-							]
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
-							series: [
 								{
 									label: "Países",
 									values: memberWaveSeries.countries,
-									color: "#00F5A0"
-								},
-								{
-									label: "Diáspora",
-									values: memberWaveSeries.diaspora,
-									color: "#FFD000"
-								},
-								{
-									label: "Angola",
-									values: memberWaveSeries.angola,
-									color: "#00E5FF",
-									dashed: true
-								}
-							],
-							height: 74,
-							ariaLabel: "Comparação de presença global: Países, Diáspora e Angola"
-						})]
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "p-3.5 pb-2",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex items-center justify-between text-xs font-medium text-slate-500",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Saldo Caixa Familiar" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Landmark, { className: "w-4 h-4 text-[#F4B400]" })]
-							}), currentUser?.treasuryAccessRevoked && currentUser.role !== "super_admin" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-								className: "mt-1.5 text-sm font-bold text-amber-800",
-								children: "Visualização Revogada"
-							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-								className: "mt-0.5 text-[11px] text-slate-500",
-								children: "Restaurada ao retomar contribuições na Caixa."
-							})] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-								className: "mt-1.5 text-xl sm:text-2xl font-bold text-[#0A2E6E] tabular-nums break-words",
-								children: formatAOA(treasuryBalance)
-							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-								className: "mt-0.5 text-[11px] text-slate-500 tabular-nums",
-								children: [
-									"Entradas: ",
-									formatAOA(confirmedIn),
-									" · Gastos: ",
-									formatAOA(totalOut)
-								]
-							})] })]
-						}), !(currentUser?.treasuryAccessRevoked && currentUser.role !== "super_admin") && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
-							series: [
-								{
-									label: "Saldo",
-									values: treasuryWaveSeries.balance,
-									color: "#00E5FF"
-								},
-								{
-									label: "Entradas",
-									values: treasuryWaveSeries.totalIn,
-									color: "#00F5A0"
-								},
-								{
-									label: "Despesas",
-									values: treasuryWaveSeries.totalOut,
-									color: "#FF3D71"
-								}
-							],
-							height: 74,
-							ariaLabel: "Comparação financeira: Saldo, Entradas e Despesas"
-						})]
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "bg-white border border-[#DCE6F5] rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "p-3.5 pb-2",
-							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "flex items-center justify-between text-xs font-medium text-slate-500",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Empresas & Eventos" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Building2, { className: "w-4 h-4 text-[#155EEF]" })]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-									className: "mt-1.5 text-2xl font-bold text-[#0A2E6E] tabular-nums",
-									children: [activeEnterprises, " Empresas"]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-									className: "mt-0.5 text-[11px] text-slate-500 tabular-nums",
-									children: [events.length, " registos históricos e eventos"]
-								})
-							]
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
-							series: [
-								{
-									label: "Total",
-									values: activityWaveSeries.combined,
-									color: "#00E5FF"
-								},
-								{
-									label: "Eventos",
-									values: activityWaveSeries.events,
-									color: "#C06CFF"
+									color: "#059669"
 								},
 								{
 									label: "Empresas",
 									values: activityWaveSeries.enterprises,
-									color: "#FFD000",
+									color: "#D97706",
 									dashed: true
+								},
+								{
+									label: "Eventos",
+									values: activityWaveSeries.events,
+									color: "#7C3AED"
 								}
 							],
-							height: 74,
-							ariaLabel: "Comparação de empresas, eventos e total"
+							height: 140,
+							fillContainer: true,
+							showLegend: false,
+							ariaLabel: "Fundo comparativo: Membros Registados, Presença Global, Empresas e Eventos"
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "relative z-10 p-3.5 space-y-2.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex flex-wrap items-center justify-between gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+								className: "text-xs font-extrabold uppercase tracking-wide text-[#0A2E6E]",
+								children: "Panorama da Família"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] font-bold bg-white/75 backdrop-blur-[2px] px-2 py-0.5 rounded-md border border-slate-200/70",
+								children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+										className: "inline-flex items-center gap-1 text-[#155EEF]",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "w-2 h-2 rounded-full bg-[#155EEF]" }), "Membros"]
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+										className: "inline-flex items-center gap-1 text-emerald-700",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "w-2 h-2 rounded-full bg-[#059669]" }), "Países"]
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+										className: "inline-flex items-center gap-1 text-amber-700",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "w-2 h-2 rounded-full bg-[#D97706]" }), "Empresas"]
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+										className: "inline-flex items-center gap-1 text-purple-700",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "w-2 h-2 rounded-full bg-[#7C3AED]" }), "Eventos"]
+									})
+								]
+							})]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "grid grid-cols-1 sm:grid-cols-3 gap-2.5",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "rounded-xl border border-blue-200/90 bg-blue-50/75 backdrop-blur-[2px] px-3 py-2 flex flex-col justify-between",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center justify-between gap-1 text-[11px] font-bold text-[#155EEF]",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Membros Registados" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Users, { className: "w-3.5 h-3.5 text-[#155EEF] shrink-0" })]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+											className: "mt-0.5 text-xl font-extrabold text-[#0A2E6E] tabular-nums",
+											children: members.length
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+											className: "text-[10.5px] font-medium text-blue-900/80 tabular-nums truncate",
+											children: [
+												angolaCount,
+												" Angola · ",
+												diasporaCount,
+												" Diáspora"
+											]
+										})
+									]
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "rounded-xl border border-emerald-200/90 bg-emerald-50/75 backdrop-blur-[2px] px-3 py-2 flex flex-col justify-between",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center justify-between gap-1 text-[11px] font-bold text-emerald-700",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Presença Global" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Globe, { className: "w-3.5 h-3.5 text-[#059669] shrink-0" })]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+											className: "mt-0.5 text-xl font-extrabold text-emerald-900 tabular-nums",
+											children: [
+												uniqueCountries,
+												" ",
+												uniqueCountries === 1 ? "País" : "Países"
+											]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+											className: "text-[10.5px] font-medium text-emerald-900/80 truncate",
+											children: "Angola & Comunidade Exterior"
+										})
+									]
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "rounded-xl border border-purple-200/90 bg-purple-50/75 backdrop-blur-[2px] px-3 py-2 flex flex-col justify-between",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center justify-between gap-1 text-[11px] font-bold text-purple-700",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Empresas & Eventos" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Building2, { className: "w-3.5 h-3.5 text-[#7C3AED] shrink-0" })]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "mt-0.5 flex items-baseline gap-2 flex-wrap",
+											children: [
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+													className: "text-xl font-extrabold text-amber-700 tabular-nums",
+													children: activeEnterprises
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+													className: "text-[11px] font-bold text-amber-800",
+													children: activeEnterprises === 1 ? "emp." : "emps."
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+													className: "text-slate-400",
+													children: "·"
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+													className: "text-xl font-extrabold text-purple-900 tabular-nums",
+													children: events.length
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+													className: "text-[11px] font-bold text-purple-700",
+													children: events.length === 1 ? "ev." : "evs."
+												})
+											]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+											className: "text-[10.5px] font-medium text-purple-900/80 truncate",
+											children: "Iniciativas & registos históricos"
+										})
+									]
+								})
+							]
 						})]
-					})
-				]
+					})]
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "lg:col-span-4 relative bg-white border border-[#DCE6F5] rounded-2xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow",
+					children: [!(currentUser?.treasuryAccessRevoked && currentUser.role !== "super_admin") && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						"aria-hidden": "true",
+						className: "absolute inset-0 pointer-events-none opacity-45",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ComparativeWaveSparkline, {
+							series: [
+								{
+									label: "Saldo",
+									values: treasuryWaveSeries.balance,
+									color: "#0099EE"
+								},
+								{
+									label: "Entradas",
+									values: treasuryWaveSeries.totalIn,
+									color: "#00B871"
+								},
+								{
+									label: "Despesas",
+									values: treasuryWaveSeries.totalOut,
+									color: "#E11D48"
+								}
+							],
+							height: 140,
+							fillContainer: true,
+							showLegend: false,
+							ariaLabel: "Fundo comparativo financeiro: Saldo, Entradas e Despesas"
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "relative z-10 p-3.5 h-full flex flex-col justify-between gap-2",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-between gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "text-xs font-extrabold uppercase tracking-wide text-[#0A2E6E]",
+								children: "Saldo Caixa Familiar"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Landmark, { className: "w-4 h-4 text-[#0099EE] shrink-0" })]
+						}), currentUser?.treasuryAccessRevoked && currentUser.role !== "super_admin" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "bg-amber-50/85 border border-amber-200 rounded-xl p-2.5",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-sm font-bold text-amber-800",
+								children: "Visualização Revogada"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "mt-0.5 text-[11px] text-slate-600",
+								children: "Restaurada ao retomar contribuições na Caixa."
+							})]
+						}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "space-y-1.5",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-2xl font-extrabold text-[#0A2E6E] tabular-nums break-words",
+								children: formatAOA(treasuryBalance)
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-semibold bg-white/75 backdrop-blur-[2px] px-2 py-0.5 rounded-md border border-slate-200/70 w-fit tabular-nums",
+								children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+										className: "text-emerald-700",
+										children: ["Entr.: ", formatAOA(confirmedIn)]
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: "text-slate-300",
+										children: "·"
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+										className: "text-rose-600",
+										children: ["Gastos: ", formatAOA(totalOut)]
+									})
+								]
+							})]
+						})]
+					})]
+				})]
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				className: "grid grid-cols-1 lg:grid-cols-2 gap-5",
@@ -94196,67 +94590,119 @@ var DashboardHome = ({ settings, members, contributions, expenses, loans = [], e
 					]
 				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "bg-white border border-[#DCE6F5] rounded-2xl p-5 flex flex-col justify-between gap-4",
+					onMouseEnter: () => setEventShowcasePaused(true),
+					onMouseLeave: () => setEventShowcasePaused(false),
 					children: [
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							className: "flex items-start justify-between gap-3",
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex items-center gap-3",
+								className: "flex items-center gap-3 min-w-0",
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 									className: "w-10 h-10 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0",
 									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Calendar, { className: "w-5 h-5" })
-								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
-									className: "font-bold text-[#0A2E6E] text-base",
-									children: "Nossos Eventos"
-								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-									className: "text-xs text-slate-500 tabular-nums",
-									children: plannedFutureEvents.length === 0 ? "Agenda de eventos futuros" : `${plannedFutureEvents.length} ${plannedFutureEvents.length === 1 ? "evento planeado / futuro" : "eventos planeados / futuros"}`
-								})] })]
-							}), isCoreFamilyMember && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-								type: "button",
-								onClick: () => onPlanFutureEvent ? onPlanFutureEvent() : onNavigate("eventos"),
-								className: "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs font-bold hover:bg-[#E0A300] transition-colors shrink-0 whitespace-nowrap",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Plus, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Planear Evento" })]
-							})]
-						}),
-						plannedFutureEvents.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "p-4 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] text-xs text-slate-600 leading-relaxed",
-							children: [
-								"Ainda não há eventos futuros planeados. Clique em",
-								" ",
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Planear Evento" }),
-								" para definir data, hora e local do próximo encontro familiar."
-							]
-						}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: "space-y-2",
-							children: plannedFutureEvents.slice(0, 3).map((ev) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "p-3 rounded-xl bg-emerald-50/50 border border-emerald-200/80 flex items-start justify-between gap-3",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "min-w-0",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-										className: "text-xs font-bold text-[#0A2E6E] truncate",
-										children: ev.title
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-										className: "text-[11px] text-slate-600 flex items-center gap-1 truncate mt-0.5",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(MapPin, { className: "w-3 h-3 text-emerald-700 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-											className: "truncate",
-											children: ev.location
-										})]
-									})]
 								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "text-right shrink-0",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-										className: "inline-block font-mono text-[11px] font-bold text-emerald-800 bg-white border border-emerald-200 px-2 py-0.5 rounded tabular-nums",
-										children: ev.date
-									}), ev.plannedTime && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-										className: "block text-[10px] font-mono text-slate-500 mt-0.5 tabular-nums",
-										children: ev.plannedTime
+									className: "min-w-0",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+										className: "font-bold text-[#0A2E6E] text-base",
+										children: "Nossos Eventos"
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+										className: "text-xs text-slate-500 tabular-nums truncate",
+										children: [
+											pastVisibleEvents.length,
+											" ",
+											pastVisibleEvents.length === 1 ? "passado" : "passados",
+											" ·",
+											" ",
+											plannedFutureEvents.length,
+											" ",
+											plannedFutureEvents.length === 1 ? "futuro" : "futuros"
+										]
 									})]
 								})]
-							}, ev.id))
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center gap-1.5 shrink-0",
+								children: [alternatingEventsSequence.length > 1 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center gap-1",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										onClick: () => setEventShowcaseIdx((prev) => (prev - 1 + alternatingEventsSequence.length) % alternatingEventsSequence.length),
+										"aria-label": "Evento anterior",
+										className: "p-1.5 rounded-lg border border-[#DCE6F5] text-[#0A2E6E] hover:bg-[#F2F6FC] transition-colors",
+										children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChevronLeft, { className: "w-4 h-4" })
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										onClick: () => setEventShowcaseIdx((prev) => (prev + 1) % alternatingEventsSequence.length),
+										"aria-label": "Próximo evento",
+										className: "p-1.5 rounded-lg border border-[#DCE6F5] text-[#0A2E6E] hover:bg-[#F2F6FC] transition-colors",
+										children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChevronRight, { className: "w-4 h-4" })
+									})]
+								}), isCoreFamilyMember && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+									type: "button",
+									onClick: () => onPlanFutureEvent ? onPlanFutureEvent() : onNavigate("eventos"),
+									className: "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#F4B400] text-[#0A2E6E] text-xs font-bold hover:bg-[#E0A300] transition-colors shrink-0 whitespace-nowrap",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Plus, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Planear" })]
+								})]
+							})]
+						}),
+						activeEventShowcase ? (() => {
+							const ev = activeEventShowcase.event;
+							const isFuture = activeEventShowcase.kind === "future";
+							const thumb = ev.imageUrls && ev.imageUrls.length > 0 ? ev.imageUrls[0] : "";
+							return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: `animate-family-swap p-3.5 rounded-xl border flex items-center gap-3.5 ${isFuture ? "bg-emerald-50/65 border-emerald-200/90" : "bg-[#F2F6FC] border-[#DCE6F5]"}`,
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+									className: `w-14 h-14 rounded-xl overflow-hidden flex items-center justify-center shrink-0 border-2 ${isFuture ? "bg-emerald-100/80 border-emerald-400 text-emerald-700" : "bg-white border-[#155EEF]/35 text-[#0A2E6E]"}`,
+									children: thumb ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FamilyImage, {
+										src: thumb,
+										alt: ev.title,
+										className: "w-full h-full object-cover"
+									}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Calendar, { className: "w-6 h-6" })
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "min-w-0 flex-1 space-y-1",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center justify-between gap-2",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+												className: `inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wide ${isFuture ? "bg-emerald-600 text-white" : "bg-[#0A2E6E] text-white"}`,
+												children: isFuture ? "Evento Futuro" : "Evento Passado"
+											}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+												className: `font-mono text-[10.5px] font-bold tabular-nums px-1.5 py-0.5 rounded bg-white border ${isFuture ? "text-emerald-800 border-emerald-200" : "text-[#0A2E6E] border-[#DCE6F5]"}`,
+												children: [ev.date, ev.plannedTime ? ` · ${ev.plannedTime}` : ""]
+											})]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+											className: "text-sm font-bold text-[#0A2E6E] truncate",
+											children: ev.title
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+											className: "text-[11px] text-slate-600 flex items-center gap-1 truncate",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(MapPin, { className: `w-3 h-3 shrink-0 ${isFuture ? "text-emerald-700" : "text-[#155EEF]"}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+												className: "truncate",
+												children: ev.location || settings.village
+											})]
+										})
+									]
+								})]
+							}, `${eventShowcaseIdx}_${ev.id}`);
+						})() : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "p-4 rounded-xl bg-[#F2F6FC] border border-[#DCE6F5] text-xs text-slate-600 leading-relaxed",
+							children: [
+								"Ainda não há eventos registados. Clique em ",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Planear" }),
+								" para agendar o próximo encontro familiar."
+							]
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							className: "flex items-center justify-between gap-2 pt-1",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+							children: [alternatingEventsSequence.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "text-[11px] text-slate-500 tabular-nums",
+								children: [
+									eventShowcaseIdx % alternatingEventsSequence.length + 1,
+									" de",
+									" ",
+									alternatingEventsSequence.length
+								]
+							}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
 								className: "text-[11px] text-slate-500 tabular-nums",
 								children: [events.length, " registos totais"]
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
@@ -98615,7 +99061,17 @@ var EventsHistoryModule = ({ events, documents, posts = [], stories = [], member
 					...newPlain,
 					createdAt: now,
 					updatedAt: now
-				}), { toastOnSuccess: true });
+				}), {
+					toastOnSuccess: true,
+					fallbackReplay: {
+						label: `Novo evento "${cleanTitle}"`,
+						collectionName: "events",
+						docId: eventId,
+						opType: "set",
+						payload: newPlain,
+						timestampFields: ["createdAt", "updatedAt"]
+					}
+				});
 			}
 			applyOptimisticCollectionCache("events", (prev) => [{
 				id: eventId,
@@ -98716,7 +99172,17 @@ var EventsHistoryModule = ({ events, documents, posts = [], stories = [], member
 			else await fastCommit(`Atualização do evento "${cleanTitle}"`, `events/${editingEvent.id}`, updateDoc(doc(db, "events", editingEvent.id), {
 				...updatePlain,
 				updatedAt: serverTimestamp()
-			}), { toastOnSuccess: true });
+			}), {
+				toastOnSuccess: true,
+				fallbackReplay: {
+					label: `Edição do evento "${cleanTitle}"`,
+					collectionName: "events",
+					docId: editingEvent.id,
+					opType: "update",
+					payload: updatePlain,
+					timestampFields: ["updatedAt"]
+				}
+			});
 			applyOptimisticCollectionCache("events", (prev) => prev.map((ev) => ev.id === editingEvent.id ? {
 				...ev,
 				...updatePlain
@@ -102059,7 +102525,14 @@ var MembersModule = ({ members, directory = [], posts = [], events = [], stories
 			else await fastCommit(`Parentesco: ${target.fullName}`, `kinshipAssertions/${kinId}`, setDoc(doc(db, "kinshipAssertions", kinId), {
 				...kinPayload,
 				createdAt: serverTimestamp()
-			}));
+			}), { fallbackReplay: {
+				label: `Parentesco: ${target.fullName}`,
+				collectionName: "kinshipAssertions",
+				docId: kinId,
+				opType: "set",
+				payload: kinPayload,
+				timestampFields: ["createdAt"]
+			} });
 			applyOptimisticCollectionCache("kinshipAssertions", (prev) => [{
 				id: kinId,
 				...kinPayload,
@@ -102086,7 +102559,12 @@ var MembersModule = ({ members, directory = [], posts = [], events = [], stories
 				docId: kin.id,
 				opType: "delete"
 			});
-			else await fastCommit("Remover parentesco", `kinshipAssertions/${kin.id}`, deleteDoc(doc(db, "kinshipAssertions", kin.id)));
+			else await fastCommit("Remover parentesco", `kinshipAssertions/${kin.id}`, deleteDoc(doc(db, "kinshipAssertions", kin.id)), { fallbackReplay: {
+				label: "Remover parentesco",
+				collectionName: "kinshipAssertions",
+				docId: kin.id,
+				opType: "delete"
+			} });
 			applyOptimisticCollectionCache("kinshipAssertions", (prev) => prev.filter((item) => item.id !== kin.id));
 			recordAuditLog(auditActor, "DELETE_KINSHIP", `Ligação de parentesco removida entre ${kin.fromMemberName} e ${kin.toMemberName}.`, kin.id);
 		} catch (error) {
@@ -107426,7 +107904,7 @@ function registerSW(options = {}) {
 	return updateServiceWorker;
 }
 // src/hooks/usePWAUpdate.ts
-var LOCAL_VERSION = "1.9.0-2026-12-23T17-33-37-234Z";
+var LOCAL_VERSION = "1.11.0-2026-12-24T11-29-27-715Z";
 var initialized = false;
 var currentState = {
 	needRefresh: false,
@@ -107657,7 +108135,7 @@ function clampToViewport(pos, width, height) {
 	};
 }
 var OfflineIndicator = () => {
-	const { isOnline, syncState, lastSyncedAt, pendingCount, toast, dismissToast } = useSyncQueue();
+	const { isOnline, syncState, lastSyncedAt, pendingCount, batchTotal, batchDone, progressPercent, currentItemLabel, isWeakNetwork, toast, dismissToast } = useSyncQueue();
 	const { needRefresh, updating, localVersion, remoteVersion, remoteBuiltAt, applyUpdate } = usePWAUpdate();
 	const [offlineBarDismissed, setOfflineBarDismissed] = (0, import_react.useState)(false);
 	const [updateBannerDismissed, setUpdateBannerDismissed] = (0, import_react.useState)(false);
@@ -107958,7 +108436,7 @@ var OfflineIndicator = () => {
 					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(X$1, { className: "w-3.5 h-3.5" })
 				})]
 			}),
-			showOfflineBar && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+			showOfflineBar && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				role: "status",
 				"aria-live": "polite",
 				onPointerDown: handleDragPointerDown,
@@ -107968,7 +108446,7 @@ var OfflineIndicator = () => {
 					backgroundColor: !isOnline ? "rgba(15, 23, 42, 0.94)" : "rgba(10, 46, 110, 0.94)",
 					borderColor: !isOnline ? "rgba(244, 180, 0, 0.5)" : "rgba(96, 165, 250, 0.5)"
 				},
-				children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "flex items-center justify-between gap-2 text-xs font-medium text-white",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						className: "flex items-center gap-2 min-w-0",
@@ -107980,14 +108458,9 @@ var OfflineIndicator = () => {
 								pendingCount > 0 ? `${pendingCount} na fila de sincronização` : `dados locais guardados${timeLabel ? ` (${timeLabel})` : ""}`,
 								"."
 							]
-						})] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: "h-4 w-4 shrink-0 animate-spin text-blue-300" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-							className: "leading-snug",
-							children: [
-								"A sincronizar automaticamente",
-								" ",
-								pendingCount > 0 ? `${pendingCount} registo(s)` : "dados",
-								" em segundo plano..."
-							]
+						})] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: "h-4 w-4 shrink-0 animate-spin text-blue-300" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "leading-snug tabular-nums",
+							children: isWeakNetwork && pendingCount > 0 ? `Rede fraca · ${pendingCount} protegido(s) na fila` : batchTotal > 0 ? `A guardar no Firebase: ${batchDone}/${batchTotal} · faltam ${pendingCount}` : `A sincronizar ${pendingCount > 0 ? `${pendingCount} registo(s)` : "dados"}...`
 						})] })]
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						className: "flex items-center gap-1 shrink-0",
@@ -108007,7 +108480,23 @@ var OfflineIndicator = () => {
 							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(X$1, { className: "w-3.5 h-3.5" })
 						})]
 					})]
-				})
+				}), (pendingCount > 0 || batchTotal > 0 || syncState === "syncing") && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "mt-2 space-y-1",
+					children: [isOnline && currentItemLabel && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "text-[10px] text-blue-200/90 truncate pl-6",
+						children: currentItemLabel
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "w-full h-1.5 rounded-full bg-white/15 overflow-hidden",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							role: "progressbar",
+							"aria-valuemin": 0,
+							"aria-valuemax": 100,
+							"aria-valuenow": batchTotal > 0 ? progressPercent : pendingCount === 0 ? 100 : 8,
+							className: `h-full rounded-full transition-[width] duration-300 ease-out ${!isOnline || isWeakNetwork ? "bg-amber-400" : pendingCount === 0 && batchTotal > 0 ? "bg-emerald-400" : "bg-cyan-400"}`,
+							style: { width: `${batchTotal > 0 ? Math.max(pendingCount === 0 ? 100 : 6, progressPercent) : syncState === "syncing" ? 30 : 8}%` }
+						})
+					})]
+				})]
 			})
 		]
 	})] });
@@ -145018,7 +145507,7 @@ function formatClock(ts) {
 	}
 }
 var SyncHeaderControl = () => {
-	const { items, pendingCount, errorCount, isOnline, syncState, lastSyncedAt, syncNow, retryFailed, clearCompleted } = useSyncQueue();
+	const { items, pendingCount, errorCount, isOnline, syncState, lastSyncedAt, batchTotal, batchDone, progressPercent, currentItemLabel, isWeakNetwork, syncNow, retryFailed, clearCompleted, discardFailed } = useSyncQueue();
 	const { needRefresh, updating, localVersion, remoteVersion, applyUpdate, checkForUpdatesNow } = usePWAUpdate();
 	const [open, setOpen] = (0, import_react.useState)(false);
 	const [syncingManual, setSyncingManual] = (0, import_react.useState)(false);
@@ -145115,18 +145604,26 @@ var SyncHeaderControl = () => {
 			type: "button",
 			onClick: () => setOpen((v) => !v),
 			title: "Estado da sincronização offline/online, fila de dados e atualizações",
-			className: `relative inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg border text-xs font-bold transition-colors whitespace-nowrap ${buttonClasses}`,
+			className: `relative overflow-hidden inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg border text-xs font-bold transition-colors whitespace-nowrap ${buttonClasses}`,
 			children: [
 				!isOnline ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CloudOff, { className: "w-3.5 h-3.5 text-amber-600 shrink-0" }) : isWorking || pendingCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: "w-3.5 h-3.5 text-[#155EEF] animate-spin shrink-0" }) : errorCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleAlert, { className: "w-3.5 h-3.5 text-red-600 shrink-0" }) : needRefresh ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CloudDownload, { className: "w-3.5 h-3.5 text-[#D97706] shrink-0" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Cloud, { className: "w-3.5 h-3.5 text-emerald-600 shrink-0" }),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-					className: "hidden sm:inline",
+					className: "hidden sm:inline tabular-nums",
 					children: buttonLabel
 				}),
 				pendingCount > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-					className: "sm:hidden font-mono text-[11px]",
+					className: "sm:hidden font-mono text-[11px] tabular-nums",
 					children: pendingCount
 				}),
-				needRefresh && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "w-2 h-2 rounded-full bg-[#D97706] shrink-0" })
+				needRefresh && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "w-2 h-2 rounded-full bg-[#D97706] shrink-0" }),
+				(isWorking || pendingCount > 0) && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+					"aria-hidden": "true",
+					className: "absolute inset-x-0 bottom-0 h-[2.5px] bg-blue-200/70 overflow-hidden",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: `block h-full transition-[width] duration-300 ease-out ${!isOnline || isWeakNetwork ? "bg-amber-500" : "bg-[#155EEF]"}`,
+						style: { width: `${batchTotal > 0 ? Math.max(8, progressPercent) : isWorking ? 35 : 0}%` }
+					})
+				})
 			]
 		}), open && typeof document !== "undefined" && (0, import_react_dom.createPortal)(/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 			ref: popoverRef,
@@ -145183,20 +145680,43 @@ var SyncHeaderControl = () => {
 						children: updating ? "A atualizar..." : "Atualizar Agora"
 					})]
 				}),
+				(isWorking || pendingCount > 0 || batchTotal > 0) && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "px-4 py-2 bg-[#F8FAFF] border-b border-[#DCE6F5] space-y-1.5 shrink-0",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center justify-between gap-2 text-[11px]",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "font-bold text-[#0A2E6E] truncate",
+							children: !isOnline ? "Aguardar internet para confirmar no Firebase" : isWeakNetwork && pendingCount > 0 ? "Rede fraca — dados protegidos na fila" : currentItemLabel ? `A guardar: ${currentItemLabel}` : pendingCount > 0 ? `Faltam ${pendingCount} registo(s) na fila` : "Confirmado no Firebase"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "font-mono font-bold text-[#155EEF] tabular-nums shrink-0",
+							children: batchTotal > 0 ? `${batchDone}/${batchTotal} · ${progressPercent}%` : pendingCount > 0 ? `${pendingCount} pend.` : "100%"
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "w-full h-1.5 rounded-full bg-slate-200 overflow-hidden",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							role: "progressbar",
+							"aria-valuemin": 0,
+							"aria-valuemax": 100,
+							"aria-valuenow": batchTotal > 0 ? progressPercent : pendingCount === 0 ? 100 : 12,
+							className: `h-full rounded-full transition-[width] duration-300 ease-out ${!isOnline || isWeakNetwork ? "bg-amber-500" : pendingCount === 0 && batchTotal > 0 ? "bg-emerald-500" : "bg-[#155EEF]"}`,
+							style: { width: `${batchTotal > 0 ? Math.max(pendingCount === 0 ? 100 : 6, progressPercent) : pendingCount === 0 ? 100 : isWorking ? 30 : 8}%` }
+						})
+					})]
+				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "p-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 bg-white shrink-0",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: "text-xs text-slate-700",
+						className: "text-xs text-slate-700 tabular-nums",
 						children: pendingCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
 							className: "font-semibold text-amber-800",
 							children: [
 								pendingCount,
 								" ",
-								pendingCount === 1 ? "operação na fila (sincronização automática)" : "operações na fila (sincronização automática)"
+								pendingCount === 1 ? "registo na fila (sai após confirmação no Firebase)" : "registos na fila (saem após confirmação no Firebase)"
 							]
 						}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
 							className: "font-semibold text-emerald-700 inline-flex items-center gap-1",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, { className: "w-3.5 h-3.5 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Tudo sincronizado automaticamente" })]
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, { className: "w-3.5 h-3.5 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Tudo confirmado no Firebase" })]
 						})
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						className: "flex items-center gap-1.5",
@@ -145256,9 +145776,19 @@ var SyncHeaderControl = () => {
 									children: item.error
 								})
 							]
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-							className: `text-[11px] font-bold whitespace-nowrap ${item.status === "synced" ? "text-emerald-700" : item.status === "error" ? "text-red-600" : "text-amber-700"}`,
-							children: item.status === "synced" ? "Sincronizado" : item.status === "syncing" ? "A enviar..." : item.status === "error" ? "Erro" : "Na fila"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-1.5 shrink-0",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: `text-[11px] font-bold whitespace-nowrap ${item.status === "synced" ? "text-emerald-700" : item.status === "error" ? "text-red-600" : "text-amber-700"}`,
+								children: item.status === "synced" ? "Confirmado" : item.status === "syncing" ? "A enviar..." : item.status === "error" ? "Erro" : "Na fila"
+							}), item.status === "error" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: () => discardFailed(item.id),
+								title: "Descartar este item com erro permanente",
+								"aria-label": "Descartar item com erro",
+								className: "p-1 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors",
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Trash2, { className: "w-3 h-3" })
+							})]
 						})]
 					}, item.id))
 				}),
@@ -147068,7 +147598,14 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 					...plainPayload,
 					createdAt: now,
 					updatedAt: now
-				}));
+				}), { fallbackReplay: {
+					label: `Contribuição de ${cleanName}`,
+					collectionName: "contributions",
+					docId: contribId,
+					opType: "set",
+					payload: plainPayload,
+					timestampFields: ["createdAt", "updatedAt"]
+				} });
 			}
 			applyOptimisticCollectionCache("contributions", (prev) => [{
 				id: contribId,
@@ -147111,7 +147648,14 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 			else await fastCommit(`Confirmar contribuição de ${contrib.memberName}`, `contributions/${contrib.id}`, updateDoc(doc(db, "contributions", contrib.id), {
 				status: "confirmed",
 				updatedAt: serverTimestamp()
-			}));
+			}), { fallbackReplay: {
+				label: `Confirmar contribuição de ${contrib.memberName}`,
+				collectionName: "contributions",
+				docId: contrib.id,
+				opType: "update",
+				payload: { status: "confirmed" },
+				timestampFields: ["updatedAt"]
+			} });
 			applyOptimisticCollectionCache("contributions", (prev) => prev.map((c) => c.id === contrib.id ? {
 				...c,
 				status: "confirmed"
@@ -147171,7 +147715,14 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 					...plainPayload,
 					createdAt: now,
 					updatedAt: now
-				}));
+				}), { fallbackReplay: {
+					label: `Despesa "${cleanTitle}"`,
+					collectionName: "expenses",
+					docId: expId,
+					opType: "set",
+					payload: plainPayload,
+					timestampFields: ["createdAt", "updatedAt"]
+				} });
 			}
 			applyOptimisticCollectionCache("expenses", (prev) => [{
 				id: expId,
@@ -147213,7 +147764,14 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 			else await fastCommit(`Pagar despesa "${expense.title}"`, `expenses/${expense.id}`, updateDoc(doc(db, "expenses", expense.id), {
 				status: "paid",
 				updatedAt: serverTimestamp()
-			}));
+			}), { fallbackReplay: {
+				label: `Pagar despesa "${expense.title}"`,
+				collectionName: "expenses",
+				docId: expense.id,
+				opType: "update",
+				payload: { status: "paid" },
+				timestampFields: ["updatedAt"]
+			} });
 			applyOptimisticCollectionCache("expenses", (prev) => prev.map((item) => item.id === expense.id ? {
 				...item,
 				status: "paid"
@@ -147264,7 +147822,14 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 					...plainPayload,
 					createdAt: now,
 					updatedAt: now
-				}));
+				}), { fallbackReplay: {
+					label: `Nova empresa "${plainPayload.name}"`,
+					collectionName: "enterprises",
+					docId: entId,
+					opType: "set",
+					payload: plainPayload,
+					timestampFields: ["createdAt", "updatedAt"]
+				} });
 			}
 			applyOptimisticCollectionCache("enterprises", (prev) => [{
 				id: entId,
@@ -147778,7 +148343,30 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				eventId: linkedEvent ? linkedEvent.id : deleteField(),
 				eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : deleteField(),
 				updatedAt: serverTimestamp()
-			}));
+			}), { fallbackReplay: {
+				label: `Edição da contribuição de ${cleanName}`,
+				collectionName: "contributions",
+				docId: editingContrib.id,
+				opType: "update",
+				payload: {
+					memberId: matchedMember ? matchedMember.id : "__deleteField__",
+					memberName: cleanName,
+					originRegion: ecRegion,
+					country: cleanCountry,
+					category: ecCategory,
+					amount: numeric,
+					currency: ecCurrency,
+					amountAOA,
+					date: ecDate,
+					status: ecStatus,
+					fundOrigin: cleanOrigin || "__deleteField__",
+					reference: cleanRef || "__deleteField__",
+					notes: cleanNotes || "__deleteField__",
+					eventId: linkedEvent ? linkedEvent.id : "__deleteField__",
+					eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : "__deleteField__"
+				},
+				timestampFields: ["updatedAt"]
+			} });
 			applyOptimisticCollectionCache("contributions", (prev) => prev.map((item) => item.id === editingContrib.id ? {
 				...item,
 				memberId: matchedMember?.id,
@@ -147867,7 +148455,24 @@ var TreasuryModule = ({ members, directory = [], contributions, expenses, loans 
 				eventId: linkedEvent ? linkedEvent.id : deleteField(),
 				eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : deleteField(),
 				updatedAt: serverTimestamp()
-			}));
+			}), { fallbackReplay: {
+				label: `Edição do gasto "${cleanTitle}"`,
+				collectionName: "expenses",
+				docId: editingExpense.id,
+				opType: "update",
+				payload: {
+					title: cleanTitle,
+					category: eeCategory,
+					amountAOA: numeric,
+					date: eeDate,
+					beneficiary: cleanBen,
+					status: eeStatus,
+					notes: cleanNotes || "__deleteField__",
+					eventId: linkedEvent ? linkedEvent.id : "__deleteField__",
+					eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : "__deleteField__"
+				},
+				timestampFields: ["updatedAt"]
+			} });
 			applyOptimisticCollectionCache("expenses", (prev) => prev.map((item) => item.id === editingExpense.id ? {
 				...item,
 				title: cleanTitle,

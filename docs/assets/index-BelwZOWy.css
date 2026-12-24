@@ -112,7 +112,6 @@
     --color-emerald-900: oklch(37.8% .077 168.94);
     --color-cyan-300: oklch(86.5% .127 207.078);
     --color-cyan-400: oklch(78.9% .154 211.53);
-    --color-cyan-500: oklch(71.5% .143 215.221);
     --color-sky-50: oklch(97.7% .013 236.62);
     --color-sky-100: oklch(95.1% .026 236.824);
     --color-sky-200: oklch(90.1% .058 230.902);
@@ -125,9 +124,12 @@
     --color-blue-700: oklch(48.8% .243 264.376);
     --color-blue-800: oklch(42.4% .199 265.638);
     --color-blue-900: oklch(37.9% .146 265.522);
-    --color-indigo-100: oklch(93% .034 272.788);
+    --color-purple-50: oklch(97.7% .014 308.299);
+    --color-purple-200: oklch(90.2% .063 306.703);
     --color-purple-300: oklch(82.7% .119 306.383);
     --color-purple-400: oklch(71.4% .203 305.504);
+    --color-purple-700: oklch(49.6% .265 301.924);
+    --color-purple-800: oklch(43.8% .218 303.724);
     --color-purple-900: oklch(38.1% .176 304.987);
     --color-pink-50: oklch(97.1% .014 343.198);
     --color-pink-200: oklch(89.9% .061 343.231);
@@ -527,10 +529,6 @@
 
   .inset-x-0 {
     inset-inline: 0;
-  }
-
-  .inset-y-0 {
-    inset-block: 0;
   }
 
   .-top-1\.5 {
@@ -1085,16 +1083,16 @@
     height: calc(var(--spacing) * 40);
   }
 
+  .h-\[2\.5px\] {
+    height: 2.5px;
+  }
+
   .h-\[18px\] {
     height: 18px;
   }
 
   .h-\[320px\] {
     height: 320px;
-  }
-
-  .h-auto {
-    height: auto;
   }
 
   .h-full {
@@ -1221,6 +1219,10 @@
     min-height: 80px;
   }
 
+  .min-h-\[210px\] {
+    min-height: 210px;
+  }
+
   .min-h-\[240px\] {
     min-height: 240px;
   }
@@ -1239,10 +1241,6 @@
 
   .w-1\.5 {
     width: calc(var(--spacing) * 1.5);
-  }
-
-  .w-1\/3 {
-    width: 33.3333%;
   }
 
   .w-2 {
@@ -1419,10 +1417,6 @@
 
   .min-w-\[320px\] {
     min-width: 320px;
-  }
-
-  .min-w-\[340px\] {
-    min-width: 340px;
   }
 
   .flex-1 {
@@ -1845,10 +1839,6 @@
     border-color: oklab(32.0729% -.0184564 -.117053 / .25);
   }
 
-  .border-\[\#1D407D\]\/80 {
-    border-color: oklab(38.153% -.0181099 -.109854 / .8);
-  }
-
   .border-\[\#1E4A8F\] {
     border-color: #1e4a8f;
   }
@@ -1863,6 +1853,10 @@
 
   .border-\[\#155EEF\]\/30 {
     border-color: oklab(53.6741% -.03113 -.226476 / .3);
+  }
+
+  .border-\[\#155EEF\]\/35 {
+    border-color: oklab(53.6741% -.03113 -.226476 / .35);
   }
 
   .border-\[\#155EEF\]\/40 {
@@ -1965,6 +1959,16 @@
     border-color: var(--color-blue-200);
   }
 
+  .border-blue-200\/90 {
+    border-color: #bedbffe6;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .border-blue-200\/90 {
+      border-color: color-mix(in oklab, var(--color-blue-200) 90%, transparent);
+    }
+  }
+
   .border-blue-400\/30 {
     border-color: #54a2ff4d;
   }
@@ -1995,16 +1999,6 @@
     }
   }
 
-  .border-cyan-400\/30 {
-    border-color: #00d2ef4d;
-  }
-
-  @supports (color: color-mix(in lab, red, red)) {
-    .border-cyan-400\/30 {
-      border-color: color-mix(in oklab, var(--color-cyan-400) 30%, transparent);
-    }
-  }
-
   .border-cyan-400\/35 {
     border-color: #00d2ef59;
   }
@@ -2029,8 +2023,22 @@
     }
   }
 
+  .border-emerald-200\/90 {
+    border-color: #a4f4cfe6;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .border-emerald-200\/90 {
+      border-color: color-mix(in oklab, var(--color-emerald-200) 90%, transparent);
+    }
+  }
+
   .border-emerald-300 {
     border-color: var(--color-emerald-300);
+  }
+
+  .border-emerald-400 {
+    border-color: var(--color-emerald-400);
   }
 
   .border-emerald-400\/25 {
@@ -2071,6 +2079,20 @@
     border-color: var(--color-pink-200);
   }
 
+  .border-purple-200 {
+    border-color: var(--color-purple-200);
+  }
+
+  .border-purple-200\/90 {
+    border-color: #e9d5ffe6;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .border-purple-200\/90 {
+      border-color: color-mix(in oklab, var(--color-purple-200) 90%, transparent);
+    }
+  }
+
   .border-purple-400\/25 {
     border-color: #c07eff40;
   }
@@ -2109,6 +2131,16 @@
 
   .border-slate-200 {
     border-color: var(--color-slate-200);
+  }
+
+  .border-slate-200\/70 {
+    border-color: #e2e8f0b3;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .border-slate-200\/70 {
+      border-color: color-mix(in oklab, var(--color-slate-200) 70%, transparent);
+    }
   }
 
   .border-slate-200\/80 {
@@ -2203,10 +2235,6 @@
     background-color: oklab(32.0729% -.0184564 -.117053 / .95);
   }
 
-  .bg-\[\#0A224F\]\/60 {
-    background-color: oklab(26.417% -.0130426 -.0872722 / .6);
-  }
-
   .bg-\[\#0A2456\] {
     background-color: #0a2456;
   }
@@ -2227,6 +2255,10 @@
     background-color: #1b6ce8;
   }
 
+  .bg-\[\#7C3AED\] {
+    background-color: #7c3aed;
+  }
+
   .bg-\[\#061A40\]\/55 {
     background-color: oklab(22.8563% -.0116646 -.0763825 / .55);
   }
@@ -2235,8 +2267,8 @@
     background-color: #155eef;
   }
 
-  .bg-\[\#05122B\]\/90 {
-    background-color: oklab(18.7262% -.00856999 -.0537252 / .9);
+  .bg-\[\#059669\] {
+    background-color: #059669;
   }
 
   .bg-\[\#D97706\] {
@@ -2321,8 +2353,22 @@
     }
   }
 
+  .bg-amber-50\/85 {
+    background-color: #fffbebd9;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .bg-amber-50\/85 {
+      background-color: color-mix(in oklab, var(--color-amber-50) 85%, transparent);
+    }
+  }
+
   .bg-amber-100 {
     background-color: var(--color-amber-100);
+  }
+
+  .bg-amber-400 {
+    background-color: var(--color-amber-400);
   }
 
   .bg-amber-400\/20 {
@@ -2367,6 +2413,16 @@
     }
   }
 
+  .bg-blue-50\/75 {
+    background-color: #eff6ffbf;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .bg-blue-50\/75 {
+      background-color: color-mix(in oklab, var(--color-blue-50) 75%, transparent);
+    }
+  }
+
   .bg-blue-50\/80 {
     background-color: #eff6ffcc;
   }
@@ -2377,18 +2433,22 @@
     }
   }
 
+  .bg-blue-200\/70 {
+    background-color: #bedbffb3;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .bg-blue-200\/70 {
+      background-color: color-mix(in oklab, var(--color-blue-200) 70%, transparent);
+    }
+  }
+
   .bg-blue-900 {
     background-color: var(--color-blue-900);
   }
 
-  .bg-cyan-500\/15 {
-    background-color: #00b7d726;
-  }
-
-  @supports (color: color-mix(in lab, red, red)) {
-    .bg-cyan-500\/15 {
-      background-color: color-mix(in oklab, var(--color-cyan-500) 15%, transparent);
-    }
+  .bg-cyan-400 {
+    background-color: var(--color-cyan-400);
   }
 
   .bg-emerald-50 {
@@ -2415,6 +2475,16 @@
     }
   }
 
+  .bg-emerald-50\/65 {
+    background-color: #ecfdf5a6;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .bg-emerald-50\/65 {
+      background-color: color-mix(in oklab, var(--color-emerald-50) 65%, transparent);
+    }
+  }
+
   .bg-emerald-50\/70 {
     background-color: #ecfdf5b3;
   }
@@ -2425,8 +2495,32 @@
     }
   }
 
+  .bg-emerald-50\/75 {
+    background-color: #ecfdf5bf;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .bg-emerald-50\/75 {
+      background-color: color-mix(in oklab, var(--color-emerald-50) 75%, transparent);
+    }
+  }
+
   .bg-emerald-100 {
     background-color: var(--color-emerald-100);
+  }
+
+  .bg-emerald-100\/80 {
+    background-color: #d0fae5cc;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .bg-emerald-100\/80 {
+      background-color: color-mix(in oklab, var(--color-emerald-100) 80%, transparent);
+    }
+  }
+
+  .bg-emerald-400 {
+    background-color: var(--color-emerald-400);
   }
 
   .bg-emerald-500 {
@@ -2467,6 +2561,26 @@
 
   .bg-pink-50 {
     background-color: var(--color-pink-50);
+  }
+
+  .bg-purple-50\/70 {
+    background-color: #faf5ffb3;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .bg-purple-50\/70 {
+      background-color: color-mix(in oklab, var(--color-purple-50) 70%, transparent);
+    }
+  }
+
+  .bg-purple-50\/75 {
+    background-color: #faf5ffbf;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .bg-purple-50\/75 {
+      background-color: color-mix(in oklab, var(--color-purple-50) 75%, transparent);
+    }
   }
 
   .bg-purple-900 {
@@ -2789,6 +2903,16 @@
     }
   }
 
+  .bg-white\/75 {
+    background-color: #ffffffbf;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .bg-white\/75 {
+      background-color: color-mix(in oklab, var(--color-white) 75%, transparent);
+    }
+  }
+
   .bg-white\/80 {
     background-color: #fffc;
   }
@@ -2874,11 +2998,6 @@
     --tw-gradient-stops: var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position));
   }
 
-  .from-\[\#071A3E\] {
-    --tw-gradient-from: #071a3e;
-    --tw-gradient-stops: var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position));
-  }
-
   .from-\[\#061530\] {
     --tw-gradient-from: #061530;
     --tw-gradient-stops: var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position));
@@ -2900,11 +3019,6 @@
   }
 
   .from-slate-950\/85 {
-    --tw-gradient-stops: var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position));
-  }
-
-  .from-transparent {
-    --tw-gradient-from: transparent;
     --tw-gradient-stops: var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position));
   }
 
@@ -2932,20 +3046,8 @@
     --tw-gradient-stops: var(--tw-gradient-via-stops);
   }
 
-  .via-\[\#0B2558\] {
-    --tw-gradient-via: #0b2558;
-    --tw-gradient-via-stops: var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-via) var(--tw-gradient-via-position), var(--tw-gradient-to) var(--tw-gradient-to-position);
-    --tw-gradient-stops: var(--tw-gradient-via-stops);
-  }
-
   .via-\[\#00F5A0\] {
     --tw-gradient-via: #00f5a0;
-    --tw-gradient-via-stops: var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-via) var(--tw-gradient-via-position), var(--tw-gradient-to) var(--tw-gradient-to-position);
-    --tw-gradient-stops: var(--tw-gradient-via-stops);
-  }
-
-  .via-\[\#081F4A\] {
-    --tw-gradient-via: #081f4a;
     --tw-gradient-via-stops: var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-via) var(--tw-gradient-via-position), var(--tw-gradient-to) var(--tw-gradient-to-position);
     --tw-gradient-stops: var(--tw-gradient-via-stops);
   }
@@ -2964,21 +3066,6 @@
 
   .via-\[\#F4B400\] {
     --tw-gradient-via: #f4b400;
-    --tw-gradient-via-stops: var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-via) var(--tw-gradient-via-position), var(--tw-gradient-to) var(--tw-gradient-to-position);
-    --tw-gradient-stops: var(--tw-gradient-via-stops);
-  }
-
-  .via-cyan-300\/10 {
-    --tw-gradient-via: #53eafd1a;
-  }
-
-  @supports (color: color-mix(in lab, red, red)) {
-    .via-cyan-300\/10 {
-      --tw-gradient-via: color-mix(in oklab, var(--color-cyan-300) 10%, transparent);
-    }
-  }
-
-  .via-cyan-300\/10 {
     --tw-gradient-via-stops: var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-via) var(--tw-gradient-via-position), var(--tw-gradient-to) var(--tw-gradient-to-position);
     --tw-gradient-stops: var(--tw-gradient-via-stops);
   }
@@ -3038,23 +3125,8 @@
     --tw-gradient-stops: var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position));
   }
 
-  .to-\[\#05122B\] {
-    --tw-gradient-to: #05122b;
-    --tw-gradient-stops: var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position));
-  }
-
-  .to-\[\#061530\] {
-    --tw-gradient-to: #061530;
-    --tw-gradient-stops: var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position));
-  }
-
   .to-\[\#082252\] {
     --tw-gradient-to: #082252;
-    --tw-gradient-stops: var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position));
-  }
-
-  .to-\[\#FF3D71\] {
-    --tw-gradient-to: #ff3d71;
     --tw-gradient-stops: var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position));
   }
 
@@ -3445,10 +3517,6 @@
     line-height: var(--tw-leading, var(--text-xs--line-height));
   }
 
-  .text-\[9\.5px\] {
-    font-size: 9.5px;
-  }
-
   .text-\[10\.5px\] {
     font-size: 10.5px;
   }
@@ -3561,6 +3629,10 @@
     color: #00f5a0;
   }
 
+  .text-\[\#7C3AED\] {
+    color: #7c3aed;
+  }
+
   .text-\[\#8A5A00\] {
     color: #8a5a00;
   }
@@ -3583,6 +3655,10 @@
 
   .text-\[\#155EEF\]\/40 {
     color: oklab(53.6741% -.03113 -.226476 / .4);
+  }
+
+  .text-\[\#059669\] {
+    color: #059669;
   }
 
   .text-\[\#C06CFF\] {
@@ -3699,16 +3775,6 @@
     }
   }
 
-  .text-blue-200\/80 {
-    color: #bedbffcc;
-  }
-
-  @supports (color: color-mix(in lab, red, red)) {
-    .text-blue-200\/80 {
-      color: color-mix(in oklab, var(--color-blue-200) 80%, transparent);
-    }
-  }
-
   .text-blue-200\/85 {
     color: #bedbffd9;
   }
@@ -3741,8 +3807,28 @@
     color: var(--color-blue-800);
   }
 
+  .text-blue-800\/80 {
+    color: #193cb8cc;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .text-blue-800\/80 {
+      color: color-mix(in oklab, var(--color-blue-800) 80%, transparent);
+    }
+  }
+
   .text-blue-900 {
     color: var(--color-blue-900);
+  }
+
+  .text-blue-900\/80 {
+    color: #1c398ecc;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .text-blue-900\/80 {
+      color: color-mix(in oklab, var(--color-blue-900) 80%, transparent);
+    }
   }
 
   .text-emerald-300 {
@@ -3761,12 +3847,60 @@
     color: var(--color-emerald-800);
   }
 
+  .text-emerald-800\/80 {
+    color: #005f46cc;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .text-emerald-800\/80 {
+      color: color-mix(in oklab, var(--color-emerald-800) 80%, transparent);
+    }
+  }
+
   .text-emerald-900 {
     color: var(--color-emerald-900);
   }
 
+  .text-emerald-900\/80 {
+    color: #004e3bcc;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .text-emerald-900\/80 {
+      color: color-mix(in oklab, var(--color-emerald-900) 80%, transparent);
+    }
+  }
+
   .text-pink-800 {
     color: var(--color-pink-800);
+  }
+
+  .text-purple-700 {
+    color: var(--color-purple-700);
+  }
+
+  .text-purple-800\/80 {
+    color: #6e11b0cc;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .text-purple-800\/80 {
+      color: color-mix(in oklab, var(--color-purple-800) 80%, transparent);
+    }
+  }
+
+  .text-purple-900 {
+    color: var(--color-purple-900);
+  }
+
+  .text-purple-900\/80 {
+    color: #59168bcc;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .text-purple-900\/80 {
+      color: color-mix(in oklab, var(--color-purple-900) 80%, transparent);
+    }
   }
 
   .text-red-300 {
@@ -3813,16 +3947,6 @@
 
   .text-sky-900 {
     color: var(--color-sky-900);
-  }
-
-  .text-slate-200\/95 {
-    color: #e2e8f0f2;
-  }
-
-  @supports (color: color-mix(in lab, red, red)) {
-    .text-slate-200\/95 {
-      color: color-mix(in oklab, var(--color-slate-200) 95%, transparent);
-    }
   }
 
   .text-slate-300 {
@@ -3977,6 +4101,10 @@
     opacity: .2;
   }
 
+  .opacity-45 {
+    opacity: .45;
+  }
+
   .opacity-60 {
     opacity: .6;
   }
@@ -4072,6 +4200,12 @@
     backdrop-filter: var(--tw-backdrop-blur, ) var(--tw-backdrop-brightness, ) var(--tw-backdrop-contrast, ) var(--tw-backdrop-grayscale, ) var(--tw-backdrop-hue-rotate, ) var(--tw-backdrop-invert, ) var(--tw-backdrop-opacity, ) var(--tw-backdrop-saturate, ) var(--tw-backdrop-sepia, );
   }
 
+  .backdrop-blur-\[2px\] {
+    --tw-backdrop-blur: blur(2px);
+    -webkit-backdrop-filter: var(--tw-backdrop-blur, ) var(--tw-backdrop-brightness, ) var(--tw-backdrop-contrast, ) var(--tw-backdrop-grayscale, ) var(--tw-backdrop-hue-rotate, ) var(--tw-backdrop-invert, ) var(--tw-backdrop-opacity, ) var(--tw-backdrop-saturate, ) var(--tw-backdrop-sepia, );
+    backdrop-filter: var(--tw-backdrop-blur, ) var(--tw-backdrop-brightness, ) var(--tw-backdrop-contrast, ) var(--tw-backdrop-grayscale, ) var(--tw-backdrop-hue-rotate, ) var(--tw-backdrop-invert, ) var(--tw-backdrop-opacity, ) var(--tw-backdrop-saturate, ) var(--tw-backdrop-sepia, );
+  }
+
   .backdrop-blur-md {
     --tw-backdrop-blur: blur(var(--blur-md));
     -webkit-backdrop-filter: var(--tw-backdrop-blur, ) var(--tw-backdrop-brightness, ) var(--tw-backdrop-contrast, ) var(--tw-backdrop-grayscale, ) var(--tw-backdrop-hue-rotate, ) var(--tw-backdrop-invert, ) var(--tw-backdrop-opacity, ) var(--tw-backdrop-saturate, ) var(--tw-backdrop-sepia, );
@@ -4092,6 +4226,12 @@
 
   .transition {
     transition-property: color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to, opacity, box-shadow, transform, translate, scale, rotate, filter, -webkit-backdrop-filter, backdrop-filter, display, content-visibility, overlay, pointer-events;
+    transition-timing-function: var(--tw-ease, var(--default-transition-timing-function));
+    transition-duration: var(--tw-duration, var(--default-transition-duration));
+  }
+
+  .transition-\[width\] {
+    transition-property: width;
     transition-timing-function: var(--tw-ease, var(--default-transition-timing-function));
     transition-duration: var(--tw-duration, var(--default-transition-duration));
   }
@@ -4460,16 +4600,6 @@
       }
     }
 
-    .hover\:bg-white\/15:hover {
-      background-color: #ffffff26;
-    }
-
-    @supports (color: color-mix(in lab, red, red)) {
-      .hover\:bg-white\/15:hover {
-        background-color: color-mix(in oklab, var(--color-white) 15%, transparent);
-      }
-    }
-
     .hover\:bg-white\/20:hover {
       background-color: #fff3;
     }
@@ -4803,11 +4933,6 @@
 
     .sm\:text-right {
       text-align: right;
-    }
-
-    .sm\:text-2xl {
-      font-size: var(--text-2xl);
-      line-height: var(--tw-leading, var(--text-2xl--line-height));
     }
 
     .sm\:text-4xl {

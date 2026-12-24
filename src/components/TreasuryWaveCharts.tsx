@@ -34,6 +34,7 @@ export interface ComparativeWaveSparklineProps {
   tone?: 'light' | 'dark';
   className?: string;
   showLegend?: boolean;
+  fillContainer?: boolean;
   ariaLabel?: string;
 }
 
@@ -63,6 +64,7 @@ export const ComparativeWaveSparkline: React.FC<ComparativeWaveSparklineProps> =
   tone = 'light',
   className = '',
   showLegend = true,
+  fillContainer = false,
   ariaLabel = 'Gráfico ondulado comparativo em néon',
 }) => {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
@@ -111,7 +113,11 @@ export const ComparativeWaveSparkline: React.FC<ComparativeWaveSparklineProps> =
   const isDark = tone === 'dark';
 
   return (
-    <div className={`relative w-full bg-transparent overflow-hidden ${className}`}>
+    <div
+      className={`relative w-full bg-transparent overflow-hidden ${
+        fillContainer ? 'h-full' : ''
+      } ${className}`}
+    >
       {showLegend && normalized.prepared.length > 0 && (
         <div className="px-3.5 pb-1 flex flex-wrap items-center gap-x-3 gap-y-0.5">
           {normalized.prepared.map((s) => (
@@ -137,8 +143,8 @@ export const ComparativeWaveSparkline: React.FC<ComparativeWaveSparklineProps> =
       <svg
         viewBox={`0 0 ${w} ${h}`}
         preserveAspectRatio="none"
-        className="w-full block select-none"
-        style={{ height: `${h}px` }}
+        className={`w-full block select-none ${fillContainer ? 'h-full' : ''}`}
+        style={fillContainer ? undefined : { height: `${h}px` }}
         role="img"
         aria-label={ariaLabel}
       >

@@ -1170,7 +1170,17 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             ...plainPayload,
             createdAt: now,
             updatedAt: now,
-          })
+          }),
+          {
+            fallbackReplay: {
+              label: `Contribuição de ${cleanName}`,
+              collectionName: 'contributions',
+              docId: contribId,
+              opType: 'set',
+              payload: plainPayload,
+              timestampFields: ['createdAt', 'updatedAt'],
+            },
+          }
         );
       }
       applyOptimisticCollectionCache<Contribution>('contributions', (prev) => [
@@ -1226,7 +1236,17 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           updateDoc(doc(db, 'contributions', contrib.id), {
             status: 'confirmed',
             updatedAt: serverTimestamp(),
-          })
+          }),
+          {
+            fallbackReplay: {
+              label: `Confirmar contribuição de ${contrib.memberName}`,
+              collectionName: 'contributions',
+              docId: contrib.id,
+              opType: 'update',
+              payload: { status: 'confirmed' },
+              timestampFields: ['updatedAt'],
+            },
+          }
         );
       }
       applyOptimisticCollectionCache<Contribution>('contributions', (prev) =>
@@ -1297,7 +1317,17 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             ...plainPayload,
             createdAt: now,
             updatedAt: now,
-          })
+          }),
+          {
+            fallbackReplay: {
+              label: `Despesa "${cleanTitle}"`,
+              collectionName: 'expenses',
+              docId: expId,
+              opType: 'set',
+              payload: plainPayload,
+              timestampFields: ['createdAt', 'updatedAt'],
+            },
+          }
         );
       }
       applyOptimisticCollectionCache<Expense>('expenses', (prev) => [
@@ -1352,7 +1382,17 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           updateDoc(doc(db, 'expenses', expense.id), {
             status: 'paid',
             updatedAt: serverTimestamp(),
-          })
+          }),
+          {
+            fallbackReplay: {
+              label: `Pagar despesa "${expense.title}"`,
+              collectionName: 'expenses',
+              docId: expense.id,
+              opType: 'update',
+              payload: { status: 'paid' },
+              timestampFields: ['updatedAt'],
+            },
+          }
         );
       }
       applyOptimisticCollectionCache<Expense>('expenses', (prev) =>
@@ -1412,7 +1452,17 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             ...plainPayload,
             createdAt: now,
             updatedAt: now,
-          })
+          }),
+          {
+            fallbackReplay: {
+              label: `Nova empresa "${plainPayload.name}"`,
+              collectionName: 'enterprises',
+              docId: entId,
+              opType: 'set',
+              payload: plainPayload,
+              timestampFields: ['createdAt', 'updatedAt'],
+            },
+          }
         );
       }
       applyOptimisticCollectionCache<FamilyEnterprise>('enterprises', (prev) => [
@@ -2136,7 +2186,33 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             eventId: linkedEvent ? linkedEvent.id : deleteField(),
             eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : deleteField(),
             updatedAt: serverTimestamp(),
-          })
+          }),
+          {
+            fallbackReplay: {
+              label: `Edição da contribuição de ${cleanName}`,
+              collectionName: 'contributions',
+              docId: editingContrib.id,
+              opType: 'update',
+              payload: {
+                memberId: matchedMember ? matchedMember.id : '__deleteField__',
+                memberName: cleanName,
+                originRegion: ecRegion,
+                country: cleanCountry,
+                category: ecCategory,
+                amount: numeric,
+                currency: ecCurrency,
+                amountAOA,
+                date: ecDate,
+                status: ecStatus,
+                fundOrigin: cleanOrigin || '__deleteField__',
+                reference: cleanRef || '__deleteField__',
+                notes: cleanNotes || '__deleteField__',
+                eventId: linkedEvent ? linkedEvent.id : '__deleteField__',
+                eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : '__deleteField__',
+              },
+              timestampFields: ['updatedAt'],
+            },
+          }
         );
       }
 
@@ -2245,7 +2321,27 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             eventId: linkedEvent ? linkedEvent.id : deleteField(),
             eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : deleteField(),
             updatedAt: serverTimestamp(),
-          })
+          }),
+          {
+            fallbackReplay: {
+              label: `Edição do gasto "${cleanTitle}"`,
+              collectionName: 'expenses',
+              docId: editingExpense.id,
+              opType: 'update',
+              payload: {
+                title: cleanTitle,
+                category: eeCategory,
+                amountAOA: numeric,
+                date: eeDate,
+                beneficiary: cleanBen,
+                status: eeStatus,
+                notes: cleanNotes || '__deleteField__',
+                eventId: linkedEvent ? linkedEvent.id : '__deleteField__',
+                eventTitle: linkedEvent ? sanitizeField(linkedEvent.title, 160) : '__deleteField__',
+              },
+              timestampFields: ['updatedAt'],
+            },
+          }
         );
       }
       applyOptimisticCollectionCache<Expense>('expenses', (prev) =>
@@ -3122,49 +3218,85 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       </div>
 
       {/* Sub-navigation Tabs */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center p-1 bg-slate-100 rounded-lg border border-slate-200 overflow-x-auto">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div
+          role="tablist"
+          aria-label="Áreas da Caixa & Empresas"
+          className="flex items-center gap-1 p-1 bg-slate-100/90 rounded-xl border border-[#DCE6F5] overflow-x-auto max-w-full"
+        >
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'contributions'}
             onClick={() => setTab('contributions')}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
-              tab === 'contributions' ? 'bg-white text-[#0A2E6E] shadow-sm' : 'text-slate-600'
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap transition-colors ${
+              tab === 'contributions'
+                ? 'bg-white text-[#0A2E6E] shadow-xs ring-1 ring-[#DCE6F5]'
+                : 'text-slate-600 hover:text-[#0A2E6E] hover:bg-white/60'
             }`}
           >
-            Contribuições ({contributions.length})
+            <span>Contribuições</span>
+            <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${tab === 'contributions' ? 'bg-[#DCEEFF] text-[#0A2E6E]' : 'bg-slate-200/80 text-slate-600'}`}>
+              {contributions.length}
+            </span>
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'expenses'}
             onClick={() => setTab('expenses')}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
-              tab === 'expenses' ? 'bg-white text-[#0A2E6E] shadow-sm' : 'text-slate-600'
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap transition-colors ${
+              tab === 'expenses'
+                ? 'bg-white text-[#0A2E6E] shadow-xs ring-1 ring-[#DCE6F5]'
+                : 'text-slate-600 hover:text-[#0A2E6E] hover:bg-white/60'
             }`}
           >
-            Gastos ({expenses.length})
+            <span>Gastos</span>
+            <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${tab === 'expenses' ? 'bg-[#DCEEFF] text-[#0A2E6E]' : 'bg-slate-200/80 text-slate-600'}`}>
+              {expenses.length}
+            </span>
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'loans'}
             onClick={() => setTab('loans')}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
-              tab === 'loans' ? 'bg-white text-[#0A2E6E] shadow-sm' : 'text-slate-600'
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap transition-colors ${
+              tab === 'loans'
+                ? 'bg-white text-[#0A2E6E] shadow-xs ring-1 ring-[#DCE6F5]'
+                : 'text-slate-600 hover:text-[#0A2E6E] hover:bg-white/60'
             }`}
           >
-            Empréstimos & Dívidas ({loans.length})
+            <span>Empréstimos</span>
+            <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${tab === 'loans' ? 'bg-[#DCEEFF] text-[#0A2E6E]' : 'bg-slate-200/80 text-slate-600'}`}>
+              {loans.length}
+            </span>
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'enterprises'}
             onClick={() => setTab('enterprises')}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
-              tab === 'enterprises' ? 'bg-white text-[#0A2E6E] shadow-sm' : 'text-slate-600'
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap transition-colors ${
+              tab === 'enterprises'
+                ? 'bg-white text-[#0A2E6E] shadow-xs ring-1 ring-[#DCE6F5]'
+                : 'text-slate-600 hover:text-[#0A2E6E] hover:bg-white/60'
             }`}
           >
-            Empresas Familiares ({enterprises.length})
+            <span>Empresas</span>
+            <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${tab === 'enterprises' ? 'bg-[#DCEEFF] text-[#0A2E6E]' : 'bg-slate-200/80 text-slate-600'}`}>
+              {enterprises.length}
+            </span>
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'stats'}
             onClick={() => setTab('stats')}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
-              tab === 'stats' ? 'bg-white text-[#0A2E6E] shadow-sm' : 'text-slate-600'
+            className={`px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap transition-colors ${
+              tab === 'stats'
+                ? 'bg-white text-[#0A2E6E] shadow-xs ring-1 ring-[#DCE6F5]'
+                : 'text-slate-600 hover:text-[#0A2E6E] hover:bg-white/60'
             }`}
           >
             Estatísticas
@@ -3172,12 +3304,21 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           {isSuperAdmin && (
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === 'access'}
               onClick={() => setTab('access')}
-              className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
-                tab === 'access' ? 'bg-white text-[#0A2E6E] shadow-sm' : 'text-slate-600'
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap transition-colors ${
+                tab === 'access'
+                  ? 'bg-white text-[#0A2E6E] shadow-xs ring-1 ring-[#DCE6F5]'
+                  : 'text-slate-600 hover:text-[#0A2E6E] hover:bg-white/60'
               }`}
             >
-              Acesso Contribuintes{revokedCount > 0 ? ` (${revokedCount} rev.)` : ''}
+              <span>Acesso</span>
+              {revokedCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 tabular-nums">
+                  {revokedCount} rev.
+                </span>
+              )}
             </button>
           )}
         </div>

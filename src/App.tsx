@@ -2221,6 +2221,20 @@ function FamilyPlatformApp() {
     ? fileRequests.filter((r) => r.status === 'pending').length
     : 0;
 
+  const hasPersonalDebts = isCoreFamilyMember && loans.some((loan) => {
+    if (loan.status === 'settled' || loan.remainingAmountAOA <= 0) return false;
+    if (loan.loanType !== 'emprestimo_concedido') return false;
+    if (loan.debtorUid && loan.debtorUid === activeAccount.uid) return true;
+    if (
+      activeAccount.linkedMemberId &&
+      loan.memberId &&
+      loan.memberId === activeAccount.linkedMemberId
+    ) {
+      return true;
+    }
+    return false;
+  });
+
   const handleGlobalSearchSelect = (target: GlobalSearchSelection) => {
     setJumpMemberId(target.memberId || null);
     setJumpPostId(target.postId || null);
@@ -2239,12 +2253,12 @@ function FamilyPlatformApp() {
         village={settings.village}
         logoImageUrl={settings.logoImageUrl}
         isCoreFamilyMember={isCoreFamilyMember}
-        hasPersonalDebts={false}
+        hasPersonalDebts={hasPersonalDebts}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Bar Contract (Profile shortcut + Global Search + Actions) */}
-        <header className="sticky top-0 z-30 bg-white border-b border-[#DCE6F5] px-4 sm:px-8 py-3 flex flex-wrap md:flex-nowrap items-center justify-between gap-3">
+        <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-sm border-b border-[#DCE6F5] shadow-[0_1px_3px_rgba(10,46,110,0.04)] px-4 sm:px-8 py-3 flex flex-wrap md:flex-nowrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"

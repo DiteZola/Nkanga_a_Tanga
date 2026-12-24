@@ -28,10 +28,12 @@ import {
 } from '../src/lib/offlineCache';
 import {
   applyReplayOpsToList,
+  computeSyncProgress,
   mergeReplayResultsWithConcurrentOps,
   pruneReplayOpsSafe,
   type OfflineReplayOperation,
 } from '../src/lib/offlineSyncQueue';
+import { buildAlternatingEventSequence } from '../src/lib/eventShowcase';
 import {
   buildActivityGrowthWaveSeries,
   buildMemberGrowthWaveSeries,
@@ -1375,6 +1377,52 @@ test('treasuryChartUtils builds KPI sparklines for Home and Treasury cards and s
   );
   assert.equal(png, null);
 });
+
+test('computeSyncProgress reports exact item-by-item percentages and handles empty queues safely', () => {
+  assert.equal(computeSyncProgress(0, 0, 0, 0), 100);
+  assert.equal(computeSyncProgress(0, 0, 0, 4), 0);
+  assert.equal(computeSyncProgress(5, 0, 0, 5), 0);
+  assert.equal(computeSyncProgress(5, 1, 0, 4), 20);
+  assert.equal(computeSyncProgress(5, 3, 0, 2), 60);
+  assert.equal(computeSyncProgress(5, 4, 1, 0), 100);
+  // Clamps gracefully when done+failed exceeds total
+  assert.equal(computeSyncProgress(2, 5, 1, 0), 100);
+  // Handles negative/invalid inputs defensively
+  assert.equal(computeSyncProgress(-3, -1, Number.NaN, 2), 0);
+});
+
+test('buildAlternatingEventSequence inserts each future event only after 2 to 4 random past events', () => {
+  const past = Array.from({ length: 6 }, (_, i) => ({ id: `past_${i + 1}` }));
+  const future = [{ id: 'fut_1' }, { id: 'fut_2' }];
+  // Deterministic RNG yielding 0.0 -> 2, 0.5 -> 3, 0.99 -> 4
+  const vals = [0.0, 0.99, 0.5];
+  let idx = 0;
+  const seq = buildAlternatingEventSequence(future, past, () => vals[idx++ % vals.length]);
+
+  assert.equal(seq[0].kind, 'past');
+  assert.equal(seq[1].kind, 'past');
+  assert.equal(seq[2].kind, 'future');
+  assert.equal(seq[2].event.id, 'fut_1');
+  assert.equal(seq[2].pastRunLength, 2);
+
+  assert.equal(seq[3].kind, 'past');
+  assert.equal(seq[4].kind, 'past');
+  assert.equal(seq[5].kind, 'past');
+  assert.equal(seq[6].kind, 'past');
+  assert.equal(seq[7].kind, 'future');
+  assert.equal(seq[7].event.id, 'fut_2');
+  assert.equal(seq[7].pastRunLength, 4);
+
+  // Edge cases
+  assert.equal(buildAlternatingEventSequence([], [], () => 0.5).length, 0);
+  assert.deepEqual(
+    buildAlternatingEventSequence(future, [], () => 0.5).map((x) => x.kind),
+    ['future', 'future']
+  );
+  assert.equal(buildAlternatingEventSequence([], past, () => 0.5).every((x) => x.kind === 'past'), true);
+});
+
+
 
 
 

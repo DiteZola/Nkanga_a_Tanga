@@ -1299,7 +1299,18 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
       </div>
 
       {/* Organized Official PDF Export Center */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <div className="space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-1 px-0.5">
+          <div>
+            <h3 className="text-sm font-extrabold uppercase tracking-wide text-[#0A2E6E]">
+              Relatórios Oficiais por Categoria (PDF)
+            </h3>
+            <p className="text-xs text-slate-500">
+              Escolha um documento específico abaixo para pré-visualizar ou descarregar.
+            </p>
+          </div>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className="bg-white border border-[#DCE6F5] rounded-2xl p-5 flex flex-col justify-between gap-4">
           <div>
             <h3 className="text-base font-bold text-[#0A2E6E]">
@@ -1518,6 +1529,7 @@ export const DocumentsModule: React.FC<DocumentsModuleProps> = ({
               </span>
             </button>
           </div>
+        </div>
         </div>
       </div>
 

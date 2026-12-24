@@ -705,7 +705,17 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
             createdAt: now,
             updatedAt: now,
           }),
-          { toastOnSuccess: true }
+          {
+            toastOnSuccess: true,
+            fallbackReplay: {
+              label: `Novo evento "${cleanTitle}"`,
+              collectionName: 'events',
+              docId: eventId,
+              opType: 'set',
+              payload: newPlain,
+              timestampFields: ['createdAt', 'updatedAt'],
+            },
+          }
         );
       }
 
@@ -846,7 +856,17 @@ export const EventsHistoryModule: React.FC<EventsHistoryModuleProps> = ({
             ...updatePlain,
             updatedAt: serverTimestamp(),
           }),
-          { toastOnSuccess: true }
+          {
+            toastOnSuccess: true,
+            fallbackReplay: {
+              label: `Edição do evento "${cleanTitle}"`,
+              collectionName: 'events',
+              docId: editingEvent.id,
+              opType: 'update',
+              payload: updatePlain,
+              timestampFields: ['updatedAt'],
+            },
+          }
         );
       }
 
