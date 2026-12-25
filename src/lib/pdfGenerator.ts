@@ -51,6 +51,9 @@ import {
 import {
   buildExpenseSummaryBreakdown,
   compareTreasuryRecordsAscByEvent,
+  computeTreasuryLedger,
+  isLoanContributionCategory,
+  isLoanExpenseCategory,
   isMeetingEvent,
   type MemberTreasuryReportRow,
 } from './treasuryUtils';
@@ -1842,12 +1845,14 @@ export async function generateMemberLineagePDF(
   const hasTreasuryContext = memberContribsInput.length > 0 || memberLoansInput.length > 0;
   if (hasTreasuryContext) {
     const memberContribs = memberContribsInput
-      .filter((c) =>
-        matchesMemberTreasuryRecord(c, {
-          memberId: member.id,
-          linkedUid: member.linkedUid,
-          fullName: member.fullName,
-        })
+      .filter(
+        (c) =>
+          !isLoanContributionCategory(c.category) &&
+          matchesMemberTreasuryRecord(c, {
+            memberId: member.id,
+            linkedUid: member.linkedUid,
+            fullName: member.fullName,
+          })
       )
       .sort((a, b) =>
         compareTreasuryRecordsAscByEvent(
@@ -2158,16 +2163,11 @@ export async function generateTreasuryPDF(
   const defaultRate = settings.defaultLoanInterestRate || 0;
   const defaultPeriod = settings.defaultLoanInterestPeriod || 'monthly';
 
-  const confirmedIn = contributions
-    .filter((c) => c.status === 'confirmed')
-    .reduce((acc, c) => acc + c.amountAOA, 0);
-  const pendingIn = contributions
-    .filter((c) => c.status === 'pending')
-    .reduce((acc, c) => acc + c.amountAOA, 0);
-  const totalOut = expenses
-    .filter((e) => e.status === 'paid' || e.status === 'approved')
-    .reduce((acc, e) => acc + e.amountAOA, 0);
-  const balance = confirmedIn - totalOut;
+  const ledger = computeTreasuryLedger(contributions, expenses, loans);
+  const confirmedIn = ledger.totalRevenueWithInterestAOA;
+  const pendingIn = ledger.pendingOperatingInAOA;
+  const totalOut = ledger.totalEffectiveExpensesWithInterestAOA;
+  const balance = ledger.balanceAOA;
 
   const loansWithMetrics = [...loans]
     .sort((a, b) =>
@@ -2195,8 +2195,8 @@ export async function generateTreasuryPDF(
   const boxW = 43;
   const boxes = [
     { label: 'Saldo em Caixa', val: formatAOA(balance) },
-    { label: 'Entradas Confirmadas', val: formatAOA(confirmedIn) },
-    { label: 'Gastos Aprov./Pagos', val: formatAOA(totalOut) },
+    { label: 'Receitas + Juros', val: formatAOA(confirmedIn) },
+    { label: 'Despesas + Juros', val: formatAOA(totalOut) },
     { label: 'Empréstimos (c/ Juros)', val: formatAOA(openLoansReceivable) },
   ];
 
@@ -2526,6 +2526,7 @@ export async function generateTreasuryPDF(
     { title: string; firstDate: string; lastDate: string; inAOA: number; outAOA: number; count: number }
   >();
   for (const c of sortedContributions) {
+    if (isLoanContributionCategory(c.category)) continue;
     if (!c.eventId && !c.eventTitle) continue;
     const key = c.eventId || `t:${normalizeText(c.eventTitle || '')}`;
     const item = eventAggMap.get(key) || {
@@ -2543,6 +2544,7 @@ export async function generateTreasuryPDF(
     eventAggMap.set(key, item);
   }
   for (const e of sortedExpenses) {
+    if (isLoanExpenseCategory(e.category)) continue;
     if (!e.eventId && !e.eventTitle) continue;
     const key = e.eventId || `t:${normalizeText(e.eventTitle || '')}`;
     const item = eventAggMap.get(key) || {
@@ -3544,16 +3546,10 @@ async function buildUnifiedHistoricalOfficialPDF(
   ) {
     const defaultRate = settings.defaultLoanInterestRate || 0;
     const defaultPeriod = settings.defaultLoanInterestPeriod || 'monthly';
-    const confirmedIn = optContribs
-      .filter((c) => c.status === 'confirmed')
-      .reduce((acc, c) => acc + (c.amountAOA || 0), 0);
-    const pendingIn = optContribs
-      .filter((c) => c.status === 'pending')
-      .reduce((acc, c) => acc + (c.amountAOA || 0), 0);
-    const totalOut = optExpenses
-      .filter((e) => e.status === 'paid' || e.status === 'approved')
-      .reduce((acc, e) => acc + (e.amountAOA || 0), 0);
-    const balance = confirmedIn - totalOut;
+    const ledger = computeTreasuryLedger(optContribs, optExpenses, optLoans);
+    const confirmedIn = ledger.operatingInAOA;
+    const pendingIn = ledger.pendingOperatingInAOA;
+    const balance = ledger.balanceAOA;
     const loanMetrics = optLoans.map((l) => ({
       loan: l,
       metrics: calculateLoanMetrics(l, defaultRate, defaultPeriod),
@@ -3568,8 +3564,9 @@ async function buildUnifiedHistoricalOfficialPDF(
       (acc, x) => acc + x.metrics.accumulatedInterestAOA,
       0
     );
+    const operatingContribs = optContribs.filter((c) => !isLoanContributionCategory(c.category));
     const activeContributorsSet = new Set(
-      optContribs.map((c) => c.memberId || normalizeText(c.memberName)).filter(Boolean)
+      operatingContribs.map((c) => c.memberId || normalizeText(c.memberName)).filter(Boolean)
     );
     const expBreakdown = buildExpenseSummaryBreakdown(optExpenses);
 
@@ -3588,8 +3585,8 @@ async function buildUnifiedHistoricalOfficialPDF(
     const boxW = 43.5;
     const officialTreasuryBoxes = [
       { label: 'Saldo em Caixa', val: formatAOA(balance) },
-      { label: 'Entradas Confirmadas', val: formatAOA(confirmedIn) },
-      { label: 'Despesas Pagas/Aprov.', val: formatAOA(totalOut) },
+      { label: 'Receitas + Juros', val: formatAOA(ledger.totalRevenueWithInterestAOA) },
+      { label: 'Despesas Pagas/Aprov.', val: formatAOA(ledger.totalEffectiveExpensesWithInterestAOA) },
       { label: 'Empréstimos c/ Juros', val: formatAOA(openLoansReceivable) },
     ];
     officialTreasuryBoxes.forEach((b, i) => {
@@ -3612,13 +3609,16 @@ async function buildUnifiedHistoricalOfficialPDF(
       startY: y,
       head: [['Indicador da Caixa da Família', 'Detalhe Resumido', 'Valor (Kz)']],
       body: [
-        ['Contribuições Confirmadas', `${optContribs.filter((c) => c.status === 'confirmed').length} registo(s)`, formatAOA(confirmedIn)],
-        ['Contribuições Pendentes', `${optContribs.filter((c) => c.status === 'pending').length} registo(s)`, formatAOA(pendingIn)],
+        ['Contribuições Confirmadas', `${operatingContribs.filter((c) => c.status === 'confirmed').length} registo(s)`, formatAOA(confirmedIn)],
+        ['Juros Ganhos (Empréstimos)', 'Receita efetivamente recebida', formatAOA(ledger.loanInterestEarnedAOA)],
+        ['Contribuições Pendentes', `${operatingContribs.filter((c) => c.status === 'pending').length} registo(s)`, formatAOA(pendingIn)],
         ...expBreakdown.byCategory.map((cat) => [
           `Despesa: ${cat.category}`,
           `${cat.count} registo(s)`,
           formatAOA(cat.totalAOA),
         ]),
+        ['Capital Emprestado (Saída)', 'Empréstimos saídos da Caixa', formatAOA(ledger.loanPrincipalOutAOA)],
+        ['Capital Reembolsado', 'Recuperado (sem duplicação)', formatAOA(ledger.loanPrincipalRecoveredAOA)],
         ['Empréstimos Concedidos (a receber)', `${optLoans.filter((l) => l.loanType === 'emprestimo_concedido' && l.status !== 'settled').length} em aberto`, formatAOA(openLoansReceivable)],
         ['Dívidas Contraídas (a pagar)', `${optLoans.filter((l) => l.loanType === 'divida_contraida' && l.status !== 'settled').length} em aberto`, formatAOA(openDebtsPayable)],
         ['Juros Acumulados Totais', `${optLoans.length} operação(ões)`, formatAOA(totalInterestAccrued)],

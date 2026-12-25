@@ -172,6 +172,357 @@ export function isMeetingEvent(event: Pick<FamilyEvent, 'eventType' | 'title'>):
   return normTitle.includes('reuni') || normTitle.includes('assembleia');
 }
 
+export function isLoanContributionCategory(category?: string): boolean {
+  return category === 'Liquidacao Emprestimo' || category === 'Emprestimo Recebido';
+}
+
+export function isLoanExpenseCategory(category?: string): boolean {
+  return category === 'Concessao Emprestimo' || category === 'Liquidacao Divida';
+}
+
+export interface TreasuryLedgerSummary {
+  /** Receitas confirmadas reais (exclui reembolso de capital e entrada de dívidas). */
+  operatingInAOA: number;
+  /** Contribuições pendentes reais (exclui transferências de empréstimos). */
+  pendingOperatingInAOA: number;
+  /** Receitas confirmadas vindas de Angola (operacionais). */
+  angolaInAOA: number;
+  /** Receitas confirmadas vindas da Diáspora (operacionais). */
+  diasporaInAOA: number;
+  /** Despesas efetivas (pagas/aprovadas) reais (exclui concessão de empréstimos e amortização de dívidas). */
+  operatingOutAOA: number;
+  /** Despesas pendentes reais. */
+  pendingOperatingOutAOA: number;
+  /** Capital que saiu da Caixa em empréstimos concedidos (limitado ao principal do empréstimo). */
+  loanPrincipalOutAOA: number;
+  /** Capital reembolsado à Caixa (SEMPRE <= loanPrincipalOutAOA — nunca duplica saldo!). */
+  loanPrincipalRecoveredAOA: number;
+  /** Juros efetivamente ganhos e recebidos em empréstimos concedidos. */
+  loanInterestEarnedAOA: number;
+  /** Reembolsos órfãos/sem saída registada nem discriminação de juros (não duplicados no saldo). */
+  unmatchedLoanRepaymentAOA: number;
+  /** Capital recebido na Caixa proveniente de dívidas contraídas. */
+  debtPrincipalInAOA: number;
+  /** Capital amortizado (pago) referente a dívidas contraídas. */
+  debtPrincipalOutAOA: number;
+  /** Juros efetivamente pagos em dívidas contraídas. */
+  debtInterestPaidAOA: number;
+  /** Impacto líquido do capital de empréstimos na Caixa (recuperado - concedido). */
+  netLoanPrincipalInCaixaAOA: number;
+  /** Impacto líquido do capital de dívidas na Caixa (recebido - amortizado). */
+  netDebtPrincipalInCaixaAOA: number;
+  /** Receitas totais incluindo juros ganhos em empréstimos. */
+  totalRevenueWithInterestAOA: number;
+  /** Despesas totais incluindo juros pagos em dívidas. */
+  totalEffectiveExpensesWithInterestAOA: number;
+  /**
+   * Saldo real disponível em Caixa:
+   * (Receitas Operacionais + Juros Ganhos) - (Despesas Operacionais + Juros Pagos)
+   * + (Capital Emprestado Recuperado - Capital Emprestado Saído)
+   * + (Capital Dívida Recebido - Capital Dívida Amortizado)
+   */
+  balanceAOA: number;
+  /** Total bruto legado de contribuições confirmadas (apenas referência de auditoria). */
+  rawConfirmedContributionsAOA: number;
+  /** Total bruto legado de despesas efetivas (apenas referência de auditoria). */
+  rawEffectiveExpensesAOA: number;
+}
+
+function roundMoney(value: number): number {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+/**
+ * Canonical treasury accounting engine preventing loan principal duplication.
+ * Ensures that when a loan is repaid, ONLY the previously disbursed principal
+ * returns to cancel the outflow (never exceeding what left the box) and ONLY
+ * earned interest increases the balance above what was in the box before lending.
+ */
+export function computeTreasuryLedger(
+  contributions: readonly Contribution[],
+  expenses: readonly Expense[],
+  loans: readonly FamilyLoan[] = []
+): TreasuryLedgerSummary {
+  const loanById = new Map(loans.map((l) => [l.id, l]));
+
+  let operatingInAOA = 0;
+  let pendingOperatingInAOA = 0;
+  let angolaInAOA = 0;
+  let diasporaInAOA = 0;
+  let operatingOutAOA = 0;
+  let pendingOperatingOutAOA = 0;
+  let rawConfirmedContributionsAOA = 0;
+  let rawEffectiveExpensesAOA = 0;
+
+  // Group linked loan movements by loanId so duplicates or missing outflows never inflate balance
+  const grantedOutByLoan = new Map<string, number>();
+  const grantedInEntriesByLoan = new Map<string, Contribution[]>();
+  const debtInByLoan = new Map<string, number>();
+  const debtOutEntriesByLoan = new Map<string, Expense[]>();
+
+  // Unlinked legacy movements (no loanId or loan deleted)
+  let unlinkedLoanDisbursedAOA = 0;
+  let unlinkedLoanRepaidRaw = 0;
+  let unlinkedLoanExplicitInterest = 0;
+  let unlinkedLoanExplicitPrincipal = 0;
+  let unlinkedDebtInAOA = 0;
+  let unlinkedDebtOutAOA = 0;
+  let unlinkedDebtExplicitInterest = 0;
+  let unlinkedDebtExplicitPrincipal = 0;
+
+  for (const c of contributions) {
+    const amount = Number(c.amountAOA) || 0;
+    if (c.status === 'confirmed') {
+      rawConfirmedContributionsAOA += amount;
+    }
+
+    if (c.category === 'Liquidacao Emprestimo') {
+      if (c.status !== 'confirmed') continue;
+      if (c.loanId && loanById.has(c.loanId)) {
+        const list = grantedInEntriesByLoan.get(c.loanId) || [];
+        list.push(c);
+        grantedInEntriesByLoan.set(c.loanId, list);
+      } else {
+        unlinkedLoanRepaidRaw += amount;
+        if (typeof c.interestPortionAOA === 'number' || typeof c.principalPortionAOA === 'number') {
+          const iPart = Math.max(0, Math.min(amount, Number(c.interestPortionAOA) || 0));
+          const pPart =
+            typeof c.principalPortionAOA === 'number'
+              ? Math.max(0, Number(c.principalPortionAOA) || 0)
+              : Math.max(0, amount - iPart);
+          unlinkedLoanExplicitInterest += iPart;
+          unlinkedLoanExplicitPrincipal += pPart;
+        }
+      }
+      continue;
+    }
+
+    if (c.category === 'Emprestimo Recebido') {
+      if (c.status !== 'confirmed') continue;
+      if (c.loanId && loanById.has(c.loanId)) {
+        debtInByLoan.set(c.loanId, (debtInByLoan.get(c.loanId) || 0) + amount);
+      } else {
+        unlinkedDebtInAOA += amount;
+      }
+      continue;
+    }
+
+    if (c.status === 'confirmed') {
+      operatingInAOA += amount;
+      if (c.originRegion === 'Angola') angolaInAOA += amount;
+      else if (c.originRegion === 'Diaspora') diasporaInAOA += amount;
+    } else {
+      pendingOperatingInAOA += amount;
+    }
+  }
+
+  for (const ex of expenses) {
+    const amount = Number(ex.amountAOA) || 0;
+    const isActive = ex.status === 'paid' || ex.status === 'approved';
+    if (isActive) {
+      rawEffectiveExpensesAOA += amount;
+    }
+
+    if (ex.category === 'Concessao Emprestimo') {
+      if (!isActive) continue;
+      if (ex.loanId && loanById.has(ex.loanId)) {
+        grantedOutByLoan.set(ex.loanId, (grantedOutByLoan.get(ex.loanId) || 0) + amount);
+      } else {
+        unlinkedLoanDisbursedAOA += amount;
+      }
+      continue;
+    }
+
+    if (ex.category === 'Liquidacao Divida') {
+      if (!isActive) continue;
+      if (ex.loanId && loanById.has(ex.loanId)) {
+        const list = debtOutEntriesByLoan.get(ex.loanId) || [];
+        list.push(ex);
+        debtOutEntriesByLoan.set(ex.loanId, list);
+      } else {
+        unlinkedDebtOutAOA += amount;
+        if (
+          typeof ex.interestPortionAOA === 'number' ||
+          typeof ex.principalPortionAOA === 'number'
+        ) {
+          const iPart = Math.max(0, Math.min(amount, Number(ex.interestPortionAOA) || 0));
+          const pPart =
+            typeof ex.principalPortionAOA === 'number'
+              ? Math.max(0, Number(ex.principalPortionAOA) || 0)
+              : Math.max(0, amount - iPart);
+          unlinkedDebtExplicitInterest += iPart;
+          unlinkedDebtExplicitPrincipal += pPart;
+        }
+      }
+      continue;
+    }
+
+    if (isActive) {
+      operatingOutAOA += amount;
+    } else {
+      pendingOperatingOutAOA += amount;
+    }
+  }
+
+  let loanPrincipalOutAOA = 0;
+  let loanPrincipalRecoveredAOA = 0;
+  let loanInterestEarnedAOA = 0;
+  let unmatchedLoanRepaymentAOA = 0;
+  let debtPrincipalInAOA = 0;
+  let debtPrincipalOutAOA = 0;
+  let debtInterestPaidAOA = 0;
+
+  for (const loan of loans) {
+    const principal = Math.max(0, Number(loan.principalAOA) || 0);
+    const loanPaid = Math.max(0, Number(loan.paidAmountAOA) || 0);
+
+    if (loan.loanType === 'emprestimo_concedido') {
+      const rawOut = grantedOutByLoan.get(loan.id) || 0;
+      // Never count duplicate disbursement expenses above loan principal
+      const disbursed = Math.min(rawOut, principal);
+      loanPrincipalOutAOA += disbursed;
+
+      const repays = grantedInEntriesByLoan.get(loan.id) || [];
+      if (repays.length > 0) {
+        const rawRepaid = repays.reduce((s, r) => s + (Number(r.amountAOA) || 0), 0);
+        // Protect against duplicate repayment postings if loan.paidAmountAOA is lower
+        const capScale =
+          rawRepaid > 0 && rawRepaid > loanPaid + 0.01 ? loanPaid / rawRepaid : 1;
+        const effectiveRepaid = rawRepaid * capScale;
+
+        const hasExplicitSplit = repays.every(
+          (r) =>
+            typeof r.interestPortionAOA === 'number' ||
+            typeof r.principalPortionAOA === 'number'
+        );
+
+        let rawPrincipalReturned = 0;
+        let interestEarned = 0;
+        if (hasExplicitSplit) {
+          for (const r of repays) {
+            const amt = (Number(r.amountAOA) || 0) * capScale;
+            const iPart = Math.max(
+              0,
+              Math.min(amt, (Number(r.interestPortionAOA) || 0) * capScale)
+            );
+            const pPart =
+              typeof r.principalPortionAOA === 'number'
+                ? Math.max(0, Math.min(amt, Number(r.principalPortionAOA) * capScale))
+                : Math.max(0, amt - iPart);
+            interestEarned += iPart;
+            rawPrincipalReturned += pPart;
+          }
+        } else {
+          // Legacy entries without explicit split: principal up to loan.principalAOA, excess is interest earned
+          rawPrincipalReturned = Math.min(effectiveRepaid, principal);
+          interestEarned = Math.max(0, effectiveRepaid - principal);
+        }
+
+        // CRITICAL INVARIANT: principal recovered can NEVER exceed the principal that actually left the box
+        const recovered = Math.min(rawPrincipalReturned, disbursed);
+        const unmatchedPrincipal = Math.max(0, rawPrincipalReturned - recovered);
+        loanPrincipalRecoveredAOA += recovered;
+        loanInterestEarnedAOA += interestEarned;
+        unmatchedLoanRepaymentAOA += unmatchedPrincipal;
+      }
+    } else {
+      const rawDebtIn = debtInByLoan.get(loan.id) || 0;
+      const received = Math.min(rawDebtIn, principal);
+      debtPrincipalInAOA += received;
+
+      const pays = debtOutEntriesByLoan.get(loan.id) || [];
+      if (pays.length > 0) {
+        const rawPaid = pays.reduce((s, p) => s + (Number(p.amountAOA) || 0), 0);
+        const capScale =
+          rawPaid > 0 && rawPaid > loanPaid + 0.01 ? loanPaid / rawPaid : 1;
+        const effectivePaid = rawPaid * capScale;
+
+        const hasExplicitSplit = pays.every(
+          (p) =>
+            typeof p.interestPortionAOA === 'number' ||
+            typeof p.principalPortionAOA === 'number'
+        );
+
+        let rawPrincipalPaid = 0;
+        let interestPaid = 0;
+        if (hasExplicitSplit) {
+          for (const p of pays) {
+            const amt = (Number(p.amountAOA) || 0) * capScale;
+            const iPart = Math.max(
+              0,
+              Math.min(amt, (Number(p.interestPortionAOA) || 0) * capScale)
+            );
+            const pPart =
+              typeof p.principalPortionAOA === 'number'
+                ? Math.max(0, Math.min(amt, Number(p.principalPortionAOA) * capScale))
+                : Math.max(0, amt - iPart);
+            interestPaid += iPart;
+            rawPrincipalPaid += pPart;
+          }
+        } else {
+          rawPrincipalPaid = Math.min(effectivePaid, principal);
+          interestPaid = Math.max(0, effectivePaid - principal);
+        }
+
+        debtPrincipalOutAOA += rawPrincipalPaid;
+        debtInterestPaidAOA += interestPaid;
+      }
+    }
+  }
+
+  // Reconcile unlinked legacy loan entries safely without duplicating balance
+  loanPrincipalOutAOA += unlinkedLoanDisbursedAOA;
+  const unlinkedCandidatePrincipal =
+    unlinkedLoanExplicitPrincipal > 0 || unlinkedLoanExplicitInterest > 0
+      ? unlinkedLoanExplicitPrincipal
+      : unlinkedLoanRepaidRaw;
+  const unlinkedRecovered = Math.min(unlinkedCandidatePrincipal, unlinkedLoanDisbursedAOA);
+  loanPrincipalRecoveredAOA += unlinkedRecovered;
+  loanInterestEarnedAOA += unlinkedLoanExplicitInterest;
+  unmatchedLoanRepaymentAOA += Math.max(0, unlinkedCandidatePrincipal - unlinkedRecovered);
+
+  debtPrincipalInAOA += unlinkedDebtInAOA;
+  if (unlinkedDebtExplicitPrincipal > 0 || unlinkedDebtExplicitInterest > 0) {
+    debtPrincipalOutAOA += unlinkedDebtExplicitPrincipal;
+    debtInterestPaidAOA += unlinkedDebtExplicitInterest;
+  } else {
+    debtPrincipalOutAOA += unlinkedDebtOutAOA;
+  }
+
+  const netLoanPrincipalInCaixaAOA = loanPrincipalRecoveredAOA - loanPrincipalOutAOA;
+  const netDebtPrincipalInCaixaAOA = debtPrincipalInAOA - debtPrincipalOutAOA;
+  const totalRevenueWithInterestAOA = operatingInAOA + loanInterestEarnedAOA;
+  const totalEffectiveExpensesWithInterestAOA = operatingOutAOA + debtInterestPaidAOA;
+  const balanceAOA =
+    totalRevenueWithInterestAOA -
+    totalEffectiveExpensesWithInterestAOA +
+    netLoanPrincipalInCaixaAOA +
+    netDebtPrincipalInCaixaAOA;
+
+  return {
+    operatingInAOA: roundMoney(operatingInAOA),
+    pendingOperatingInAOA: roundMoney(pendingOperatingInAOA),
+    angolaInAOA: roundMoney(angolaInAOA),
+    diasporaInAOA: roundMoney(diasporaInAOA),
+    operatingOutAOA: roundMoney(operatingOutAOA),
+    pendingOperatingOutAOA: roundMoney(pendingOperatingOutAOA),
+    loanPrincipalOutAOA: roundMoney(loanPrincipalOutAOA),
+    loanPrincipalRecoveredAOA: roundMoney(loanPrincipalRecoveredAOA),
+    loanInterestEarnedAOA: roundMoney(loanInterestEarnedAOA),
+    unmatchedLoanRepaymentAOA: roundMoney(unmatchedLoanRepaymentAOA),
+    debtPrincipalInAOA: roundMoney(debtPrincipalInAOA),
+    debtPrincipalOutAOA: roundMoney(debtPrincipalOutAOA),
+    debtInterestPaidAOA: roundMoney(debtInterestPaidAOA),
+    netLoanPrincipalInCaixaAOA: roundMoney(netLoanPrincipalInCaixaAOA),
+    netDebtPrincipalInCaixaAOA: roundMoney(netDebtPrincipalInCaixaAOA),
+    totalRevenueWithInterestAOA: roundMoney(totalRevenueWithInterestAOA),
+    totalEffectiveExpensesWithInterestAOA: roundMoney(totalEffectiveExpensesWithInterestAOA),
+    balanceAOA: roundMoney(balanceAOA),
+    rawConfirmedContributionsAOA: roundMoney(rawConfirmedContributionsAOA),
+    rawEffectiveExpensesAOA: roundMoney(rawEffectiveExpensesAOA),
+  };
+}
+
 export function canManageTreasuryRole(role?: UserAccount['role'] | null): boolean {
   return role === 'super_admin' || role === 'elder';
 }
@@ -265,6 +616,7 @@ export function computePersonalTreasurySummary(
   let myCount = 0;
 
   for (const c of contributions) {
+    if (isLoanContributionCategory(c.category)) continue;
     if (doesContributionBelongToUser(c, account, members)) {
       myCount += 1;
       if (c.status === 'confirmed') {
@@ -328,6 +680,7 @@ export function buildMemberContributionSummaries(
   const grouped = new Map<string, MemberContributionSummary>();
 
   for (const c of contributions) {
+    if (isLoanContributionCategory(c.category)) continue;
     const key = resolveContributionMemberKey(c, members);
     const linkedMember =
       (c.memberId ? memberById.get(c.memberId) : undefined) ||
@@ -446,8 +799,9 @@ export function buildMemberTreasuryReportRows(
     });
   }
 
-  // Merge contributions
+  // Merge contributions (excluding loan repayments / debt proceeds)
   for (const c of contributions) {
+    if (isLoanContributionCategory(c.category)) continue;
     const key = resolveContributionMemberKey(c, members);
     const linkedMember =
       (c.memberId ? memberById.get(c.memberId) : undefined) ||
@@ -586,8 +940,10 @@ export function filterExpenses(
 }
 
 export function buildExpenseSummaryBreakdown(
-  expenses: readonly Expense[]
+  expenses: readonly Expense[],
+  options?: { includeLoanTransfers?: boolean }
 ): ExpenseSummaryBreakdown {
+  const includeLoanTransfers = options?.includeLoanTransfers ?? false;
   let totalPaidAOA = 0;
   let totalApprovedAOA = 0;
   let totalPendingAOA = 0;
@@ -595,6 +951,7 @@ export function buildExpenseSummaryBreakdown(
   const benMap = new Map<string, { beneficiary: string; totalAOA: number; count: number }>();
 
   for (const ex of expenses) {
+    if (!includeLoanTransfers && isLoanExpenseCategory(ex.category)) continue;
     if (ex.status === 'paid') totalPaidAOA += ex.amountAOA;
     else if (ex.status === 'approved') totalApprovedAOA += ex.amountAOA;
     else totalPendingAOA += ex.amountAOA;
@@ -632,42 +989,74 @@ export function buildExpenseSummaryBreakdown(
 
 export function buildMonthlyTreasurySummary(
   contributions: readonly Contribution[],
-  expenses: readonly Expense[]
+  expenses: readonly Expense[],
+  loans: readonly FamilyLoan[] = []
 ): MonthlyTreasuryRow[] {
+  const loanById = new Map(loans.map((l) => [l.id, l]));
   const map = new Map<string, MonthlyTreasuryRow>();
+
+  const ensureRow = (monthKey: string): MonthlyTreasuryRow => {
+    let row = map.get(monthKey);
+    if (!row) {
+      row = {
+        monthKey,
+        confirmedInAOA: 0,
+        effectiveOutAOA: 0,
+        netAOA: 0,
+        movementsCount: 0,
+      };
+      map.set(monthKey, row);
+    }
+    return row;
+  };
 
   for (const c of contributions) {
     if (c.status !== 'confirmed') continue;
     const monthKey = (c.date || '').slice(0, 7);
     if (!/^\d{4}-\d{2}$/.test(monthKey)) continue;
-    const row = map.get(monthKey) || {
-      monthKey,
-      confirmedInAOA: 0,
-      effectiveOutAOA: 0,
-      netAOA: 0,
-      movementsCount: 0,
-    };
-    row.confirmedInAOA += c.amountAOA;
+    if (isLoanContributionCategory(c.category)) {
+      if (c.category === 'Liquidacao Emprestimo') {
+        const interest =
+          typeof c.interestPortionAOA === 'number'
+            ? Math.max(0, Math.min(c.amountAOA, c.interestPortionAOA))
+            : c.loanId && loanById.has(c.loanId)
+            ? Math.max(0, c.amountAOA - (loanById.get(c.loanId)?.principalAOA || 0))
+            : 0;
+        if (interest > 0) {
+          const row = ensureRow(monthKey);
+          row.confirmedInAOA = roundMoney(row.confirmedInAOA + interest);
+          row.movementsCount += 1;
+          row.netAOA = roundMoney(row.confirmedInAOA - row.effectiveOutAOA);
+        }
+      }
+      continue;
+    }
+    const row = ensureRow(monthKey);
+    row.confirmedInAOA = roundMoney(row.confirmedInAOA + c.amountAOA);
     row.movementsCount += 1;
-    row.netAOA = row.confirmedInAOA - row.effectiveOutAOA;
-    map.set(monthKey, row);
+    row.netAOA = roundMoney(row.confirmedInAOA - row.effectiveOutAOA);
   }
 
   for (const ex of expenses) {
     if (ex.status !== 'paid' && ex.status !== 'approved') continue;
     const monthKey = (ex.date || '').slice(0, 7);
     if (!/^\d{4}-\d{2}$/.test(monthKey)) continue;
-    const row = map.get(monthKey) || {
-      monthKey,
-      confirmedInAOA: 0,
-      effectiveOutAOA: 0,
-      netAOA: 0,
-      movementsCount: 0,
-    };
-    row.effectiveOutAOA += ex.amountAOA;
+    if (isLoanExpenseCategory(ex.category)) {
+      if (ex.category === 'Liquidacao Divida' && typeof ex.interestPortionAOA === 'number') {
+        const interest = Math.max(0, Math.min(ex.amountAOA, ex.interestPortionAOA));
+        if (interest > 0) {
+          const row = ensureRow(monthKey);
+          row.effectiveOutAOA = roundMoney(row.effectiveOutAOA + interest);
+          row.movementsCount += 1;
+          row.netAOA = roundMoney(row.confirmedInAOA - row.effectiveOutAOA);
+        }
+      }
+      continue;
+    }
+    const row = ensureRow(monthKey);
+    row.effectiveOutAOA = roundMoney(row.effectiveOutAOA + ex.amountAOA);
     row.movementsCount += 1;
-    row.netAOA = row.confirmedInAOA - row.effectiveOutAOA;
-    map.set(monthKey, row);
+    row.netAOA = roundMoney(row.confirmedInAOA - row.effectiveOutAOA);
   }
 
   return Array.from(map.values()).sort((a, b) => b.monthKey.localeCompare(a.monthKey));

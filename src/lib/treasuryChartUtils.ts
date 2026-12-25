@@ -8,7 +8,12 @@ import {
   FamilyMember,
 } from '../types/family';
 import { normalizeText } from './antiDuplication';
-import { isMeetingEvent } from './treasuryUtils';
+import {
+  computeTreasuryLedger,
+  isLoanContributionCategory,
+  isLoanExpenseCategory,
+  isMeetingEvent,
+} from './treasuryUtils';
 
 export interface WaveSeriesConfig {
   key: string;
@@ -118,15 +123,42 @@ export function buildMonthlyComparisonWaveSeries(
     return entry;
   };
 
+  const loanById = new Map(loans.map((l) => [l.id, l]));
+
   for (const c of contributions) {
+    if (c.status !== 'confirmed') continue;
     const ym = toMonthKey(c.date);
     if (!ym) continue;
+    if (isLoanContributionCategory(c.category)) {
+      if (c.category === 'Liquidacao Emprestimo') {
+        const interest =
+          typeof c.interestPortionAOA === 'number'
+            ? Math.max(0, Math.min(c.amountAOA, c.interestPortionAOA))
+            : c.loanId && loanById.has(c.loanId)
+            ? Math.max(0, c.amountAOA - (loanById.get(c.loanId)?.principalAOA || 0))
+            : 0;
+        if (interest > 0) {
+          ensure(ym).receitas += interest;
+        }
+      }
+      continue;
+    }
     ensure(ym).receitas += Number(c.amountAOA) || 0;
   }
 
   for (const e of expenses) {
+    if (e.status !== 'paid' && e.status !== 'approved') continue;
     const ym = toMonthKey(e.date);
     if (!ym) continue;
+    if (isLoanExpenseCategory(e.category)) {
+      if (e.category === 'Liquidacao Divida' && typeof e.interestPortionAOA === 'number') {
+        const interest = Math.max(0, Math.min(e.amountAOA, e.interestPortionAOA));
+        if (interest > 0) {
+          ensure(ym).despesas += interest;
+        }
+      }
+      continue;
+    }
     ensure(ym).despesas += Number(e.amountAOA) || 0;
   }
 
@@ -209,12 +241,14 @@ export function buildMemberTreasuryWaveTimeline(
   attendancesByEvent: Record<string, readonly Pick<EventAttendance, 'memberId' | 'uid' | 'fullName'>[]> = {},
   allMembers: readonly Pick<FamilyMember, 'id' | 'fullName' | 'linkedUid'>[] = []
 ): MemberTreasuryTimelineStats {
-  const memberContribs = contributions.filter((c) =>
-    matchesMemberTreasuryRecord(c, {
-      memberId: target.memberId,
-      linkedUid: target.linkedUid,
-      fullName: target.displayName,
-    })
+  const memberContribs = contributions.filter(
+    (c) =>
+      !isLoanContributionCategory(c.category) &&
+      matchesMemberTreasuryRecord(c, {
+        memberId: target.memberId,
+        linkedUid: target.linkedUid,
+        fullName: target.displayName,
+      })
   );
   const memberLoans = loans.filter((l) =>
     matchesMemberTreasuryRecord(l, {
@@ -234,9 +268,10 @@ export function buildMemberTreasuryWaveTimeline(
     .filter((l) => l.status !== 'settled')
     .reduce((acc, l) => acc + (l.remainingAmountAOA || 0), 0);
 
-  // Family average per active contributor per month
+  // Family average per active contributor per month (excluding loan transfers)
   const familyMonthly = new Map<string, { total: number; contributors: Set<string> }>();
   for (const c of contributions) {
+    if (isLoanContributionCategory(c.category)) continue;
     const ym = toMonthKey(c.date);
     if (!ym) continue;
     let entry = familyMonthly.get(ym);
@@ -428,27 +463,17 @@ export function buildTreasuryKpiSparklines(
   const openDebts: number[] = [];
   const interestAndOthers: number[] = [];
 
-  // Pre-group monthly confirmed/pending inflows & effective outflows for accurate comparative waves
-  const confInMap = new Map<string, number>();
+  // Pre-group monthly pending & loan/debt positions; balance uses cumulative canonical ledger per month
   const pendInMap = new Map<string, number>();
-  const effOutMap = new Map<string, number>();
   const loanMap = new Map<string, number>();
   const debtMap = new Map<string, number>();
 
   for (const c of contributions) {
     const ym = toMonthKey(c.date);
     if (!ym) continue;
-    if (c.status === 'confirmed') {
-      confInMap.set(ym, (confInMap.get(ym) || 0) + (Number(c.amountAOA) || 0));
-    } else if (c.status === 'pending') {
+    if (c.status === 'pending' && !isLoanContributionCategory(c.category)) {
       pendInMap.set(ym, (pendInMap.get(ym) || 0) + (Number(c.amountAOA) || 0));
     }
-  }
-  for (const e of expenses) {
-    if (e.status !== 'paid' && e.status !== 'approved') continue;
-    const ym = toMonthKey(e.date);
-    if (!ym) continue;
-    effOutMap.set(ym, (effOutMap.get(ym) || 0) + (Number(e.amountAOA) || 0));
   }
   for (const l of loans) {
     const ym = toMonthKey(l.date);
@@ -460,22 +485,29 @@ export function buildTreasuryKpiSparklines(
     }
   }
 
-  let runningBalance = 0;
   let runningLoans = 0;
   let runningDebts = 0;
   let runningEnt = 0;
 
   for (const pt of comparison) {
     labels.push(pt.label);
-    const mIn = confInMap.get(pt.periodKey) || 0;
     const mPend = pendInMap.get(pt.periodKey) || 0;
-    const mOut = effOutMap.get(pt.periodKey) || 0;
-    runningBalance += mIn - mOut;
+    const periodLedger = computeTreasuryLedger(
+      contributions.filter((c) => {
+        const ym = toMonthKey(c.date);
+        return Boolean(ym && ym <= pt.periodKey);
+      }),
+      expenses.filter((e) => {
+        const ym = toMonthKey(e.date);
+        return Boolean(ym && ym <= pt.periodKey);
+      }),
+      loans
+    );
     runningLoans += loanMap.get(pt.periodKey) || 0;
     runningDebts += debtMap.get(pt.periodKey) || 0;
     runningEnt += monthlyEntAvg;
 
-    balance.push(Math.round(runningBalance));
+    balance.push(Math.round(periodLedger.balanceAOA));
     totalIn.push(Math.round(pt.values.receitas || 0));
     pendingIn.push(Math.round(mPend));
     totalOut.push(Math.round(pt.values.despesas || 0));

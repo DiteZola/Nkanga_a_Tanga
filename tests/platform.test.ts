@@ -62,6 +62,9 @@ import {
   buildMemberTreasuryReportRows,
   buildMonthlyTreasurySummary,
   buildTreasurySummaryCsv,
+  computeTreasuryLedger,
+  isLoanContributionCategory,
+  isLoanExpenseCategory,
   canManageTreasuryRole,
   canViewTreasuryOverview,
   computePersonalTreasurySummary,
@@ -1251,8 +1254,8 @@ test('treasuryChartUtils builds continuous monthly wave comparisons, member time
   // 20000 divida_contraida + 10000 monthly enterprise avg (120000 / 12)
   assert.equal(comparison[0].values.outros, 30000);
 
-  assert.equal(comparison[1].values.receitas, 125000);
-  assert.equal(comparison[1].values.despesas, 35000);
+  assert.equal(comparison[1].values.receitas, 100000);
+  assert.equal(comparison[1].values.despesas, 20000);
   assert.equal(comparison[1].values.emprestimos, 0);
   assert.equal(comparison[1].values.outros, 10000);
 
@@ -1347,9 +1350,9 @@ test('treasuryChartUtils builds KPI sparklines for Home and Treasury cards and s
   assert.deepEqual(kpiWaves.labels, ['Mar/26', 'Abr/26']);
   // Running balance: Mar = 50000 - 30000 = 20000; Abr = 20000 + (100000 - 20000) = 100000
   assert.deepEqual(kpiWaves.balance, [20000, 100000]);
-  assert.deepEqual(kpiWaves.totalIn, [50000, 125000]);
+  assert.deepEqual(kpiWaves.totalIn, [50000, 100000]);
   assert.deepEqual(kpiWaves.pendingIn, [0, 25000]);
-  assert.deepEqual(kpiWaves.totalOut, [30000, 35000]);
+  assert.deepEqual(kpiWaves.totalOut, [30000, 20000]);
   assert.deepEqual(kpiWaves.openLoans, [40000, 40000]);
   assert.deepEqual(kpiWaves.openDebts, [15000, 15000]);
   assert.deepEqual(kpiWaves.interestAndOthers, [30000, 10000]);
@@ -1470,6 +1473,220 @@ test('resolveDateStringMs and buildUnifiedHomeFeed merge all 4 content types new
   for (let i = 1; i < feed.length; i++) {
     assert.ok(feed[i - 1].sortMs >= feed[i].sortMs);
   }
+});
+
+test('computeTreasuryLedger prevents loan principal duplication and reconciles revenues, expenses, loans, debts & interest', () => {
+  assert.equal(isLoanContributionCategory('Liquidacao Emprestimo'), true);
+  assert.equal(isLoanContributionCategory('Emprestimo Recebido'), true);
+  assert.equal(isLoanContributionCategory('Quota Mensal'), false);
+  assert.equal(isLoanExpenseCategory('Concessao Emprestimo'), true);
+  assert.equal(isLoanExpenseCategory('Liquidacao Divida'), true);
+  assert.equal(isLoanExpenseCategory('Saude'), false);
+
+  const baseContrib: Contribution = {
+    id: 'c_base',
+    familyId: 'ne-nkanga',
+    memberId: 'm1',
+    memberName: 'Manuel Ngonga',
+    originRegion: 'Angola',
+    country: 'Angola',
+    category: 'Quota Mensal',
+    amount: 500000,
+    currency: 'AOA',
+    amountAOA: 500000,
+    date: '2026-01-10',
+    status: 'confirmed',
+    recordedBy: 'u1',
+  };
+
+  // Scenario 1: Normal loan (100k out, repaid 120k = 100k principal + 20k interest)
+  const loan1: FamilyLoan = {
+    id: 'loan_1',
+    familyId: 'ne-nkanga',
+    loanType: 'emprestimo_concedido',
+    partyName: 'Maria Tanga',
+    memberId: 'm2',
+    principalAOA: 100000,
+    paidAmountAOA: 120000,
+    remainingAmountAOA: 0,
+    date: '2026-02-01',
+    settledDate: '2026-03-01',
+    purpose: 'Apoio negócio',
+    status: 'settled',
+    recordedBy: 'u1',
+  };
+  const expDisb1: Expense = {
+    id: 'exp_d1',
+    familyId: 'ne-nkanga',
+    title: 'Empréstimo: Maria Tanga',
+    category: 'Concessao Emprestimo',
+    amountAOA: 100000,
+    date: '2026-02-01',
+    beneficiary: 'Maria Tanga',
+    status: 'paid',
+    loanId: 'loan_1',
+    recordedBy: 'u1',
+  };
+  const cntRepay1: Contribution = {
+    id: 'cnt_r1',
+    familyId: 'ne-nkanga',
+    memberId: 'm2',
+    memberName: 'Maria Tanga',
+    originRegion: 'Angola',
+    country: 'Angola',
+    category: 'Liquidacao Emprestimo',
+    amount: 120000,
+    currency: 'AOA',
+    amountAOA: 120000,
+    date: '2026-03-01',
+    status: 'confirmed',
+    loanId: 'loan_1',
+    principalPortionAOA: 100000,
+    interestPortionAOA: 20000,
+    recordedBy: 'u1',
+  };
+
+  const ledger1 = computeTreasuryLedger([baseContrib, cntRepay1], [expDisb1], [loan1]);
+  assert.equal(ledger1.operatingInAOA, 500000);
+  assert.equal(ledger1.operatingOutAOA, 0);
+  assert.equal(ledger1.loanPrincipalOutAOA, 100000);
+  assert.equal(ledger1.loanPrincipalRecoveredAOA, 100000);
+  assert.equal(ledger1.loanInterestEarnedAOA, 20000);
+  assert.equal(ledger1.totalRevenueWithInterestAOA, 520000);
+  assert.equal(ledger1.balanceAOA, 520000); // Original 500k + 20k interest ONLY!
+
+  // Scenario 2: Legacy loan repaid WITHOUT recorded disbursement expense -> ZERO duplication!
+  const ledgerNoExpense = computeTreasuryLedger([baseContrib, cntRepay1], [], [loan1]);
+  assert.equal(ledgerNoExpense.loanPrincipalOutAOA, 0);
+  assert.equal(ledgerNoExpense.loanPrincipalRecoveredAOA, 0);
+  assert.equal(ledgerNoExpense.loanInterestEarnedAOA, 20000);
+  assert.equal(ledgerNoExpense.unmatchedLoanRepaymentAOA, 100000);
+  assert.equal(ledgerNoExpense.balanceAOA, 520000); // STILL 520k, NOT 620k!
+
+  // Scenario 3: Legacy 0% interest loan repaid without expense -> exact 500k!
+  const loanZero: FamilyLoan = { ...loan1, id: 'loan_0', paidAmountAOA: 100000 };
+  const repayZero: Contribution = {
+    ...cntRepay1,
+    id: 'cnt_r0',
+    loanId: 'loan_0',
+    amount: 100000,
+    amountAOA: 100000,
+    principalPortionAOA: undefined,
+    interestPortionAOA: undefined,
+  };
+  const ledgerZero = computeTreasuryLedger([baseContrib, repayZero], [], [loanZero]);
+  assert.equal(ledgerZero.balanceAOA, 500000);
+  assert.equal(ledgerZero.loanInterestEarnedAOA, 0);
+
+  // Scenario 4: Partial repayment (60k = 20k interest + 40k principal) -> 500k - 100k + 40k + 20k = 460k
+  const partialLoan: FamilyLoan = {
+    ...loan1,
+    id: 'loan_p',
+    paidAmountAOA: 60000,
+    remainingAmountAOA: 60000,
+    status: 'partially_paid',
+  };
+  const partialDisb: Expense = { ...expDisb1, id: 'exp_dp', loanId: 'loan_p' };
+  const partialRepay: Contribution = {
+    ...cntRepay1,
+    id: 'cnt_rp',
+    loanId: 'loan_p',
+    amount: 60000,
+    amountAOA: 60000,
+    principalPortionAOA: 40000,
+    interestPortionAOA: 20000,
+  };
+  const ledgerPartial = computeTreasuryLedger([baseContrib, partialRepay], [partialDisb], [partialLoan]);
+  assert.equal(ledgerPartial.balanceAOA, 460000);
+  assert.equal(ledgerPartial.loanInterestEarnedAOA, 20000);
+  assert.equal(ledgerPartial.loanPrincipalRecoveredAOA, 40000);
+
+  // Scenario 5: Duplicate repayment & duplicate disbursement expenses are clamped safely
+  const ledgerDup = computeTreasuryLedger(
+    [baseContrib, cntRepay1, { ...cntRepay1, id: 'cnt_r1_dup' }],
+    [expDisb1, { ...expDisb1, id: 'exp_d1_dup' }],
+    [loan1]
+  );
+  assert.equal(ledgerDup.loanPrincipalOutAOA, 100000);
+  assert.equal(ledgerDup.loanPrincipalRecoveredAOA, 100000);
+  assert.equal(ledgerDup.loanInterestEarnedAOA, 20000);
+  assert.equal(ledgerDup.balanceAOA, 520000);
+
+  // Scenario 6: Contracted debt (borrow 200k, repay 230k = 200k principal + 30k interest) -> 500k - 30k = 470k
+  const debt1: FamilyLoan = {
+    id: 'debt_1',
+    familyId: 'ne-nkanga',
+    loanType: 'divida_contraida',
+    partyName: 'Banco Familiar',
+    principalAOA: 200000,
+    paidAmountAOA: 230000,
+    remainingAmountAOA: 0,
+    date: '2026-02-05',
+    purpose: 'Obra urgente',
+    status: 'settled',
+    recordedBy: 'u1',
+  };
+  const debtIn: Contribution = {
+    id: 'cnt_din',
+    familyId: 'ne-nkanga',
+    memberName: 'Banco Familiar',
+    originRegion: 'Angola',
+    country: 'Angola',
+    category: 'Emprestimo Recebido',
+    amount: 200000,
+    currency: 'AOA',
+    amountAOA: 200000,
+    date: '2026-02-05',
+    status: 'confirmed',
+    loanId: 'debt_1',
+    recordedBy: 'u1',
+  };
+  const debtOut: Expense = {
+    id: 'exp_dout',
+    familyId: 'ne-nkanga',
+    title: 'Liquidação Dívida: Banco Familiar',
+    category: 'Liquidacao Divida',
+    amountAOA: 230000,
+    date: '2026-03-10',
+    beneficiary: 'Banco Familiar',
+    status: 'paid',
+    loanId: 'debt_1',
+    principalPortionAOA: 200000,
+    interestPortionAOA: 30000,
+    recordedBy: 'u1',
+  };
+  const ledgerDebt = computeTreasuryLedger([baseContrib, debtIn], [debtOut], [debt1]);
+  assert.equal(ledgerDebt.operatingInAOA, 500000);
+  assert.equal(ledgerDebt.operatingOutAOA, 0);
+  assert.equal(ledgerDebt.debtPrincipalInAOA, 200000);
+  assert.equal(ledgerDebt.debtPrincipalOutAOA, 200000);
+  assert.equal(ledgerDebt.debtInterestPaidAOA, 30000);
+  assert.equal(ledgerDebt.balanceAOA, 470000);
+
+  // Member contribution summaries must NEVER count loan repayments or borrowed cash as contributions
+  const memberSummaries = buildMemberContributionSummaries(
+    [baseContrib, cntRepay1, debtIn],
+    SAMPLE_MEMBERS
+  );
+  assert.equal(memberSummaries.length, 1);
+  assert.equal(memberSummaries[0].displayName, 'Manuel Ngonga');
+  assert.equal(memberSummaries[0].confirmedAOA, 500000);
+
+  // Operating expense breakdown excludes loan principal transfers
+  const expBreak = buildExpenseSummaryBreakdown([expDisb1, debtOut]);
+  assert.equal(expBreak.totalEffectiveAOA, 0);
+
+  // Sparkline ending balance MUST match canonical ledger balance exactly
+  const spark = buildTreasuryKpiSparklines([baseContrib, cntRepay1], [expDisb1], [loan1]);
+  assert.equal(spark.balance[spark.balance.length - 1], ledger1.balanceAOA);
+
+  // Monthly cashflow counts only real revenue + earned interest and real expenses + paid interest
+  const monthly = buildMonthlyTreasurySummary([baseContrib, cntRepay1, debtIn], [expDisb1, debtOut], [loan1, debt1]);
+  const march = monthly.find((m) => m.monthKey === '2026-03');
+  assert.ok(march);
+  assert.equal(march.confirmedInAOA, 20000);
+  assert.equal(march.effectiveOutAOA, 30000);
+  assert.equal(march.netAOA, -10000);
 });
 
 

@@ -62,6 +62,7 @@ import { HeroCarousel } from './HeroCarousel';
 import { PhotoGalleryGrid } from './PhotoGalleryGrid';
 import { buildUnifiedHomeFeed, parseChronologicalSlices } from '../lib/chronology';
 import { formatAOA } from '../lib/pdfGenerator';
+import { computeTreasuryLedger } from '../lib/treasuryUtils';
 import { fastCommit } from '../lib/offlineSyncQueue';
 import {
   buildPrivacyViewer,
@@ -155,13 +156,13 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
 }) => {
   const angolaCount = members.filter((m) => m.residesInAngola).length;
   const diasporaCount = members.length - angolaCount;
-  const confirmedIn = contributions
-    .filter((c) => c.status === 'confirmed')
-    .reduce((sum, c) => sum + c.amountAOA, 0);
-  const totalOut = expenses
-    .filter((e) => e.status === 'paid' || e.status === 'approved')
-    .reduce((sum, e) => sum + e.amountAOA, 0);
-  const treasuryBalance = confirmedIn - totalOut;
+  const treasuryLedger = useMemo(
+    () => computeTreasuryLedger(contributions, expenses, loans),
+    [contributions, expenses, loans]
+  );
+  const confirmedIn = treasuryLedger.totalRevenueWithInterestAOA;
+  const totalOut = treasuryLedger.totalEffectiveExpensesWithInterestAOA;
+  const treasuryBalance = treasuryLedger.balanceAOA;
   const activeEnterprises = enterprises.filter((e) => e.status === 'active').length;
   const uniqueCountries = useMemo(
     () => new Set(members.map((m) => (m.country || '').trim()).filter(Boolean)).size,

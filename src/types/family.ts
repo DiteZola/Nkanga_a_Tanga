@@ -430,6 +430,9 @@ export interface Contribution {
   eventId?: string;
   eventTitle?: string;
   loanId?: string;
+  settlementId?: string;
+  principalPortionAOA?: number;
+  interestPortionAOA?: number;
   recordedBy: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -458,6 +461,9 @@ export interface Expense {
   eventId?: string;
   eventTitle?: string;
   loanId?: string;
+  settlementId?: string;
+  principalPortionAOA?: number;
+  interestPortionAOA?: number;
   recordedBy: string;
   createdAt?: unknown;
   updatedAt?: unknown;

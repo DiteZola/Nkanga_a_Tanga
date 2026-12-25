@@ -71,8 +71,11 @@ import {
   canManageTreasuryRole,
   compareTreasuryRecordsDesc,
   computePersonalTreasurySummary,
+  computeTreasuryLedger,
   filterContributions,
   filterExpenses,
+  isLoanContributionCategory,
+  isLoanExpenseCategory,
   isMeetingEvent,
   resolveContributionMemberKey,
 } from '../lib/treasuryUtils';
@@ -362,29 +365,28 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   }, [loans, defaultInterestRate, defaultInterestPeriod]);
 
   const stats = useMemo(() => {
-    const confirmedContributions = contributions.filter((c) => c.status === 'confirmed');
-    const totalIn = confirmedContributions.reduce((s, c) => s + c.amountAOA, 0);
-    const pendingIn = contributions
-      .filter((c) => c.status === 'pending')
-      .reduce((s, c) => s + c.amountAOA, 0);
-    const activeExpenses = expenses.filter(
-      (e) => e.status === 'paid' || e.status === 'approved'
+    const ledger = computeTreasuryLedger(contributions, expenses, loans);
+    const operatingConfirmedContributions = contributions.filter(
+      (c) => c.status === 'confirmed' && !isLoanContributionCategory(c.category)
     );
-    const totalOut = activeExpenses.reduce((s, e) => s + e.amountAOA, 0);
-    const angolaIn = confirmedContributions
-      .filter((c) => c.originRegion === 'Angola')
-      .reduce((s, c) => s + c.amountAOA, 0);
-    const diasporaIn = confirmedContributions
-      .filter((c) => c.originRegion === 'Diaspora')
-      .reduce((s, c) => s + c.amountAOA, 0);
+    const operatingActiveExpenses = expenses.filter(
+      (e) => (e.status === 'paid' || e.status === 'approved') && !isLoanExpenseCategory(e.category)
+    );
+    const totalIn = ledger.totalRevenueWithInterestAOA;
+    const pendingIn = ledger.pendingOperatingInAOA;
+    const totalOut = ledger.totalEffectiveExpensesWithInterestAOA;
+    const angolaIn = ledger.angolaInAOA;
+    const diasporaIn = ledger.diasporaInAOA;
     const enterpriseAnnual = enterprises
       .filter((ent) => ent.status === 'active')
       .reduce((s, ent) => s + ent.annualContributionAOA, 0);
 
-    const byExpenseCategory = expenses.reduce<Record<string, number>>((acc, ex) => {
-      acc[ex.category] = (acc[ex.category] || 0) + ex.amountAOA;
-      return acc;
-    }, {});
+    const byExpenseCategory = expenses
+      .filter((ex) => !isLoanExpenseCategory(ex.category))
+      .reduce<Record<string, number>>((acc, ex) => {
+        acc[ex.category] = (acc[ex.category] || 0) + ex.amountAOA;
+        return acc;
+      }, {});
 
     // Loans & Debts totals (including accumulated interest)
     const grantedLoans = loans.filter((l) => l.loanType === 'emprestimo_concedido');
@@ -459,9 +461,9 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       debtorsMap.set(key, existing);
     }
 
-    // Fund Origin Breakdown (Contributions)
+    // Fund Origin Breakdown (Operating Contributions only)
     const originMap = new Map<string, { origin: string; totalAOA: number; count: number }>();
-    for (const c of confirmedContributions) {
+    for (const c of operatingConfirmedContributions) {
       const originName = (c.fundOrigin || c.category || 'Não especificada').trim();
       const entry = originMap.get(originName) || {
         origin: originName,
@@ -473,11 +475,11 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       originMap.set(originName, entry);
     }
 
-    // Event Finances summary
-    const eventInTotal = confirmedContributions
+    // Event Finances summary (excluding loan principal transfers)
+    const eventInTotal = operatingConfirmedContributions
       .filter((c) => Boolean(c.eventId))
       .reduce((s, c) => s + c.amountAOA, 0);
-    const eventOutTotal = activeExpenses
+    const eventOutTotal = operatingActiveExpenses
       .filter((e) => Boolean(e.eventId))
       .reduce((s, e) => s + e.amountAOA, 0);
 
@@ -487,7 +489,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
     >();
     const eventLookup = new Map(events.map((ev) => [ev.id, ev.title]));
 
-    confirmedContributions.forEach((c) => {
+    operatingConfirmedContributions.forEach((c) => {
       if (!c.eventId) return;
       const cur = eventMap.get(c.eventId) || {
         eventId: c.eventId,
@@ -501,7 +503,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       eventMap.set(c.eventId, cur);
     });
 
-    activeExpenses.forEach((ex) => {
+    operatingActiveExpenses.forEach((ex) => {
       if (!ex.eventId) return;
       const cur = eventMap.get(ex.eventId) || {
         eventId: ex.eventId,
@@ -517,9 +519,15 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
 
     return {
       totalIn,
+      operatingInAOA: ledger.operatingInAOA,
+      loanInterestEarnedAOA: ledger.loanInterestEarnedAOA,
+      debtInterestPaidAOA: ledger.debtInterestPaidAOA,
+      loanPrincipalOutAOA: ledger.loanPrincipalOutAOA,
+      loanPrincipalRecoveredAOA: ledger.loanPrincipalRecoveredAOA,
+      operatingOutAOA: ledger.operatingOutAOA,
       pendingIn,
       totalOut,
-      balance: totalIn - totalOut,
+      balance: ledger.balanceAOA,
       angolaIn,
       diasporaIn,
       enterpriseAnnual,
@@ -912,8 +920,8 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
   );
 
   const monthlyCashflow = useMemo(
-    () => buildMonthlyTreasurySummary(contributions, expenses),
-    [contributions, expenses]
+    () => buildMonthlyTreasurySummary(contributions, expenses, loans),
+    [contributions, expenses, loans]
   );
 
   const accessControlRows = useMemo(() => {
@@ -1981,6 +1989,9 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                 }
               : {}),
             loanId: settlingLoan.id,
+            settlementId: stlId,
+            principalPortionAOA: principalPortion,
+            interestPortionAOA: interestPortion,
             recordedBy: currentUid,
           }
         : null;
@@ -2006,6 +2017,9 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                 }
               : {}),
             loanId: settlingLoan.id,
+            settlementId: stlId,
+            principalPortionAOA: principalPortion,
+            interestPortionAOA: interestPortion,
             recordedBy: currentUid,
           }
         : null;
@@ -2499,8 +2513,20 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       setActionError('Indique mutuário/credor, finalidade e valor principal positivos.');
       return;
     }
+    const loadedSettlements = settlementsByLoan[editingLoan.id];
+    const principalAlreadyPaidFromSettlements =
+      loadedSettlements && loadedSettlements.length > 0
+        ? loadedSettlements.reduce(
+            (sum, item) => sum + (Number(item.principalPortionAOA ?? item.amountAOA) || 0),
+            0
+          )
+        : null;
     const nextRemaining =
-      elStatus === 'settled' ? 0 : Math.max(0, Math.round((principal - paid) * 100) / 100);
+      elStatus === 'settled'
+        ? 0
+        : principalAlreadyPaidFromSettlements !== null
+        ? Math.max(0, Math.round((principal - principalAlreadyPaidFromSettlements) * 100) / 100)
+        : Math.max(0, Math.round((principal - paid) * 100) / 100);
     setSaving(true);
     try {
       const editLoanReplayPayload = {
@@ -2692,7 +2718,10 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       );
       const recalc = recalculateLoanTotalsFromSettlements(loan, nextList);
 
-      const editSettlementReplays = [
+      const linkedContribs = contributions.filter((c) => c.settlementId === settlement.id);
+      const linkedExpenses = expenses.filter((ex) => ex.settlementId === settlement.id);
+
+      const editSettlementReplays: Array<Parameters<typeof enqueueOfflineReplay>[0]> = [
         {
           label: `Edição de liquidação (${loan.partyName})`,
           collectionName: `loans/${loan.id}/settlements`,
@@ -2722,6 +2751,36 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           },
           timestampFields: ['updatedAt'],
         },
+        ...linkedContribs.map((c) => ({
+          label: `Atualizar entrada liquidação (${loan.partyName})`,
+          collectionName: 'contributions',
+          docId: c.id,
+          opType: 'update' as const,
+          payload: {
+            amount: numeric,
+            amountAOA: numeric,
+            principalPortionAOA: nextPrincipal,
+            interestPortionAOA: nextInterest,
+            date: esDate,
+            fundOrigin: cleanOrigin || '__deleteField__',
+            notes: cleanNotes || '__deleteField__',
+          },
+          timestampFields: ['updatedAt'],
+        })),
+        ...linkedExpenses.map((ex) => ({
+          label: `Atualizar saída liquidação (${loan.partyName})`,
+          collectionName: 'expenses',
+          docId: ex.id,
+          opType: 'update' as const,
+          payload: {
+            amountAOA: numeric,
+            principalPortionAOA: nextPrincipal,
+            interestPortionAOA: nextInterest,
+            date: esDate,
+            notes: cleanNotes || '__deleteField__',
+          },
+          timestampFields: ['updatedAt'],
+        })),
       ];
 
       setSettlementsByLoan((prev) => ({ ...prev, [loan.id]: nextList }));
@@ -2729,6 +2788,42 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
       applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
         prev.map((item) => (item.id === loan.id ? { ...item, ...recalc } : item))
       );
+      if (linkedContribs.length > 0) {
+        const linkedIds = new Set(linkedContribs.map((c) => c.id));
+        applyOptimisticCollectionCache<Contribution>('contributions', (prev) =>
+          prev.map((c) =>
+            linkedIds.has(c.id)
+              ? {
+                  ...c,
+                  amount: numeric,
+                  amountAOA: numeric,
+                  principalPortionAOA: nextPrincipal,
+                  interestPortionAOA: nextInterest,
+                  date: esDate,
+                  fundOrigin: cleanOrigin || undefined,
+                  notes: cleanNotes || undefined,
+                }
+              : c
+          )
+        );
+      }
+      if (linkedExpenses.length > 0) {
+        const linkedIds = new Set(linkedExpenses.map((ex) => ex.id));
+        applyOptimisticCollectionCache<Expense>('expenses', (prev) =>
+          prev.map((ex) =>
+            linkedIds.has(ex.id)
+              ? {
+                  ...ex,
+                  amountAOA: numeric,
+                  principalPortionAOA: nextPrincipal,
+                  interestPortionAOA: nextInterest,
+                  date: esDate,
+                  notes: cleanNotes || undefined,
+                }
+              : ex
+          )
+        );
+      }
 
       const isLiveOnline =
         typeof navigator !== 'undefined' && navigator.onLine && Boolean(auth.currentUser);
@@ -2754,6 +2849,28 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           settledDate: recalc.settledDate ? recalc.settledDate : deleteField(),
           updatedAt: serverTimestamp(),
         });
+        for (const c of linkedContribs) {
+          batch.update(doc(db, 'contributions', c.id), {
+            amount: numeric,
+            amountAOA: numeric,
+            principalPortionAOA: nextPrincipal,
+            interestPortionAOA: nextInterest,
+            date: esDate,
+            fundOrigin: cleanOrigin ? cleanOrigin : deleteField(),
+            notes: cleanNotes ? cleanNotes : deleteField(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        for (const ex of linkedExpenses) {
+          batch.update(doc(db, 'expenses', ex.id), {
+            amountAOA: numeric,
+            principalPortionAOA: nextPrincipal,
+            interestPortionAOA: nextInterest,
+            date: esDate,
+            notes: cleanNotes ? cleanNotes : deleteField(),
+            updatedAt: serverTimestamp(),
+          });
+        }
         await fastCommit(
           `Edição de liquidação (${loan.partyName})`,
           `loans/${loan.id}`,
@@ -2995,9 +3112,23 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           target.id
         );
       } else if (target.kind === 'loan') {
+        const linkedContribs = contributions.filter((c) => c.loanId === target.id);
+        const linkedExpenses = expenses.filter((ex) => ex.loanId === target.id);
         applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
           prev.filter((item) => item.id !== target.id)
         );
+        if (linkedContribs.length > 0) {
+          const linkedIds = new Set(linkedContribs.map((c) => c.id));
+          applyOptimisticCollectionCache<Contribution>('contributions', (prev) =>
+            prev.filter((c) => !linkedIds.has(c.id))
+          );
+        }
+        if (linkedExpenses.length > 0) {
+          const linkedIds = new Set(linkedExpenses.map((ex) => ex.id));
+          applyOptimisticCollectionCache<Expense>('expenses', (prev) =>
+            prev.filter((ex) => !linkedIds.has(ex.id))
+          );
+        }
         const delLoanOp = {
           label: `Remoção de empréstimo (${target.label})`,
           collectionName: 'loans',
@@ -3005,8 +3136,26 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
           opType: 'delete' as const,
           payload: {},
         };
+        const linkedDeleteReplays: Array<Parameters<typeof enqueueOfflineReplay>[0]> = [
+          ...linkedContribs.map((c) => ({
+            label: `Remoção entrada vinculada (${target.label})`,
+            collectionName: 'contributions',
+            docId: c.id,
+            opType: 'delete' as const,
+            payload: {},
+          })),
+          ...linkedExpenses.map((ex) => ({
+            label: `Remoção despesa vinculada (${target.label})`,
+            collectionName: 'expenses',
+            docId: ex.id,
+            opType: 'delete' as const,
+            payload: {},
+          })),
+        ];
         if (!isLiveOnline) {
-          enqueueOfflineReplay(delLoanOp);
+          [delLoanOp, ...linkedDeleteReplays].forEach((op, idx) =>
+            enqueueOfflineReplay(op, idx > 0 ? { silentToast: true } : undefined)
+          );
         } else {
           const stlSnap = await getDocs(
             query(
@@ -3016,8 +3165,9 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             )
           );
           const batch = writeBatch(db);
-          const deleteReplays = [
+          const deleteReplays: Array<Parameters<typeof enqueueOfflineReplay>[0]> = [
             delLoanOp,
+            ...linkedDeleteReplays,
             ...stlSnap.docs.map((d) => ({
               label: `Remoção de liquidação (${target.label})`,
               collectionName: `loans/${target.id}/settlements`,
@@ -3027,6 +3177,8 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             })),
           ];
           stlSnap.docs.forEach((d) => batch.delete(d.ref));
+          linkedContribs.forEach((c) => batch.delete(doc(db, 'contributions', c.id)));
+          linkedExpenses.forEach((ex) => batch.delete(doc(db, 'expenses', ex.id)));
           batch.delete(doc(db, 'loans', target.id));
           await fastCommit(
             delLoanOp.label,
@@ -3039,11 +3191,13 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         void recordAuditLog(
           { uid: currentUid, displayName: currentUserName, role: userRole },
           'ELIMINAR_EMPRESTIMO',
-          `Admin eliminou empréstimo/dívida: ${target.label}`,
+          `Admin eliminou empréstimo/dívida e lançamentos vinculados: ${target.label}`,
           target.id
         );
       } else if (target.kind === 'settlement' && target.parentLoan) {
         const loan = target.parentLoan;
+        const linkedContribs = contributions.filter((c) => c.settlementId === target.id);
+        const linkedExpenses = expenses.filter((ex) => ex.settlementId === target.id);
         const nextList = (settlementsByLoan[loan.id] || []).filter((s) => s.id !== target.id);
         const recalc = recalculateLoanTotalsFromSettlements(loan, nextList);
         setSettlementsByLoan((prev) => ({ ...prev, [loan.id]: nextList }));
@@ -3051,7 +3205,19 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
         applyOptimisticCollectionCache<FamilyLoan>('loans', (prev) =>
           prev.map((item) => (item.id === loan.id ? { ...item, ...recalc } : item))
         );
-        const delSettlementReplays = [
+        if (linkedContribs.length > 0) {
+          const linkedIds = new Set(linkedContribs.map((c) => c.id));
+          applyOptimisticCollectionCache<Contribution>('contributions', (prev) =>
+            prev.filter((c) => !linkedIds.has(c.id))
+          );
+        }
+        if (linkedExpenses.length > 0) {
+          const linkedIds = new Set(linkedExpenses.map((ex) => ex.id));
+          applyOptimisticCollectionCache<Expense>('expenses', (prev) =>
+            prev.filter((ex) => !linkedIds.has(ex.id))
+          );
+        }
+        const delSettlementReplays: Array<Parameters<typeof enqueueOfflineReplay>[0]> = [
           {
             label: `Remoção de liquidação (${target.label})`,
             collectionName: `loans/${loan.id}/settlements`,
@@ -3072,6 +3238,20 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             },
             timestampFields: ['updatedAt'],
           },
+          ...linkedContribs.map((c) => ({
+            label: `Remoção entrada liquidação (${target.label})`,
+            collectionName: 'contributions',
+            docId: c.id,
+            opType: 'delete' as const,
+            payload: {},
+          })),
+          ...linkedExpenses.map((ex) => ({
+            label: `Remoção saída liquidação (${target.label})`,
+            collectionName: 'expenses',
+            docId: ex.id,
+            opType: 'delete' as const,
+            payload: {},
+          })),
         ];
         if (!isLiveOnline) {
           delSettlementReplays.forEach((op, idx) =>
@@ -3087,6 +3267,8 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
             settledDate: recalc.settledDate ? recalc.settledDate : deleteField(),
             updatedAt: serverTimestamp(),
           });
+          linkedContribs.forEach((c) => batch.delete(doc(db, 'contributions', c.id)));
+          linkedExpenses.forEach((ex) => batch.delete(doc(db, 'expenses', ex.id)));
           await fastCommit(
             `Remoção de liquidação`,
             `loans/${loan.id}`,
@@ -3285,7 +3467,11 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               </p>
               <div className="flex flex-wrap items-center justify-between gap-x-2 text-[10.5px] text-blue-200/85 tabular-nums">
                 <span>Pend.: <strong className="text-[#FFD000]">{formatAOA(stats.pendingIn)}</strong></span>
-                <span>Entr.: <strong className="text-[#00F5A0]">{formatAOA(stats.totalIn)}</strong></span>
+                <span>
+                  {stats.loanInterestEarnedAOA > 0
+                    ? <>Juros: <strong className="text-[#00F5A0]">+{formatAOA(stats.loanInterestEarnedAOA)}</strong></>
+                    : <>Entr.: <strong className="text-[#00F5A0]">{formatAOA(stats.totalIn)}</strong></>}
+                </span>
               </div>
             </div>
             <ComparativeWaveSparkline
@@ -3316,8 +3502,8 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
                 </span>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-x-2 text-[10.5px] text-blue-200/85 tabular-nums">
-                <span>{contributions.length} entradas ({formatAOA(stats.eventInTotal)} ev.)</span>
-                <span>{expenses.length} gastos</span>
+                <span>Reais: {formatAOA(stats.operatingInAOA)}</span>
+                <span>{formatAOA(stats.eventInTotal)} ev.</span>
               </div>
             </div>
             <ComparativeWaveSparkline
@@ -3341,7 +3527,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               </div>
               <div className="flex items-baseline justify-between gap-2">
                 <p className="text-xl font-extrabold text-[#00E5FF] tabular-nums tracking-tight">
-                  {formatAOA(stats.openLoansReceivable)}
+                  {formatAOA(stats.openLoansReceivableWithInterest)}
                 </p>
                 <span className="text-[10.5px] font-bold text-[#FFD000] tabular-nums whitespace-nowrap">
                   {stats.openLoansCount} emp.
@@ -3349,7 +3535,7 @@ export const TreasuryModule: React.FC<TreasuryModuleProps> = ({
               </div>
               <div className="flex flex-wrap items-center justify-between gap-x-2 text-[10.5px] text-blue-200/85 tabular-nums">
                 <span>Dívidas: <strong className="text-[#FF3D71]">{formatAOA(stats.openDebtsPayableWithInterest)}</strong></span>
-                <span>{stats.openDebtsCount} em aberto</span>
+                <span>Cap.: {formatAOA(stats.openLoansReceivable)}</span>
               </div>
             </div>
             <ComparativeWaveSparkline
