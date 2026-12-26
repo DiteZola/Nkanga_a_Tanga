@@ -39,6 +39,14 @@ import {
   resolveDateStringMs,
 } from '../src/lib/chronology';
 import {
+  calculateMemberAge,
+  formatMemberAgeLabel,
+  formatMemberBirthDateDisplay,
+  getMemberInitials,
+  parseBirthDateMs,
+  sortMembersOldestFirst,
+} from '../src/lib/memberAge';
+import {
   buildActivityGrowthWaveSeries,
   buildMemberGrowthWaveSeries,
   buildMemberTreasuryWaveTimeline,
@@ -1688,6 +1696,68 @@ test('computeTreasuryLedger prevents loan principal duplication and reconciles r
   assert.equal(march.effectiveOutAOA, 30000);
   assert.equal(march.netAOA, -10000);
 });
+
+test('memberAge parses birth dates, computes ages, formats labels, and sorts oldest to youngest', () => {
+  const ref = new Date(Date.UTC(2026, 11, 26)); // 2026-12-26
+
+  assert.equal(parseBirthDateMs('1950-05-10'), Date.UTC(1950, 4, 10));
+  assert.equal(parseBirthDateMs('10/05/1950'), Date.UTC(1950, 4, 10));
+  assert.equal(parseBirthDateMs('1948'), Date.UTC(1948, 0, 1));
+  assert.equal(parseBirthDateMs('2026-02-31'), null);
+  assert.equal(parseBirthDateMs(''), null);
+
+  assert.equal(calculateMemberAge('1950-05-10', 'alive', undefined, ref), 76);
+  assert.equal(calculateMemberAge('1950-12-27', 'alive', undefined, ref), 75);
+  assert.equal(calculateMemberAge('1930-01-01', 'deceased', '2005-06-15', ref), 75);
+  assert.equal(calculateMemberAge('1930-01-01', 'deceased', undefined, ref), null);
+
+  assert.equal(
+    formatMemberAgeLabel({ birthDate: '1950-05-10', vitalStatus: 'alive' }, ref),
+    '76 anos'
+  );
+  assert.equal(
+    formatMemberAgeLabel({ birthDate: '1948', vitalStatus: 'alive' }, ref),
+    '~78 anos'
+  );
+  assert.equal(
+    formatMemberAgeLabel(
+      { birthDate: '1930-01-01', vitalStatus: 'deceased', deathDate: '2005-06-15' },
+      ref
+    ),
+    'Falecido (75 anos)'
+  );
+  assert.equal(
+    formatMemberAgeLabel({ birthDate: '', vitalStatus: 'alive' }, ref),
+    'Sem data'
+  );
+
+  assert.equal(formatMemberBirthDateDisplay('1968-03-07'), '07/03/1968');
+  assert.equal(formatMemberBirthDateDisplay('1948'), '1948');
+  assert.equal(getMemberInitials('Manuel Ngonga Nkanga'), 'MN');
+  assert.equal(getMemberInitials('Ana'), 'AN');
+
+  const sorted = sortMembersOldestFirst([
+    { fullName: 'Jovem Sem Data', birthDate: '' },
+    { fullName: 'Neto Pedro', birthDate: '2008-09-12' },
+    { fullName: 'Ana Sem Data', birthDate: '' },
+    { fullName: 'Avô Nkanga', birthDate: '1938' },
+    { fullName: 'Tia Maria', birthDate: '15/03/1965' },
+    { fullName: 'Pai João', birthDate: '1965-03-14' },
+  ]);
+
+  assert.deepEqual(
+    sorted.map((m) => m.fullName),
+    [
+      'Avô Nkanga',
+      'Pai João',
+      'Tia Maria',
+      'Neto Pedro',
+      'Ana Sem Data',
+      'Jovem Sem Data',
+    ]
+  );
+});
+
 
 
 

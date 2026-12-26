@@ -142,8 +142,8 @@ function createFirestoreClient(): Firestore {
   const browserTransportOptions =
     typeof window !== 'undefined'
       ? {
-          // Avoid WebChannel streaming stalls behind buffering proxies, iframes, and flaky mobile links
-          experimentalForceLongPolling: true,
+          // Use streaming WebChannel when supported and automatically fall back to long polling behind buffering proxies
+          experimentalAutoDetectLongPolling: true,
           experimentalLongPollingOptions: { timeoutSeconds: 15 },
         }
       : {};
@@ -156,7 +156,8 @@ function createFirestoreClient(): Firestore {
         tabManager: persistentMultipleTabManager(),
       }),
     });
-  } catch {
+  } catch (multiTabError) {
+    console.warn('Firestore multi-tab cache indisponível — a usar modo de separador único:', multiTabError);
     try {
       return initializeFirestore(app, {
         ignoreUndefinedProperties: true,
@@ -166,7 +167,8 @@ function createFirestoreClient(): Firestore {
           tabManager: persistentSingleTabManager({ forceOwnership: false }),
         }),
       });
-    } catch {
+    } catch (singleTabError) {
+      console.warn('Firestore cache persistente indisponível — a usar instância padrão:', singleTabError);
       return getFirestore(app);
     }
   }

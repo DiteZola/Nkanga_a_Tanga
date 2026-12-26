@@ -1,12 +1,34 @@
 import { doc, getDoc, updateDoc } from 'firebase/firestore';
-import { db } from './firebase';
+import { auth, db, ensureFreshAuthToken, FIREBASE_WEB_CONFIG } from './firebase';
 
 const FSMEDIA_PREFIX = 'fsmedia://';
 const IDB_NAME = 'nkanga_offline_media_v1';
 const IDB_STORE = 'assets';
+const MEDIA_REST_TIMEOUT_MS = 12_000;
+const MAX_BG_PREWARM_CONCURRENCY = 2;
+const MAX_BG_PREWARM_PER_CALL = 12;
 
 const resolvedMediaCache = new Map<string, string>();
 const inFlightResolutions = new Map<string, Promise<string>>();
+
+let activeBgFetches = 0;
+const bgFetchWaiters: Array<() => void> = [];
+
+async function withBgFetchSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (activeBgFetches >= MAX_BG_PREWARM_CONCURRENCY) {
+    await new Promise<void>((resolve) => {
+      bgFetchWaiters.push(resolve);
+    });
+  }
+  activeBgFetches += 1;
+  try {
+    return await task();
+  } finally {
+    activeBgFetches = Math.max(0, activeBgFetches - 1);
+    const next = bgFetchWaiters.shift();
+    if (next) next();
+  }
+}
 
 function openMediaDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -61,6 +83,54 @@ async function writeMediaToIdb(key: string, dataUrl: string): Promise<void> {
   });
 }
 
+/**
+ * Fetches a mediaAsset document over the Firestore REST API (parallel HTTP/2)
+ * so large base64 images never congest Firestore's single real-time Listen/channel stream
+ * or trigger "Backend didn't respond within 10 seconds." during startup.
+ */
+async function fetchMediaDataUrlViaRest(
+  mediaId: string
+): Promise<{ dataUrl: string; terminal: boolean }> {
+  if (typeof fetch !== 'function') {
+    return { dataUrl: '', terminal: false };
+  }
+
+  const endpoint = `https://firestore.googleapis.com/v1/projects/${FIREBASE_WEB_CONFIG.projectId}/databases/(default)/documents/mediaAssets/${encodeURIComponent(mediaId)}`;
+  const headers: Record<string, string> = {};
+
+  if (auth.currentUser) {
+    const token = await ensureFreshAuthToken(false);
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), MEDIA_REST_TIMEOUT_MS);
+  try {
+    const resp = await fetch(endpoint, {
+      method: 'GET',
+      headers,
+      signal: controller.signal,
+    });
+    if (resp.status === 404 || resp.status === 403 || resp.status === 401) {
+      return { dataUrl: '', terminal: true };
+    }
+    if (!resp.ok) {
+      return { dataUrl: '', terminal: false };
+    }
+    const json = (await resp.json()) as {
+      fields?: { dataUrl?: { stringValue?: string } };
+    };
+    const dataUrl = json?.fields?.dataUrl?.stringValue || '';
+    return { dataUrl, terminal: true };
+  } catch {
+    return { dataUrl: '', terminal: false };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 export function isFsMediaUrl(url?: string | null): boolean {
   return Boolean(url && url.startsWith(FSMEDIA_PREFIX));
 }
@@ -106,6 +176,22 @@ export async function resolveFamilyMediaUrl(url?: string | null): Promise<string
         return idbHit;
       }
 
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return '';
+      }
+
+      // Primary: isolated Firestore REST request (does not stall real-time onSnapshot listeners)
+      const restResult = await fetchMediaDataUrlViaRest(mediaId);
+      if (restResult.dataUrl) {
+        resolvedMediaCache.set(url, restResult.dataUrl);
+        void writeMediaToIdb(url, restResult.dataUrl);
+        return restResult.dataUrl;
+      }
+      if (restResult.terminal) {
+        return '';
+      }
+
+      // Fallback: Firestore SDK getDoc only when REST transport was unavailable
       const snap = await getDoc(doc(db, 'mediaAssets', mediaId));
       if (snap.exists()) {
         const data = snap.data() as { dataUrl?: string };
@@ -130,14 +216,20 @@ export async function resolveFamilyMediaUrl(url?: string | null): Promise<string
 export async function prewarmFamilyMedia(
   urls: Array<string | undefined | null>
 ): Promise<void> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
   const unique = Array.from(
-    new Set(urls.filter((u): u is string => Boolean(u && isFsMediaUrl(u))))
-  ).slice(0, 80);
+    new Set(
+      urls.filter(
+        (u): u is string =>
+          Boolean(u && isFsMediaUrl(u) && !resolvedMediaCache.has(u))
+      )
+    )
+  ).slice(0, MAX_BG_PREWARM_PER_CALL);
   if (unique.length === 0) return;
-  const batchSize = 8;
-  for (let i = 0; i < unique.length; i += batchSize) {
-    await Promise.allSettled(unique.slice(i, i + batchSize).map((u) => resolveFamilyMediaUrl(u)));
-  }
+
+  await Promise.allSettled(
+    unique.map((u) => withBgFetchSlot(() => resolveFamilyMediaUrl(u)))
+  );
 }
 
 export async function markFsMediaPublic(

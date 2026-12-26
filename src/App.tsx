@@ -416,31 +416,48 @@ function FamilyPlatformApp() {
     };
   }, []);
 
-  // Pre-warm key logo, hero gallery & public highlight media into IndexedDB for seamless offline views
+  // Pre-warm key logo, hero gallery & public highlight media into IndexedDB without starving initial Firestore listeners
   useEffect(() => {
     const urls = [
       settings.logoImageUrl,
       settings.heroImageUrl,
-      ...(settings.heroGallery || []).map((slide) => slide.imageUrl),
+      settings.villageImageUrl,
+      ...(settings.heroGallery || []).slice(0, 6).map((slide) => slide.imageUrl),
+      ...(settings.villageGallery || []).slice(0, 4).map((slide) => slide.imageUrl),
     ];
-    void prewarmFamilyMedia(urls);
-  }, [settings.logoImageUrl, settings.heroImageUrl, settings.heroGallery]);
+    const timer = window.setTimeout(() => {
+      void prewarmFamilyMedia(urls);
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [
+    settings.logoImageUrl,
+    settings.heroImageUrl,
+    settings.heroGallery,
+    settings.villageImageUrl,
+    settings.villageGallery,
+  ]);
 
   useEffect(() => {
     if (publicHighlights.length === 0) return;
-    const urls = publicHighlights.flatMap((h) => [h.imageUrl, ...(h.imageUrls || [])]);
-    void prewarmFamilyMedia(urls);
+    const urls = publicHighlights.slice(0, 6).flatMap((h) => [h.imageUrl, ...(h.imageUrls || []).slice(0, 1)]);
+    const timer = window.setTimeout(() => {
+      void prewarmFamilyMedia(urls);
+    }, 3500);
+    return () => window.clearTimeout(timer);
   }, [publicHighlights]);
 
   useEffect(() => {
     if (members.length === 0 && posts.length === 0 && stories.length === 0) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
     const urls = [
-      ...members.slice(0, 40).map((m) => m.photoUrl),
-      ...posts.slice(0, 20).flatMap((p) => [p.imageUrl, ...(p.imageUrls || [])]),
-      ...stories.slice(0, 20).flatMap((s) => (s.photos || []).map((ph) => ph.url)),
+      ...members.slice(0, 12).map((m) => m.photoUrl),
+      ...posts.slice(0, 6).flatMap((p) => [p.imageUrl, ...(p.imageUrls || []).slice(0, 1)]),
+      ...stories.slice(0, 6).flatMap((s) => (s.photos || []).slice(0, 1).map((ph) => ph.url)),
     ];
-    void prewarmFamilyMedia(urls);
+    const timer = window.setTimeout(() => {
+      void prewarmFamilyMedia(urls);
+    }, 5500);
+    return () => window.clearTimeout(timer);
   }, [members, posts, stories]);
 
   useEffect(() => {
@@ -2487,6 +2504,21 @@ function FamilyPlatformApp() {
               members={members}
               settings={settings}
               onNavigate={setActiveSection}
+              userRole={activeAccount.role}
+              currentUid={activeAccount.uid}
+              currentUserName={activeAccount.displayName}
+              onSettingsUpdated={(next) => {
+                setSettings(next);
+                writeOfflineSnapshot('familySettings', next);
+              }}
+              onOpenMemberProfile={
+                isCoreFamilyMember
+                  ? (memberId) => {
+                      setJumpMemberId(memberId);
+                      setActiveSection('membros');
+                    }
+                  : undefined
+              }
             />
           )}
 

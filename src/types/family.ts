@@ -172,6 +172,8 @@ export interface FamilySettings {
   currency: CurrencyCode;
   heroImageUrl?: string;
   heroGallery?: HeroPhotoSlide[];
+  villageImageUrl?: string;
+  villageGallery?: HeroPhotoSlide[];
   logoImageUrl?: string;
   defaultLoanInterestRate?: number;
   defaultLoanInterestPeriod?: LoanInterestPeriod;

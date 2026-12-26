@@ -546,6 +546,12 @@ export const SettingsAdminModule: React.FC<SettingsAdminModuleProps> = ({
       currency,
       ...(nextHero ? { heroImageUrl: nextHero } : {}),
       ...(nextGallery.length > 0 ? { heroGallery: nextGallery } : {}),
+      ...(settings.villageImageUrl !== undefined
+        ? { villageImageUrl: settings.villageImageUrl }
+        : {}),
+      ...(Array.isArray(settings.villageGallery)
+        ? { villageGallery: settings.villageGallery }
+        : {}),
       ...(nextLogo ? { logoImageUrl: nextLogo } : {}),
       ...interestPayload,
       updatedBy: currentUserAccount.uid,
